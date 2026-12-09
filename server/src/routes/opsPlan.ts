@@ -15,7 +15,7 @@ import {
 import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagnosis.js';
 import { generateTopicsForUser } from '../services/opsTopics.js';
 import { applyWeekAdjustments, backfillWeek, generateWeekReview, weekReviewView } from '../services/opsWeekly.js';
-import { productionSchema, recordProduction } from '../services/opsTaskEvents.js';
+import { receiptSchema, recordReceipt } from '../services/opsTaskEvents.js';
 import type { BizProfileMissingItem } from '../../../shared/contracts';
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -167,14 +167,14 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     } catch (error) { return fail(reply, error); }
   });
 
-  // 声量AI 制作状态回执（声量AI ops-plan-system-design.md §14）。
-  app.post('/s2s/ops-plan-productions', async (req, reply) => {
+  // 声量AI 制作回执（声量AI ops-plan-system-design.md §14.4）。
+  app.post('/s2s/ops-plan-receipts', async (req, reply) => {
     try {
       await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
       await requireOn(503);
-      const parsed = productionSchema.safeParse(req.body);
+      const parsed = receiptSchema.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数不合法', code: 'BAD_REQUEST' });
-      return await recordProduction(parsed.data, req.body);
+      return await recordReceipt(parsed.data, req.body);
     } catch (error) { return fail(reply, error); }
   });
 }

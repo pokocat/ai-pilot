@@ -65,12 +65,10 @@ async function openGrant(uid: string, start: Date) {
   assert.equal(r.status, 200, JSON.stringify(r.body));
   return r.body as { grantId: string; orderNo: string; openingId: string; identityUid: string };
 }
-type G = { orderNo: string; openingId: string; identityUid: string };
-const P = '/api/s2s/ops-plan-productions';
-/** 声量AI §14 的制作回执。 */
-const prodBody = (g: G, taskId: string, productionId: string, seq: number, status: string, at: Date | string, over: Record<string, unknown> = {}) => ({
-  source: 'studio', orderNo: g.orderNo, openingId: g.openingId, identityUid: g.identityUid, taskId, productionId, seq, status,
-  revisionsUsed: 0, revisionsPerItem: 2, publishedUrl: null, at: typeof at === 'string' ? at : at.toISOString(), ...over,
+const R = '/api/s2s/ops-plan-receipts';
+/** 声量AI §14.4 的制作回执。 */
+const receipt = (g: { orderNo: string }, taskId: string, receiptId: string, event: string, at: Date | string, over: Record<string, unknown> = {}) => ({
+  source: 'studio', receiptId, orderNo: g.orderNo, taskId, event, at: typeof at === 'string' ? at : at.toISOString(), workId: receiptId.split(':')[0], revisionsLeft: 2, ...over,
 });
 const rowsOf = (grantId: string) => prisma.casefileOrder.findMany({ where: { opsGrantId: grantId }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: ORDER_SELECT });
 /** 北京时间某天 00:00 对应的时刻 + 小时。 */
@@ -202,8 +200,9 @@ describe('选题与计划页', () => {
     const sch = await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token });
     assert.equal(sch.status, 200, JSON.stringify(sch.body));
     assert.equal(sch.body.weeks.reduce((n: number, w: any) => n + w.taskCount, 0), 78);
-    assert.equal(sch.body.statusLabels.producing, 'Agent 制作中');
-    assert.equal(sch.body.statusLabels.awaiting_material, '待上传素材');
+    assert.equal(sch.body.statusLabels.making, 'Agent 制作中');
+    const shootTask = sch.body.stages[0].tasks.find((x: any) => x.material === 'shoot');
+    assert.equal(shootTask.statusLabel, '待上传素材');
     const t = sch.body.stages[0].tasks[0];
     assert.equal(t.topicState, 'pending');
     assert.equal(t.status, 'scheduled');
@@ -224,7 +223,7 @@ describe('选题与计划页', () => {
     // 第一条已开始制作（回执），第二条模型写得不合格。
     const week2 = (await rowsOf(g.grantId)).filter((o) => weekOf(dateKey(new Date(start.getTime() - 7 * 86_400_000)), o.date) === 2);
     assert.ok(week2.length >= 3);
-    const r0 = await s2s(P, prodBody(g, week2[0].id, 'pd-0', 1, 'producing', new Date()));
+    const r0 = await s2s(R, receipt(g, week2[0].id, 'pd0:1', 'production_started', new Date()));
     assert.equal(r0.status, 200, JSON.stringify(r0.body));
     __setOpsTopicsModelForTest(async (args) => {
       const out = await okTopics()(args);
@@ -271,91 +270,63 @@ describe('选题与计划页', () => {
   });
 });
 
-describe('制作回执（声量AI §14）', () => {
-  test('只认 seq 最大、重放同一结果、同号不同内容 409、对不上 409 / 404、开关关着 503', async () => {
+describe('制作回执（声量AI §14.4）', () => {
+  test('防重、冲突、先后、撤销、退回重出、失败、已发布、并发只记一条', async () => {
     const { uid } = await newUser();
     const g = await openGrant(uid, new Date());
     const [task, other] = await rowsOf(g.grantId);
+    await prisma.casefileOrder.update({ where: { id: task.id }, data: { opsTopicJson: { title: '旧选题', why: 'x', points: ['a', 'b'], shootHint: null, script: null, basis: null, missing: [] } } });
     const t0 = Date.now();
     const at = (s: number) => new Date(t0 + s * 1000);
 
-    assert.ok((await s2s(P, prodBody(g, task.id, 'pd1', 1, 'producing', at(1)), null)).status >= 401, '没有机器令牌不收');
-    const r1 = await s2s(P, prodBody(g, task.id, 'pd1', 2, 'pending_review', at(10)));
+    assert.ok((await s2s(R, receipt(g, task.id, 'w1:1', 'produced', at(10)), null)).status >= 401, '没有机器令牌不收');
+    const r1 = await s2s(R, receipt(g, task.id, 'w1:2', 'produced', at(10)));
     assert.equal(r1.status, 200, JSON.stringify(r1.body));
-    assert.equal(r1.body.status, 'recorded');
-    assert.equal(r1.body.taskStatus, 'pending_review');
-    assert.deepEqual((await s2s(P, prodBody(g, task.id, 'pd1', 2, 'pending_review', at(10)))).body, r1.body, '重放：同一结果');
-    const conflict = await s2s(P, prodBody(g, task.id, 'pd1', 2, 'approved', at(10)));
+    assert.deepEqual(r1.body, { status: 'recorded', taskStatus: 'review' });
+    assert.deepEqual((await s2s(R, receipt(g, task.id, 'w1:2', 'produced', at(10)))).body, r1.body, '同号同内容：同一结果');
+    const conflict = await s2s(R, receipt(g, task.id, 'w1:2', 'approved', at(10)));
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.code, 'OPS_PLAN_RECEIPT_CONFLICT');
-    // 乱序：seq 小的晚到，只存档（at 更晚也一样）。
-    const stale = await s2s(P, prodBody(g, task.id, 'pd1', 1, 'producing', at(99)));
-    assert.equal(stale.body.stale, true);
-    assert.equal(stale.body.taskStatus, 'pending_review');
+    // 晚到的旧回执只存档。
+    const stale = await s2s(R, receipt(g, task.id, 'w1:1', 'production_started', at(5)));
+    assert.deepEqual(stale.body, { status: 'recorded', taskStatus: 'review', stale: true });
     let row = (await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!;
-    assert.equal(row.opsStatus, 'pending_review');
-    assert.ok(row.opsStartedAt, '「开始制作」那条没到也算开始');
-    assert.equal((row.opsProductionJson as any).seq, 2);
-    // 已发布 → 记完成；撤销已发布 → 取消完成。
-    assert.equal((await s2s(P, prodBody(g, task.id, 'pd1', 3, 'published', at(20), { publishedUrl: 'https://v.example.com/1' }))).body.taskStatus, 'published');
+    assert.ok(row.opsStartedAt, '「开始制作」丢了也算开始');
+    // 撤销：待发布 → 待确认（更晚的 produced）。
+    await s2s(R, receipt(g, task.id, 'w1:3', 'approved', at(12)));
+    assert.equal((await s2s(R, receipt(g, task.id, 'w1:4', 'produced', at(13)))).body.taskStatus, 'review');
+    // 已发布 → 记完成；撤销已发布（更晚的 approved）→ 取消完成。
+    assert.equal((await s2s(R, receipt(g, task.id, 'w1:5', 'published', at(20), { channels: ['抖音'] }))).body.taskStatus, 'published');
     row = (await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!;
     assert.equal(row.done, true);
-    assert.equal((row.opsProductionJson as any).publishedUrl, 'https://v.example.com/1');
-    await s2s(P, prodBody(g, task.id, 'pd1', 4, 'approved', at(21)));
+    assert.deepEqual((row.opsProductionJson as any).channels, ['抖音']);
+    await s2s(R, receipt(g, task.id, 'w1:6', 'approved', at(21)));
     assert.equal((await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!.done, false);
-    // 开通的用户或开通号对不上：409；不属于这笔开通的任务、不存在的开通：404。
-    assert.equal((await s2s(P, prodBody({ ...g, identityUid: 'someone-else' }, task.id, 'pd9', 1, 'producing', at(30)))).status, 409);
-    assert.equal((await s2s(P, prodBody({ ...g, orderNo: 'ro-none' }, task.id, 'pd9', 1, 'producing', at(30)))).status, 404);
+    // 不属于这笔开通的任务、不存在的开通：404。
+    assert.equal((await s2s(R, receipt({ orderNo: 'ro-none' }, task.id, 'x:1', 'approved', at(30)))).status, 404);
     const x = await openGrant((await newUser()).uid, new Date());
-    assert.equal((await s2s(P, prodBody(x, task.id, 'pd9', 1, 'producing', at(30)))).status, 404);
-    // 并发：同一 productionId+seq 同时到 5 次只记一条；同一制作不同 seq 并发，最终是 seq 最大的。
-    const same = await Promise.all(Array.from({ length: 5 }, () => s2s(P, prodBody(g, other.id, 'pd2', 1, 'producing', at(40)))));
+    assert.equal((await s2s(R, receipt(x, task.id, 'x:2', 'approved', at(30)))).status, 404);
+    // 退回：清掉选题，同一个任务重出，之后可以重新开始制作。
+    assert.equal((await s2s(R, receipt(g, task.id, 'w1:7', 'returned', at(30)))).body.taskStatus, 'returned');
+    row = (await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!;
+    assert.equal(row.opsTopicJson, null);
+    assert.equal(row.opsStartedAt, null);
+    assert.equal(await prisma.casefileOrder.count({ where: { opsGrantId: g.grantId } }), 78, '退回不加任务');
+    // 制作失败：记 failed，算已开始制作（不改选题、不顺延）。
+    await s2s(R, receipt(g, task.id, 'w2:1', 'production_started', at(40)));
+    assert.equal((await s2s(R, receipt(g, task.id, 'w2:2', 'production_failed', at(41)))).body.taskStatus, 'failed');
+    assert.ok((await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!.opsStartedAt);
+    // 并发：同一回执号同时到 5 次，只记一条；同一任务不同回执并发，状态按时间最晚的那条。
+    const same = await Promise.all(Array.from({ length: 5 }, () => s2s(R, receipt(g, other.id, 'o1:1', 'produced', at(50)))));
     assert.ok(same.every((r) => r.status === 200));
-    assert.equal(await prisma.opsPlanReceipt.count({ where: { productionId: 'pd2' } }), 1);
-    const burst = await Promise.all([[3, 'approved'], [5, 'revising'], [4, 'pending_review'], [2, 'pending_review']]
-      .map(([seq, st]) => s2s(P, prodBody(g, other.id, 'pd2', seq as number, st as string, at(50)))));
+    assert.equal(await prisma.opsPlanReceipt.count({ where: { receiptId: 'o1:1' } }), 1);
+    const burst = await Promise.all([60, 70, 65, 55].map((sec, i) => s2s(R, receipt(g, other.id, `o1:${i + 2}`, ['produced', 'approved', 'produced', 'production_started'][i], at(sec)))));
     assert.ok(burst.every((r) => r.status === 200));
-    assert.equal((await prisma.casefileOrder.findUnique({ where: { id: other.id } }))!.opsStatus, 'revising');
+    assert.equal((await prisma.casefileOrder.findUnique({ where: { id: other.id } }))!.opsStatus, 'approved');
     // 开关关着：503。
     await setFeatureFlag('ops-plan', false);
     __clearFeatureCache();
-    assert.equal((await s2s(P, prodBody(g, task.id, 'pd1', 9, 'approved', at(80)))).status, 503);
-  });
-
-  test('退回补一条新任务；撤销退回时补进来的还没开始就删掉；条数照算', async () => {
-    const { token, uid } = await newUser();
-    const g = await openGrant(uid, new Date());
-    const rows = await rowsOf(g.grantId);
-    const task = rows[0];
-    const t0 = Date.now();
-    await s2s(P, prodBody(g, task.id, 'pr1', 1, 'pending_review', new Date(t0)));
-    const rej = await s2s(P, prodBody(g, task.id, 'pr1', 2, 'rejected', new Date(t0 + 1000)));
-    assert.equal(rej.body.taskStatus, 'rejected');
-    const newId = rej.body.replacementTaskId;
-    assert.ok(newId);
-    const fresh = (await prisma.casefileOrder.findUnique({ where: { id: newId } }))!;
-    assert.equal(fresh.contentType, task.contentType);
-    assert.equal(fresh.opsMaterial, task.opsMaterial);
-    assert.equal(fresh.opsTopicJson, null, '新任务等重出选题');
-    assert.equal(fresh.opsReplacesId, task.id);
-    // 重放退回：不再补第二条。
-    assert.equal((await s2s(P, prodBody(g, task.id, 'pr1', 2, 'rejected', new Date(t0 + 1000)))).body.replacementTaskId, newId);
-    assert.equal(await prisma.casefileOrder.count({ where: { opsReplacesId: task.id } }), 1);
-    // 计划页条数仍是 78（被退回的不算）。
-    const sch = await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token });
-    assert.equal(sch.body.weeks.reduce((n: number, w: any) => n + w.taskCount, 0), 78);
-    const t = sch.body.stages.flatMap((s: any) => s.tasks).find((x: any) => x.id === newId);
-    assert.equal(t.replacesTaskId, task.id);
-    // 撤销退回：补进来的还没开始制作，删掉。
-    const undo = await s2s(P, prodBody(g, task.id, 'pr1', 3, 'pending_review', new Date(t0 + 2000)));
-    assert.equal(undo.body.taskStatus, 'pending_review');
-    assert.equal(await prisma.casefileOrder.count({ where: { id: newId } }), 0);
-    // 再退回一次又补一条；补进来的已开始制作后撤销退回，留着。
-    const rej2 = await s2s(P, prodBody(g, task.id, 'pr1', 4, 'rejected', new Date(t0 + 3000)));
-    const id2 = rej2.body.replacementTaskId;
-    await s2s(P, prodBody(g, id2, 'pr2', 1, 'producing', new Date(t0 + 4000)));
-    await s2s(P, prodBody(g, task.id, 'pr1', 5, 'pending_review', new Date(t0 + 5000)));
-    assert.equal(await prisma.casefileOrder.count({ where: { id: id2 } }), 1);
+    assert.equal((await s2s(R, receipt(g, task.id, 'w9:1', 'approved', at(80)))).status, 503);
   });
 });
 
@@ -390,7 +361,7 @@ describe('周复盘与下周调整', () => {
     assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/topics`, { token, body: { week: 2 } })).status, 200);
     const knowledge = (await rowsOf(g.grantId)).filter((o) => weekOf(startDate, o.date) === 2 && o.contentType === 'knowledge');
     const started = knowledge[0];
-    assert.equal((await s2s(P, prodBody(g, started.id, 'pd-wk', 1, 'producing', new Date()))).status, 200);
+    assert.equal((await s2s(R, receipt(g, started.id, 'pdwk:1', 'production_started', new Date()))).status, 200);
 
     // 生成：下周没有的类型、重复的类型丢掉。
     __setOpsWeeklyModelForTest(async () => ({

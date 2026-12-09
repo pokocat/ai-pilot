@@ -26,7 +26,7 @@ import { PlanGrantError } from './externalPlanGrant.js';
 import { addDays, findSwap, mondayOf, planSchedule, stageRanges, weekOf, weekRange, type SwapCandidate } from './opsSchedule.js';
 import {
   OPS_AI_MATERIAL_HINT, OPS_CASEFILE_SOURCE, OPS_CONTENT_KEYS, OPS_CONTENT_TYPES, OPS_DURATION_BY_TYPE, OPS_FORM, OPS_MATERIAL_BY_TYPE, OPS_MATERIAL_LABEL,
-  OPS_OPEN_STATUSES, OPS_PUBLISH_HOUR, opsFormatText,
+  OPS_AWAITING_MATERIAL_LABEL, OPS_OPEN_STATUSES, OPS_PUBLISH_HOUR, opsFormatText,
   OPS_ORDER_FROM, OPS_SHOOT_DEADLINE_HOUR, OPS_STATUS_LABELS, opsContentLabel, opsOrderTag, opsOrderText, type OpsTaskStatusKey,
 } from '../data/opsPlan.js';
 import { BUSINESS_FORMS } from '../data/businessProfile.js';
@@ -311,7 +311,7 @@ export function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsP
 export const ORDER_SELECT = {
   id: true, date: true, contentType: true, stageIndex: true, done: true,
   opsTopicJson: true, opsMaterial: true, opsStatus: true, opsStatusAt: true, opsStartedAt: true,
-  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true, opsReplacesId: true,
+  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true,
 } as const;
 export type OrderRow = Prisma.CasefileOrderGetPayload<{ select: typeof ORDER_SELECT }>;
 
@@ -324,8 +324,6 @@ export interface StoredTopic {
 export const statusOf = (o: Pick<OrderRow, 'opsStatus'>): OpsTaskStatusKey => (o.opsStatus as OpsTaskStatusKey | null) ?? 'scheduled';
 /** 还没开始制作：可以出 / 改选题、可以顺延。 */
 export const isOpen = (o: Pick<OrderRow, 'opsStatus' | 'opsStartedAt'>) => !o.opsStartedAt && OPS_OPEN_STATUSES.includes(statusOf(o));
-/** 被退回的任务已经由补进来的那条接替，不算进条数。 */
-export const isCounted = (o: Pick<OrderRow, 'opsStatus'>) => statusOf(o) !== 'rejected';
 const materialOf = (o: Pick<OrderRow, 'opsMaterial' | 'contentType'>): 'shoot' | 'ai' =>
   (o.opsMaterial as 'shoot' | 'ai' | null) ?? OPS_MATERIAL_BY_TYPE[(o.contentType ?? 'persona') as OpsContentType] ?? 'ai';
 
@@ -359,9 +357,9 @@ export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate
     publishAt: `${o.date}T${String(OPS_PUBLISH_HOUR).padStart(2, '0')}:00:00+08:00`,
     channels: null,
     status, statusAt: o.opsStatusAt?.toISOString() ?? null,
-    advisor: status === 'producing' || status === 'revising' || (material === 'shoot' && OPS_OPEN_STATUSES.includes(status)) ? 'director' : 'lead',
+    statusLabel: material === 'shoot' && OPS_OPEN_STATUSES.includes(status) ? OPS_AWAITING_MATERIAL_LABEL : OPS_STATUS_LABELS[status],
+    advisor: status === 'making' || (material === 'shoot' && OPS_OPEN_STATUSES.includes(status)) ? 'director' : 'lead',
     production: (o.opsProductionJson as OpsPlanTask['production']) ?? null,
-    replacesTaskId: o.opsReplacesId ?? null,
     swap: swapWith ? { deadline: shootDeadline(o.date), postponeTo: swapWith.date, pullForward: { taskId: swapWith.id, title: ctx.titles.get(swapWith.id) ?? null } } : null,
     metrics: (o.opsMetricsJson as OpsPostMetrics | null) ?? null,
     adjustedBy: adjust ? { reviewWeek: adjust.reviewWeek, title: adjust.title } : null,
@@ -372,7 +370,7 @@ export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate
 export async function grantTasks(row: OpsPlanGrant): Promise<{ stages: OpsPlanStageView[]; tasks: OpsPlanTask[]; rows: OrderRow[] }> {
   const rows = await prisma.casefileOrder.findMany({ where: { opsGrantId: row.id }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: ORDER_SELECT });
   const counts = new Map<number, number>();
-  rows.filter(isCounted).forEach((o) => counts.set(o.stageIndex ?? 0, (counts.get(o.stageIndex ?? 0) ?? 0) + 1));
+  rows.forEach((o) => counts.set(o.stageIndex ?? 0, (counts.get(o.stageIndex ?? 0) ?? 0) + 1));
   const stages = stageViews(row, counts);
   const ctx = {
     startDate: dateKey(row.startAt!),
@@ -440,7 +438,7 @@ export async function opsScheduleView(user: { id: string; tenantId: string }, gr
   const weekCount = Math.max(lastWeek, weekOf(startDate, lastStageEnd));
   const weeks = Array.from({ length: weekCount }, (_, i) => i + 1).map((week) => {
     const r = weekRange(startDate, week);
-    const ts = tasks.filter((t) => t.week === week && t.status !== 'rejected');
+    const ts = tasks.filter((t) => t.week === week);
     const mid = r.startDate < startDate ? startDate : r.startDate;
     const stageIndex = Math.max(0, stages.findIndex((s) => s.startDate <= mid && mid <= s.endDate));
     return {

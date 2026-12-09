@@ -14,13 +14,13 @@
 - 退款撤销后开通变为已撤销，未来任务清空。今天页的「补资料」提示、准备期、本周任务和页面对得上。
 - 第三段（选题、周复盘、制作回执）没在这一轮里，真实模型也还没验。
 
-### 2026-12-09 · 运营方案第三段：选题、素材标记、计划页、每周调整、制作回执（军师后端） · 影响面：新增 `/api/ops-plan/grants/:id/{topics,weeks/:week/*}`、`/api/s2s/ops-plan-productions`，两个定时任务 `ops-plan-topics`/`ops-plan-swap`，新表 `ops_plan_receipt`/`ops_plan_week_review`，`casefile_order` 加十列、`ops_plan_grant` 加三列；`/ops-plan/current`、`/schedule` 的任务字段扩展
+### 2026-12-09 · 运营方案第三段：选题、素材标记、计划页、每周调整、制作回执（军师后端） · 影响面：新增 `/api/ops-plan/grants/:id/{topics,weeks/:week/*}`、`/api/s2s/ops-plan-receipts`，两个定时任务 `ops-plan-topics`/`ops-plan-swap`，新表 `ops_plan_receipt`/`ops_plan_week_review`，`casefile_order` 加九列、`ops_plan_grant` 加三列；`/ops-plan/current`、`/schedule` 的任务字段扩展
 
 - 契约 `docs/OPS_PLAN_SEGMENT3_CONTRACT.md`（照统筹定的方向直接实现，对不上的列在第 9 节）。全部在 FeatureFlag `ops-plan` 后面，关着时用户接口 404、服务间 503、两个定时任务直接返回；小程序现有接口不变（回归同一串 27 个请求逐字一致）。
 - 选题：一周一次模型调用（`server/prompts/ops-plan-topics.md`），方法规则按 `scope` 拼进去；条数、日期、类型、素材由代码定，模型只写标题、排期原因、要点、拍摄要求。失败不写、不合格的那条保持「待出选题」，只写还没开始制作的任务；同一份开通每天最多调 5 次。定时每 2 小时补本周、周末 18 点后出下周，每周每天最多自动试一次。
 - 素材：开通排任务时按类型标 `shoot`/`ai`（照 Plan 画板），声量AI 据此决定自动制作还是等素材；拍摄要求由模型写。没传素材到发布前一天 20:00，与同阶段之后最近的 ai 任务对调日期，每条一次，记审计。
 - 周复盘：网页按条回填数据，数字和达标与否由代码算（按播放加权、没数据不算未达标），模型只写三句判断和至多 3 条「某类内容的选题方向怎么改」；采纳时重出下周这类、还没开始制作的任务的选题，条数日期类型不变，留改前改后记录，幂等，模型失败整批不改。
-- 制作回执（照声量AI §14）：每次制作状态变化发一条，状态取值与声量AI 一致（scheduled / awaiting_material / producing / pending_review / revising / approved / published / rejected / failed）；同一个 productionId 只认 seq 最大、`(source, productionId, seq)` 防重，同号不同内容 409；已发布记完成、撤销取消；用户退回时补一条同类型新任务（新 id）进计划，撤销退回且新任务没开工就删掉；同一任务的回执串行。
+- 制作回执（与声量AI §14.4 一致）：`POST /api/s2s/ops-plan-receipts`，事件 production_started / produced / approved / returned / published / production_failed；`(source, receiptId)` 防重、同号不同内容 409，按 `at` 判先后（旧的只存档），撤销是一条更晚的回执照改（离开已发布时取消完成）；退回清掉选题、同一个任务重出；同一任务的回执串行。
 - 任务给声量AI 登记用的字段补齐：`script`（易谋的分镜脚本，和选题同一次模型调用出）、`form/durationSec`、`publishAt`（默认 19:00）、`needsMaterial/materialHint`。
 - 守卫 `server/test/opsPlanSegment3.test.ts`（规则、权限、并发）。选题和周复盘**没有用真实模型验过**，见 `docs/agents/13-todo.md`。
 
