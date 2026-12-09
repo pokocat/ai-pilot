@@ -6,6 +6,14 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案第二段本地三边联调通过（军师 587a63c0） · 影响面：无代码改动
+
+- 联调环境：声量AI 前端和后端、本地账号中心、军师（模型 OneToken deepseek-v4.1-flash）。
+- 换票、建档、跳一题诊断都通过，诊断由真实模型出结果，3 条结论里 2 条有据、1 条按一般情况。方案排序和文字识别正常。
+- 开通通知三单都生效，每单排 78 条，第一条在第 3 天。军师重启期间，声量AI 第 3 次重试送达。
+- 退款撤销后开通变为已撤销，未来任务清空。今天页的「补资料」提示、准备期、本周任务和页面对得上。
+- 第三段（选题、周复盘、制作回执）没在这一轮里，真实模型也还没验。
+
 ### 2026-12-09 · 运营方案第三段：选题、素材标记、计划页、每周调整、制作回执（军师后端） · 影响面：新增 `/api/ops-plan/grants/:id/{topics,weeks/:week/*}`、`/api/s2s/ops-plan-productions`，两个定时任务 `ops-plan-topics`/`ops-plan-swap`，新表 `ops_plan_receipt`/`ops_plan_week_review`，`casefile_order` 加十列、`ops_plan_grant` 加三列；`/ops-plan/current`、`/schedule` 的任务字段扩展
 
 - 契约 `docs/OPS_PLAN_SEGMENT3_CONTRACT.md`（照统筹定的方向直接实现，对不上的列在第 9 节）。全部在 FeatureFlag `ops-plan` 后面，关着时用户接口 404、服务间 503、两个定时任务直接返回；小程序现有接口不变（回归同一串 27 个请求逐字一致）。
