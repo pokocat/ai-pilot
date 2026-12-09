@@ -328,6 +328,30 @@ describe('制作回执（声量AI §14.4）', () => {
     __clearFeatureCache();
     assert.equal((await s2s(R, receipt(g, task.id, 'w9:1', 'approved', at(80)))).status, 503);
   });
+
+  test('声量AI 服务测试冻结的 7 条真实回执（UTC 微秒、撤销发布、channels 为空数组）', async () => {
+    const { uid } = await newUser();
+    const g = await openGrant(uid, new Date());
+    const [task, other] = await rowsOf(g.grantId);
+    const w = 'opr_05d99d76046a485d9bcd14aa41994dc9';
+    const seqs = ['production_started', 'produced', 'production_started', 'produced', 'approved', 'published', 'approved'];
+    const ats = ['355440', '361002', '370118', '388507', '401276', '412943', '418381'].map((us) => `2026-12-09T20:01:58.${us}Z`);
+    const want = ['making', 'review', 'making', 'review', 'approved', 'published', 'approved'];
+    for (let k = 0; k < 7; k += 1) {
+      const body: Record<string, unknown> = { source: 'studio', receiptId: `${w}:${k + 1}`, orderNo: g.orderNo, taskId: task.id, event: seqs[k], at: ats[k], workId: w, revisionsLeft: k < 3 ? 2 : 1 };
+      if (seqs[k] === 'published') body.channels = ['抖音'];
+      const r = await s2s(R, body);
+      assert.equal(r.status, 200, `${k + 1}: ${JSON.stringify(r.body)}`);
+      assert.deepEqual(r.body, { status: 'recorded', taskStatus: want[k] }, `第 ${k + 1} 条`);
+      const row = (await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!;
+      assert.equal(row.done, seqs[k] === 'published', `第 ${k + 1} 条之后的完成标记`);
+    }
+    assert.equal((await prisma.casefileOrder.findUnique({ where: { id: task.id } }))!.doneAt, null, '撤销发布清掉完成时间');
+    // 任务 channels 为 null 时声量AI 发 []。
+    const empty = await s2s(R, { source: 'studio', receiptId: 'opr_x:1', orderNo: g.orderNo, taskId: other.id, event: 'published', at: '2026-12-09T20:02:00.000001Z', workId: 'opr_x', revisionsLeft: 2, channels: [] });
+    assert.equal(empty.status, 200, JSON.stringify(empty.body));
+    assert.equal(empty.body.taskStatus, 'published');
+  });
 });
 
 describe('周复盘与下周调整', () => {

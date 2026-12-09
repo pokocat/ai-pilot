@@ -174,7 +174,7 @@ interface OpsPlanReceiptRequest {
 | `published` | `published` | 同时标 `done=true`、`doneAt=at`：小程序案卷、复盘照常统计 |
 | `production_failed` | `failed` | 仍算已开始制作 |
 
-- **先后**：按 `at` 判断，比任务当前 `statusAt` 早的回执只存档、不改状态（同一时刻的照常生效）。
+- **先后**：按 `at` 判断，比任务当前 `statusAt` 早的回执只存档、不改状态（同一时刻的照常生效）。`at` 声量AI 发 UTC 微秒，军师存到毫秒；同一毫秒内的两条按到达先后，后到的生效（2026-12-09 用声量AI 服务测试冻结的 7 条真实回执核对过，`opsPlanSegment3.test.ts`）。
 - **撤销**：声量AI 的撤销是一条 at 更晚的新回执（待发布撤回到待确认发 `produced`，已发布撤回到待发布发 `approved`），照新状态改；离开 `published` 时取消 `done`。已退回的不能撤销。
 - **开始制作丢了**：`produced` / `approved` / `published` / `production_failed` 到的时候还没记过开始制作，就把这条的 `at` 记成开始制作的时间。
 - **防重**：`(source, receiptId)` 唯一。同号同内容返回第一次的结果；同号不同内容 409 `OPS_PLAN_RECEIPT_CONFLICT`。
