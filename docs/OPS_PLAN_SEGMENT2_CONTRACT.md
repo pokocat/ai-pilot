@@ -264,3 +264,77 @@ interface OpsPlanRankResult { ranking: OpsPlanRankItem[]; recommendedPlanId: str
 13. **重新回答后当天不能再诊断**：画板「重新回答」按钮只回到建档，第二次诊断要第二天。要「重新回答后可以再诊断一次」再说。
 14. **周期推荐**：画板「选择方案周期」三张卡是官方 30 / 90 / 全年；军师只在带来的目录里推荐，不自己造周期。
 15. **到期日不重算**：以通知里的 `endAt` 为准，排任务按阶段天数，二者不一致时任务可能早于或晚于到期日结束（声量AI 发布校验已要求阶段天数合计 = 周期）。
+
+## 10. 本地联调（三边：建档 → 诊断 → 方案市场 → 付款开通 → 第 1 天）
+
+军师这边只起 API，不起小程序、H5、运营后台。分支 `dev/ops-plan-32269c`，工作树 `/Users/donis/dev/ai-pilot/.claude/worktrees/ops-plan-32269c`（下称 `$WT`）。
+
+### 10.1 数据库：本机一个独立库，不用库副本
+
+用本机 Postgres 新建一个联调专用库，不碰 `junshi`（主检出在用）和 `junshi_test*`（测试会清库）。**不要拿生产或预发的库副本**：库里的 AI 凭证、支付配置都是真的。
+
+```bash
+createdb -h localhost junshi_dev_ops_plan
+cd $WT/server && npm ci
+DATABASE_URL="postgresql://$USER@localhost:5432/junshi_dev_ops_plan?schema=public" npx prisma db push   # 本仓没有 migrations 目录，加列都靠 db push
+DATABASE_URL="postgresql://$USER@localhost:5432/junshi_dev_ops_plan?schema=public" npm run db:seed      # 只灌本地种子：套餐、智能体。生产护栏会拒绝非本地库
+```
+
+### 10.2 起服务（经 devq 的服务槽）
+
+工作树里没有 `server/.env`，变量全部写在启动命令里。模型 key 不写进命令，从文件读（见 10.4）：
+
+```bash
+devq service start --name junshi-ops-plan --port 4000 --cwd $WT/server -- sh -c '
+  export DATABASE_URL="postgresql://$USER@localhost:5432/junshi_dev_ops_plan?schema=public"
+  export NODE_ENV=development PORT=4000 ADMIN_TOKEN=junshi-admin-dev
+  export ID_ISSUER=http://localhost:8098 ID_AUDIENCES=junshi-api
+  export JUNSHI_STUDIO_WEB_ENABLED=true JUNSHI_PLAN_GRANT_ENABLED=true
+  export AI_PROVIDER=openai OPENAI_BASE_URL=https://api.onetoken.love/v1 OPENAI_MODEL=deepseek-v4.1-flash
+  export OPENAI_API_KEY="$(cat ~/.onetoken/aistar-deepseek)"
+  exec npx tsx src/index.ts'
+```
+
+- `curl localhost:4000/api/health` 通了算起来了，用完 `devq service stop <id>`。
+- CORS：非生产环境已放行任意 `http://localhost:<端口>`，网页 3013 不用另配。
+
+### 10.3 打开两个开关
+
+开关存在库表 `feature_flag` 里，行不存在就当关。用 SQL 打开，或在运营后台「功能开关」页打开：
+
+```sql
+INSERT INTO feature_flag (id, enabled, "updatedAt") VALUES ('ops-plan', true, now()), ('biz-profile-context', true, now())
+ON CONFLICT (id) DO UPDATE SET enabled = EXCLUDED.enabled, "updatedAt" = now();
+```
+
+- 进程里缓存 60 秒，改完等一分钟或重启服务。
+- `biz-profile-context` 只影响对话里要不要带企业资料，联调诊断、开通用不到，可以不开。
+
+### 10.4 真实模型：本机用 OneToken 的便宜模型
+
+本机密钥的约定是 `~/.onetoken/<名字>`，一份文件放一个 key。按 10.2 的写法，启动时从 `~/.onetoken/aistar-deepseek` 读出来塞进环境变量，key 不进仓库，也不进 devq 的命令记录。
+
+- 接口：`https://api.onetoken.love/v1`，OpenAI 兼容协议。模型 `deepseek-v4.1-flash`，2026-12-09 实测能通。
+- 新库的四张 AI 配置表是空的，网关就用环境变量里的这一组。诊断、建档识别都走它。
+- 诊断仍回 503 `AI_UNAVAILABLE` 时：先确认 `OPENAI_API_KEY` 取到了值，再看服务日志 `[aiConfig]` 那一行。
+- 本机实在跑不通，就只能在预发看真实诊断。这个分支还没部署预发。
+
+### 10.5 账号中心：网页换票、开通通知的机器令牌
+
+声量AI 本地的账号中心是 `http://localhost:8098`（AIStarEcosystem 的 `infra/scripts/studio-local-identity.py`，配置在 `infra/local/studio-identity.yml`）。军师配 `ID_ISSUER=http://localhost:8098`，去这个地址取公钥验签。这份本地配置**现在缺两项**，是声量AI 那边的配置，军师改不了：
+
+1. **网页换票**：`web-aiavatar-local` 要能用 RFC 8693 换出 `aud=junshi-api` 的令牌，写法照生产 `web-aiavatar` 那一条。不加的话，网页调军师都会 401。
+2. **开通通知的机器令牌**：要登记客户端 `aistar-junshi-grant`，`client_credentials`、`aud=junshi-plan-grant`、`scope=junshi:plan.grant`，client secret 本地随便定。声量AI 后端的 `aep.junshi.plan.base-url / client-id / client-secret` 指向这个本地账号中心，军师接收端不用改：`JUNSHI_PLAN_GRANT_AUDIENCE` 和 `JUNSHI_PLAN_GRANT_CLIENT_ID` 都用默认值。
+3. **用户令牌**：军师按 `phone_verified=true` 首登建档。本地测试账号要有已验证的手机号，否则会回 403 `PHONE_BINDING_REQUIRED`。
+
+声量AI 后端要把军师的地址配成 `http://localhost:4000`，开通接口是 `POST /api/s2s/ops-plan-openings`。
+
+### 10.6 联调时看什么
+
+| 环节 | 军师这边怎么核对 |
+|---|---|
+| 首登 | `SELECT id, "identityUid" FROM app_user ORDER BY "createdAt" DESC LIMIT 3;` |
+| 诊断 | `GET /api/business-profile/diagnosis` 的 `diagnosis.findings[].basis`；表 `user_journey` 的 `opsDiagnosisJson` |
+| 开通 | `SELECT "orderNo", status, "scheduledCount" FROM ops_plan_grant ORDER BY "createdAt" DESC;`，挂起的单子用户进军师后变 `active` |
+| 第 1 天 | `GET /api/ops-plan/current`（第 1、2 天没有任务，第 3 天起才有）；`SELECT date, "contentType", "stageIndex" FROM casefile_order WHERE "opsGrantId"='…' ORDER BY date LIMIT 10;` |
+| 撤销 | `POST /api/s2s/ops-plan-openings/revoke` 之后，未做完的未来任务被删掉，`status='revoked'` |
