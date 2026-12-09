@@ -1,0 +1,223 @@
+// 运营方案第五段：参谋团页（画板 6.2）——权限、通知频率、今天的协作、接下来 7 天、专项与数据参谋。
+// 契约 docs/OPS_PLAN_SEGMENT5_CONTRACT.md §3、§6。
+import { Prisma, type OpsPlanGrant } from '@prisma/client';
+import { z } from 'zod';
+import type { ChatReply, OpsAdvisorKey, OpsSpecialistCard, OpsTeamView } from '../../../shared/contracts';
+import { prisma } from '../db.js';
+import { now, dateKey } from './clock.js';
+import { featureFlagPayload } from './featureFlag.js';
+import {
+  OPS_ADVISORS, OPS_CADENCES, OPS_CORE_ADVISORS, OPS_PLUS_ADVISORS, isCoreAdvisor, type OpsCadence,
+} from '../data/opsAdvisors.js';
+import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
+import { addDays, mondayOf, weekOf } from './opsSchedule.js';
+
+type Actor = { id: string; tenantId: string };
+type Mode = 'auto' | 'confirm';
+export type AdvisorSettings = Map<string, { cadence: OpsCadence; grants: Record<string, Mode> }>;
+
+/** 开通时的四个权限：auto → 直接做，confirm / off → 先问你（off 也按最保守的先问你）。 */
+function openingPerms(row: OpsPlanGrant): Record<string, string> {
+  const s = row.settingsJson as { permissions?: Record<string, string> } | null;
+  return s?.permissions ?? {};
+}
+
+export async function advisorSettings(row: OpsPlanGrant): Promise<AdvisorSettings> {
+  const saved = new Map((await prisma.opsAdvisorSetting.findMany({ where: { grantId: row.id } })).map((r) => [r.advisorKey, r]));
+  const opening = openingPerms(row);
+  const out: AdvisorSettings = new Map();
+  for (const k of OPS_CORE_ADVISORS) {
+    const def = OPS_ADVISORS[k];
+    const s = saved.get(k);
+    const over = (s?.grantsJson as Record<string, Mode> | null) ?? {};
+    const grants: Record<string, Mode> = {};
+    for (const g of def.grants!) {
+      const o = g.openingKey ? opening[g.openingKey] : undefined;
+      grants[g.key] = over[g.key] ?? (o === 'auto' ? 'auto' : o === 'confirm' || o === 'off' ? 'confirm' : g.def);
+    }
+    out.set(k, { cadence: (OPS_CADENCES as readonly string[]).includes(s?.cadence ?? '') ? s!.cadence as OpsCadence : 'daily', grants });
+  }
+  return out;
+}
+
+export const permOf = (s: AdvisorSettings, advisor: string, key: string): Mode => s.get(advisor)?.grants[key] ?? 'confirm';
+
+// —— 专项参谋（按次，扣费在声量AI；默认关） ——
+
+interface SpecialistConfig { enabled?: boolean; advisors?: Record<string, { points?: number }> }
+
+/** 冻结 / 结算 / 释放接口和声量AI 对齐前，一律暂未开放（第 6 节）。 */
+export const SPECIALIST_BILLING_READY = false;
+
+export async function specialistCards(): Promise<OpsSpecialistCard[]> {
+  const cfg = ((await featureFlagPayload('ops-plan')) as { specialists?: SpecialistConfig } | null)?.specialists ?? {};
+  return OPS_PLUS_ADVISORS.map((k) => {
+    const d = OPS_ADVISORS[k];
+    const points = Number(cfg.advisors?.[k]?.points);
+    const open = SPECIALIST_BILLING_READY && cfg.enabled === true && Number.isInteger(points) && points > 0;
+    return { key: k as OpsAdvisorKey, name: d.name, title: d.title, skills: d.skills, duty: d.duty, out: d.out!, open, points: open ? points : null };
+  });
+}
+
+export async function requestSpecialist(user: Actor, grantId: string, key: string): Promise<never> {
+  await userGrant(user, grantId);
+  const card = (await specialistCards()).find((c) => c.key === key);
+  if (!card) throw new OpsPlanError('没有这位参谋', 404, 'OPS_ADVISOR_NOT_FOUND');
+  throw new OpsPlanError(`${card.name}暂未开放`, 409, 'OPS_SPECIALIST_CLOSED');
+}
+
+// —— 参谋团页 ——
+
+const firstLine = (t: string, n = 40) => {
+  const s = t.replace(/\s+/g, ' ').trim();
+  const cut = s.search(/[。！？\n]/);
+  const one = cut > 0 ? s.slice(0, cut + 1) : s;
+  return one.length > n ? `${one.slice(0, n)}…` : one;
+};
+
+const DATA_ADVISORS = ['shu', 're', 'ping', 'intel'];
+
+export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeamView> {
+  const row = await userGrant(user, grantId);
+  const settings = await advisorSettings(row);
+  const today = dateKey(now());
+  const startDate = dateKey(row.startAt!);
+  const endDate = row.endAt ? dateKey(row.endAt) : startDate;
+  const { stages, tasks } = await grantTasks(row);
+  const stage = stages.find((s) => s.startDate <= today && today <= s.endDate) ?? null;
+  const day = today < startDate ? 0 : Math.round((Date.parse(today) - Date.parse(startDate)) / 86_400_000) + 1;
+  const totalDays = Math.max(1, Math.round((Date.parse(endDate) - Date.parse(startDate)) / 86_400_000) + 1);
+  const monday = mondayOf(today);
+  const sunday = addDays(monday, 6);
+
+  const session = await prisma.session.findFirst({ where: { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId }, select: { id: true } });
+  const since = new Date(`${monday}T00:00:00+08:00`);
+  const msgs = session ? await prisma.message.findMany({
+    where: { sessionId: session.id, role: 'assistant' }, orderBy: { createdAt: 'desc' }, take: 300,
+    select: { contentJson: true, createdAt: true },
+  }) : [];
+  const replies = msgs.map((m) => ({ at: m.createdAt, c: m.contentJson as unknown as ChatReply })).filter((m) => m.c?.ops);
+
+  // 每位：本周做完的事 = 回答里做成的动作；易谋另算本周出好的选题，诸葛另算本周生成的复盘。
+  const log = new Map<string, { at: string; text: string }[]>(OPS_CORE_ADVISORS.map((k) => [k, []]));
+  const pending = new Map<string, number>();
+  for (const r of replies) {
+    const a = r.c.ops!.action;
+    const k = r.c.ops!.advisor;
+    if (a?.mode === 'confirm' && a.state === 'pending') pending.set(k, (pending.get(k) ?? 0) + 1);
+    if (a?.state === 'done' && r.at >= since && a.result) log.get(k)?.push({ at: r.at.toISOString(), text: a.result });
+  }
+  for (const t of tasks) {
+    if (t.date >= monday && t.date <= sunday && t.title) log.get('bian')!.push({ at: `${t.date}T00:00:00+08:00`, text: `写好《${t.title}》` });
+  }
+  const reviews = await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id, generatedAt: { gte: since } }, select: { week: true, generatedAt: true } });
+  for (const r of reviews) log.get('jun')!.push({ at: r.generatedAt!.toISOString(), text: `生成第 ${r.week} 周复盘` });
+
+  const advisors = OPS_CORE_ADVISORS.map((k) => {
+    const d = OPS_ADVISORS[k];
+    const s = settings.get(k)!;
+    const mine = log.get(k)!.sort((a, b) => b.at.localeCompare(a.at));
+    const p = pending.get(k) ?? 0;
+    const latest = replies.find((r) => r.c.ops!.advisor === k);
+    return {
+      key: k as OpsAdvisorKey, name: d.name, role: d.role,
+      state: (p ? '待你处理' : mine.length ? '已完成' : '空闲') as '待你处理' | '已完成' | '空闲',
+      doing: latest ? firstLine(latest.c.text ?? '') : null,
+      pending: p,
+      watch: d.watch ?? [],
+      log: mine.slice(0, 5),
+      grants: d.grants!.map((g) => ({ key: g.key, label: g.label, mode: s.grants[g.key] })),
+      cadence: s.cadence,
+    };
+  });
+  const pendingTotal = [...pending.values()].reduce((a, b) => a + b, 0);
+
+  const todayStart = new Date(`${today}T00:00:00+08:00`);
+  const chain: OpsTeamView['chain'] = replies.filter((r) => r.at >= todayStart).reverse()
+    .map((r) => ({ advisor: r.c.ops!.advisor, at: r.at.toISOString(), text: firstLine(r.c.ops!.action?.result ?? r.c.text ?? '') }));
+  if (pendingTotal) chain.push({ advisor: null, at: now().toISOString(), text: `待你处理：${pendingTotal} 项` });
+
+  return {
+    lead: { stageName: stage?.name ?? '', day, totalDays },
+    weekDone: [...log.values()].reduce((a, b) => a + b.length, 0),
+    pending: pendingTotal,
+    advisors,
+    chain,
+    upcoming: await upcomingOf(row, tasks, today),
+    specialists: await specialistCards(),
+    dataAdvisors: DATA_ADVISORS.map((k) => { const d = OPS_ADVISORS[k]; return { key: k, name: d.name, role: d.role, duty: d.duty, needs: d.needs! }; }),
+  };
+}
+
+type Task = Awaited<ReturnType<typeof grantTasks>>['tasks'][number];
+
+/** 接下来 7 天：由计划推出来（制作、每天的安排提醒、周六提醒回填、回填后的复盘）。 */
+async function upcomingOf(row: OpsPlanGrant, tasks: Task[], today: string): Promise<OpsTeamView['upcoming']> {
+  const paused = new Set((await prisma.opsUpcomingPause.findMany({ where: { grantId: row.id }, select: { itemKey: true } })).map((p) => p.itemKey));
+  const last = addDays(today, 6);
+  const items: Omit<OpsTeamView['upcoming'][number], 'paused'>[] = [];
+  for (const t of tasks) {
+    if (t.date < today || t.date > last || !(t.status === 'scheduled' || t.status === 'returned')) continue;
+    const name = t.title ? `《${t.title}》` : t.contentLabel;
+    items.push(t.material === 'shoot'
+      ? { key: `make:${t.id}`, at: `${t.date} 素材上传后`, advisor: 'bian', text: `${name}：交给 Agent 剪辑` }
+      : { key: `make:${t.id}`, at: `${addDays(t.date, -1)} 20:00`, advisor: 'bian', text: `${name}：交给 Agent 制作` });
+  }
+  const reminder = (row.settingsJson as { reminderTime?: string | null } | null)?.reminderTime;
+  if (reminder) {
+    const hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(now());
+    const date = hhmm < reminder ? today : addDays(today, 1);
+    items.push({ key: `remind:${date}`, at: `${date} ${reminder}`, advisor: 'jun', text: '在微信发送当天安排' });
+  }
+  const startDate = dateKey(row.startAt!);
+  const saturday = addDays(mondayOf(today), 5);
+  const week = Math.max(1, weekOf(startDate, today));
+  items.push({ key: `backfill:${week}`, at: `${saturday} 20:00`, advisor: 'jun', text: '提醒你回填本周数据' });
+  items.push({ key: `review:${week}`, at: '回填后', advisor: 'jun', text: `生成第 ${week} 周复盘` });
+  return items.map((i) => ({ ...i, advisor: i.advisor as OpsAdvisorKey, paused: paused.has(i.key) }));
+}
+
+const settingSchema = z.object({
+  cadence: z.enum(OPS_CADENCES).optional(),
+  grants: z.record(z.string().max(40), z.enum(['auto', 'confirm'])).optional(),
+}).strict();
+
+export async function updateAdvisorSetting(user: Actor, grantId: string, key: string, body: unknown): Promise<OpsTeamView> {
+  const row = await userGrant(user, grantId);
+  if (!isCoreAdvisor(key)) throw new OpsPlanError('没有这位参谋', 404, 'OPS_ADVISOR_NOT_FOUND');
+  const parsed = settingSchema.safeParse(body ?? {});
+  if (!parsed.success) throw new OpsPlanError('参数不合法', 400, 'BAD_REQUEST');
+  const allowed = new Set(OPS_ADVISORS[key].grants!.map((g) => g.key));
+  const grants = parsed.data.grants ?? {};
+  if (Object.keys(grants).some((g) => !allowed.has(g))) throw new OpsPlanError('这位参谋没有这项权限', 400, 'BAD_REQUEST');
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsadvisor:${row.id}:${key}`}))`;
+    const cur = await tx.opsAdvisorSetting.findUnique({ where: { grantId_advisorKey: { grantId: row.id, advisorKey: key } } });
+    const merged = { ...((cur?.grantsJson as Record<string, Mode> | null) ?? {}), ...grants };
+    await tx.opsAdvisorSetting.upsert({
+      where: { grantId_advisorKey: { grantId: row.id, advisorKey: key } },
+      create: { grantId: row.id, advisorKey: key, cadence: parsed.data.cadence ?? 'daily', grantsJson: merged as Prisma.InputJsonValue },
+      update: { ...(parsed.data.cadence ? { cadence: parsed.data.cadence } : {}), grantsJson: merged as Prisma.InputJsonValue },
+    });
+  });
+  return opsTeamView(user, grantId);
+}
+
+const pauseSchema = z.object({ key: z.string().regex(/^(make|remind|backfill|review):[A-Za-z0-9_:-]{1,64}$/), paused: z.boolean() }).strict();
+
+export async function setUpcomingPause(user: Actor, grantId: string, body: unknown): Promise<OpsTeamView> {
+  const row = await userGrant(user, grantId);
+  const parsed = pauseSchema.safeParse(body ?? {});
+  if (!parsed.success) throw new OpsPlanError('参数不合法', 400, 'BAD_REQUEST');
+  const where = { grantId_itemKey: { grantId: row.id, itemKey: parsed.data.key } };
+  if (parsed.data.paused) await prisma.opsUpcomingPause.upsert({ where, create: { grantId: row.id, itemKey: parsed.data.key }, update: {} });
+  else await prisma.opsUpcomingPause.deleteMany({ where: { grantId: row.id, itemKey: parsed.data.key } });
+  return opsTeamView(user, grantId);
+}
+
+/** 第四段按周回填保存后：诸葛「你回填后生成周复盘」是直接做时由服务端接着生成；「按复盘调整下周计划」也是直接做时接着采纳。 */
+export async function weeklyReviewAfterFill(row: OpsPlanGrant): Promise<'none' | 'auto' | 'auto_apply'> {
+  const s = await advisorSettings(row);
+  if (permOf(s, 'jun', 'weekly_review') !== 'auto') return 'none';
+  return permOf(s, 'jun', 'adjust_plan') === 'auto' ? 'auto_apply' : 'auto';
+}

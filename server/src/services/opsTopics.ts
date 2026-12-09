@@ -14,7 +14,7 @@ import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_METRIC_LABELS, OPS_OPEN_
 import { profileSnapshot } from './businessProfile.js';
 import { readOnboardingState } from './bizOnboarding.js';
 import { gatherEvidence, missingOf, verifyBasis, type Evidence } from './opsDiagnosis.js';
-import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type OrderRow, type StoredTopic } from './opsPlanGrant.js';
+import { OpsPlanError, grantTasks, isOpen, snapshotOf, statusOf, userGrant, type OrderRow, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { isFeatureEnabled } from './featureFlag.js';
 
@@ -151,6 +151,8 @@ export interface TopicRunOptions {
   directions?: TopicDirection[];
   /** 已经由调用方预占过次数（周调整共用周复盘的次数）。 */
   skipReserve?: boolean;
+  /** 周调整：已做好、还没发布的（待确认 / 已确认）也改选题，之后放回待确认。 */
+  includeMade?: boolean;
 }
 
 /** 生成并核对，返回每条任务的新选题；不写库。模型失败抛 503 / 502。 */
@@ -160,7 +162,7 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
   const { stages, rows } = await grantTasks(row);
   const inWeek = rows.filter((o) => weekOf(startDate, o.date) === week);
   const want = opts.taskIds ? new Set(opts.taskIds) : null;
-  const targets = inWeek.filter((o) => isOpen(o) && (want ? want.has(o.id) : true) && (opts.overwrite || !o.opsTopicJson));
+  const targets = inWeek.filter((o) => (isOpen(o) || (opts.includeMade && isMadeUnpublished(o))) && (want ? want.has(o.id) : true) && (opts.overwrite || !o.opsTopicJson));
   if (!targets.length) return { targets, topics: new Map() };
   if (!opts.skipReserve) await reserveTopicRun(row.id);
 
@@ -204,6 +206,23 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
     });
   }
   return { targets, topics };
+}
+
+/** 周调整：已做好、还没发布的内容（待确认 / 已确认）。正在制作、已发布、制作失败的不算。 */
+export const OPS_REOPEN_STATUSES = ['review', 'approved'] as const;
+export const isMadeUnpublished = (o: Pick<OrderRow, 'opsStatus'>) => (OPS_REOPEN_STATUSES as readonly string[]).includes(statusOf(o));
+
+/** 周调整：给已做好、还没发布的任务改选题（状态仍是待确认 / 已确认才写）。返回写进去的。 */
+export async function writeMadeTopics(tx: Prisma.TransactionClient, topics: Map<string, StoredTopic>, extra: (taskId: string) => Prisma.CasefileOrderUpdateManyMutationInput): Promise<string[]> {
+  const written: string[] = [];
+  for (const [taskId, topic] of topics) {
+    const r = await tx.casefileOrder.updateMany({
+      where: { id: taskId, opsStatus: { in: [...OPS_REOPEN_STATUSES] } },
+      data: { opsTopicJson: topic as unknown as Prisma.InputJsonValue, ...extra(taskId) },
+    });
+    if (r.count) written.push(taskId);
+  }
+  return written;
 }
 
 /** 按条件写：只写仍未开始制作的；overwrite=false 时只写仍没有选题的。返回写进去的条数。 */

@@ -24,11 +24,19 @@ export async function series(userId: string, weeks = 8): Promise<{ weekStart: st
 }
 
 /** 注入【经营序列】块：本周各指标 + 与行业中位 p50 的差（服务端算）。无数据 → null。 */
-export async function bizMetricBlock(userId: string, industry: string | null | undefined): Promise<string | null> {
+export async function bizMetricBlock(
+  userId: string, industry: string | null | undefined,
+  /** 有生效中运营方案时：运营方案里已确认的经营数据（为准）；同 key 的周报项不再出。没有运营方案传 null / 不传，行为不变。 */
+  ops?: { key: string; label: string; unit: string; value: number; periodLabel: string | null }[] | null,
+): Promise<string | null> {
   const rows = await prisma.bizMetricWeekly.findMany({ where: { userId }, orderBy: { weekStart: 'desc' }, take: 1 });
   const metrics = rows.length ? ((rows[0].metricsJson ?? {}) as Record<string, number>) : {};
+  if (ops?.length) {
+    const opsKeys = new Set(ops.map((o) => o.key));
+    for (const k of Object.keys(metrics)) if (opsKeys.has(k)) delete metrics[k];
+  }
   const keys = Object.keys(metrics);
-  if (!keys.length) return null;
+  if (!keys.length && !ops?.length) return null;
   const benchmarks = industry
     ? await prisma.industryBenchmark.findMany({ where: { industry, enabled: true, metricKey: { in: keys }, p50: { not: null } }, select: { metricKey: true, metricName: true, unit: true, p50: true } })
     : [];
@@ -43,5 +51,7 @@ export async function bizMetricBlock(userId: string, industry: string | null | u
     }
     return `${k} ${v}`;
   });
-  return `【经营序列（本周实报，与行业基准的差为系统所算，禁止自行推算）】\n${lines.join('\n')}`;
+  if (!ops?.length) return `【经营序列（本周实报，与行业基准的差为系统所算，禁止自行推算）】\n${lines.join('\n')}`;
+  const opsLines = ops.map((o) => `${o.label}${o.periodLabel ? `（${o.periodLabel}）` : ''} ${o.value}${o.unit}`);
+  return `【经营数据（运营方案里老板确认过的为准；其余为周报实报，与行业基准的差为系统所算，禁止自行推算）】\n${[...opsLines, ...lines].join('\n')}`;
 }

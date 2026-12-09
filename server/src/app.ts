@@ -1,5 +1,6 @@
 // 应用工厂：构建并注册所有路由的 Fastify 实例（不监听端口）。
 // index.ts 用它来 listen；集成测试用它来 app.inject(...) 免端口直测。
+import { hasActiveOpsGrant } from './services/opsPlanGrant.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { serviceProfile, shouldRegister, shouldRunJunshiWorkers } from './serviceProfile.js';
 import cors from '@fastify/cors';
@@ -271,6 +272,9 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       // 限流、各路由自身的 401/403 全都照常。
       if (path.startsWith('/api/video/') && identity.aud.includes(QUICKREEL_AUDIENCE)) return;
       const state = await planGateState(userId);
+      // 运营方案（声量AI 卖的）和军师套餐分开：只买了运营方案、没有军师套餐（或军师套餐过期）的用户，
+      // 运营方案自己的写接口（回填、选题、参谋团对话……）照常可用。docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2.2。
+      if (state !== 'active' && path.startsWith('/api/ops-plan/') && await hasActiveOpsGrant(userId)) return;
       if (state === 'none') {
         if (ALLOW_NONE_ONLY.has(`${req.method} ${path}`)) return;
         if (ALLOW_NONE_PREFIX.some((p) => path === p || path.startsWith(`${p}/`))) return;

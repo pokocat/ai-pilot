@@ -1,0 +1,239 @@
+# 运营方案第五段契约：参谋团对话与参谋团页（军师后端）
+
+> 2026-12-09。对应画板 6.1「对话栏」（`Advisors`）、6.2「参谋团」（`Team`）；声量AI `docs/ops-plan-system-design.md` §5、§7。
+> 都在开关 `ops-plan` 后面（关着 404）。对话走现有军师对话的持久生成链路（`GenerationJob` + Worker + 同一套 SSE 事件），不另起一套；入口放在 `/api/ops-plan/` 下面，跟运营方案的开关和权限走。
+> 末尾第 9 节列和画板 / 方向对不上的地方，第 10 节是要统筹定的事。
+
+## 1. 参谋
+
+| key | 名字 | 角色 | 层级 | 管什么 |
+|---|---|---|---|---|
+| `jun` | 诸葛 | 军师 | core | 制定计划，每周按你回填的数据复盘 |
+| `bian` | 易谋 | 编导 | core | 写选题和脚本，交给 Agent 制作 |
+| `ip` | 鸣璋 | IP | core | 定老板人设和出镜方式，把住每条内容的口吻 |
+| `grow` | 青衍 | 增长 | core | 设计获客和成交活动，带老客户复购 |
+| `copy` | 墨言 | 文案 | core | 写标题、卖点文案和评论回复，你复制就能用 |
+| `strat` `ops` `poster` `promo` `brand` `model` `fund` `org` | 观澜、照微、绘章、影湛、声澜、构衡、泓策、云枢 | 专项 | plus | 按次使用（第 6 节） |
+| `shu` `re` `ping` `intel` | 徐数、马潮、婉儿、察远 | 数据 | data | 待上线，只展示 |
+
+- 名字、角色、头衔、技能、职责、关注的事、权限项都在 `server/src/data/opsAdvisors.ts`，接口下发，前端不写死。头像、颜色是前端的。
+- 人设和说话方式在 `server/prompts/ops-advisor-<key>.md`（core 五位、plus 八位各一份）；路由提示词 `ops-advisor-route.md`。
+- 方案内容里没有「启用哪些参谋」这个字段，所以每份方案都是 core 五位；plus 按第 6 节的配置；data 恒为待上线（第 9 节第 1 条）。
+
+## 2. 对话
+
+### 2.1 一份开通一个对话
+
+`GET /api/ops-plan/grants/:id/chat?advisor=all|<key>&before=<messageId>&limit=30` → `OpsChatView`（第一次调用时建好这份开通的对话：`Session.opsGrantId = grantId`）。`before` 是上一页最旧一条的 id，往前翻。
+
+```ts
+type OpsAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy' | 'strat' | 'ops' | 'poster' | 'promo' | 'brand' | 'model' | 'fund' | 'org';
+interface OpsAdvisorCard { key: OpsAdvisorKey; name: string; role: string; title: string; skills: string; duty: string; tier: 'core' | 'plus' | 'data' }
+interface OpsChatView {
+  sessionId: string;
+  header: { planName: string; stageLine: string | null; diagnosed: boolean; sellJunshiPlan: false };
+  advisors: (OpsAdvisorCard & { pending: number })[];   // core 五位，pending = 待你处理的条数（画板标签上的数字）
+  specialists: OpsSpecialistCard[];                      // 第 6 节
+  generating: { generationId: string; advisor: OpsAdvisorKey } | null;   // 正在想的那一位
+  messages: OpsChatMessage[];                            // 旧的在前（用户的和参谋的回答；交接、接话都挂在回答上）
+  hasMore: boolean;
+  dailyLeft: number;                                     // 今天还能发几条
+}
+interface OpsChatMessage {
+  id: string; at: string;
+  mine: boolean;
+  to: OpsAdvisorKey | null;            // 用户 @ 的参谋；null = 发给全部（诸葛分配）
+  advisor: OpsAdvisorKey | null;       // 回答的参谋
+  text: string;
+  handoff: { from: 'jun'; to: OpsAdvisorKey; text: string } | null;   // 诸葛分给别人时的交接说明
+  relay: { advisor: OpsAdvisorKey; text: string }[];                  // 同一次回答里其他参谋接的话（最多 2 条）
+  quote: string | null;                // 可以直接复制的一段（评论回复、朋友圈文案）
+  tool: { name: string; input: string; output: string } | null;       // 本段恒为 null（第 9 节第 4 条）
+  action: OpsChatAction | null;        // 2.4
+  asks?: ChatAsk[]; truncated?: boolean;   // 现有对话的字段照旧
+}
+```
+
+- `advisor=<key>` 按人筛选：这位说的、发给这位的、交接给这位的、接话里有这位的。
+- `header.sellJunshiPlan` 恒 `false`：开通运营方案后左侧不卖「开通军师」。`diagnosed` 看诊断接口有没有结果（同第二段 `/business-profile/diagnosis`），不看有没有案卷。`stageLine` 如「定位期 · 第 23 天」。
+- `GET /api/ops-plan/current` 也加上 `diagnosed`、`sellJunshiPlan`，没打开对话时也能用：有生效中的开通时 `sellJunshiPlan:false`；没有时返回 `{ grant: null, diagnosed, sellJunshiPlan: true }`（现有左侧照旧）。
+
+### 2.2 发消息
+
+`POST /api/ops-plan/grants/:id/chat`（SSE，`Cache-Control: no-cache, no-transform`），body `OpsChatSend`：
+
+```ts
+{ text: string; clientRequestId: string; refs?: MessageRef[]; to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy' }
+```
+
+- 写进这份开通的对话（不用传 sessionId）。`to` 只能是 core 五位，其他 400；要找专项参谋走第 6 节。开通已撤销 409 `OPS_PLAN_REVOKED`；今天的条数用完 429 `OPS_CHAT_DAILY_LIMIT`（第 10 节）。
+- SSE 事件和 `/generate` 一样（`generation`、`meta`、`snapshot`、`token`、`chat`、`done`……），在 `generation` 之后多一个 `event: advisor`，`data: { advisor, to, handoff }`，前端据此显示「XX 正在思考」。流式的 `token` 是原文，从 `<ops>` 开始不要显示；`chat` 事件和落库的正文已经去掉了协议块。
+- 一次只有一位参谋在想：同一对话已有在途回答时照现有规则 409 `GENERATION_IN_PROGRESS`（带 `generationId`，可用 `/api/generations/:id/stream` 接回）。
+- 同一 `clientRequestId` 重发：接回原来那一轮，参谋不重新分配，也不再记一条。
+- **谁能用**：运营方案在期内即可，默认不要求军师套餐、不扣军师 token 额度；可由开关切成要求（第 10 节）。为此套餐禁写闸对 `/api/ops-plan/` 下的写接口放行「有生效中、未到期的开通」的用户；第三、四段的回填、出选题等写接口也一并受益（此前只买运营方案的用户会被 403 `PLAN_REQUIRED` 拦）。
+- 参谋团对话不在现有会话列表和搜索里出现；现有 `/generate` 往参谋团对话里写一律 404 `SESSION_NOT_FOUND`。
+
+### 2.3 谁来接话（代码定，不让模型自由串场）
+
+1. 用户 `@` 了谁就是谁。
+2. 没 `@`：先按关键词（脚本、选题、开头 → 易谋；人设、出镜、露脸、口头禅 → 鸣璋；团购、定价、活动、老客、复购 → 青衍；评论、回复、文案、朋友圈、标题 → 墨言）。只命中一位就是他。
+3. 一位都没命中或命中多位：调一次便宜的辅助模型（`gateway.rawText` aux 档，`ops-advisor-route.md`），只能从 core 五位里挑一个；失败或答非所问就由诸葛接。
+4. 不是诸葛接、用户也没 `@` 时，消息带交接说明：`诸葛把这条交给易谋（编导）`。
+5. 路由结果在建单时冻结进生成任务，Worker 不再重算。参谋团对话不推进军师诊断轮次，也不用军师的模式导引，换成参谋的身份、权限、协议和材料。
+
+### 2.4 参谋能读什么、能做什么
+
+**读**（拼进这一轮的系统提示词，代码算好的数字照抄）：企业资料（已确认的和待确认的分开写）、诊断结论、方案名与阶段、第几天、本周和下周的任务（日期、类型、标题、状态）、最近一周的回填数字和缺口、最近一份复盘的判断。参谋的人设、职责、权限也在里面。
+
+**做**：参谋在回答末尾附一个协议块（同现有 `ask` 的做法，流式时前端从 `<ops>` 开始不显示，`done` 后的正文已去掉），服务端解析成 `relay`、`quote`、`tool`、`action`。动作只有下面几种，都走已有的服务，**不碰钱和额度**：
+
+| `action.type` | 谁会提 | 做什么 | 权限项（第 3 节） |
+|---|---|---|---|
+| `retopic` `{ taskId, direction }` | 易谋、青衍 | 按这个方向重出这条任务的选题（同第三段出选题，只动还没开始制作的） | 易谋 `swap_topics`；青衍 `campaign_adjust` |
+| `apply_week` `{ week }` | 诸葛 | 采纳那一周复盘的全部调整（同 `POST …/review/apply`） | 诸葛 `adjust_plan` |
+| `revise` `{ taskId, note }` | 易谋 | 对这条成片提修改意见 | 恒为先问你；执行在声量AI（前端调声量AI 的修改接口后回报，见下） |
+| `record_profile` `{ key, value }` | 都可以 | 记进企业资料，状态「待确认」（同第一段 `origin:'chat'`） | 恒为直接做（本来就要你确认） |
+| `record_biz` `{ key, value, month? }` | 诸葛、青衍 | 记进经营数据，状态「待确认」（第四段 4.1） | 恒为直接做 |
+
+```ts
+interface OpsChatAction {
+  type: 'retopic' | 'apply_week' | 'revise' | 'record_profile' | 'record_biz';
+  label: string;                         // 按钮文字，如「调整计划」「查看并确认」
+  params: Record<string, unknown>;
+  state: 'pending' | 'running' | 'done' | 'rejected' | 'failed';   // running = 服务端正在做
+  mode: 'auto' | 'confirm';              // 按权限：auto 已直接做；confirm 等你点
+  result: string | null;                 // 「已把《…》的选题换成…」；failed 时是原因
+}
+```
+
+- `mode:'auto'` 的动作在回答落库、这一轮收尾后由服务端直接做，`state` 经 `running` 变 `done` / `failed`。前端看到 `running` 隔几秒再拉一次对话。
+- `mode:'confirm'` 的动作等用户：`POST /api/ops-plan/grants/:id/chat/actions/:messageId`，body `{ decision: 'accept' | 'reject' }` → 返回这条 `OpsChatMessage`。已处理过的再点返回 409 `OPS_ACTION_SETTLED`。
+- `revise`：用户点「提交修改」后，前端先调声量AI 的修改接口，成功再调上面的接口 `{ decision: 'accept', result: '已提交修改' }`；军师只记状态。
+- 参数不合法（任务不属于这份开通、已开始制作等）的动作直接丢掉，不出按钮。
+
+## 3. 参谋团页（画板 6.2）
+
+`GET /api/ops-plan/grants/:id/team` → `OpsTeamView`
+
+```ts
+interface OpsTeamView {
+  lead: { stageName: string; day: number; totalDays: number };          // 「定位期 · 第 23 天」
+  weekDone: number; pending: number;                                     // 「本周完成 31 项，4 项待确认」
+  advisors: {
+    key: OpsAdvisorKey; name: string; role: string;
+    state: '待你处理' | '已完成' | '空闲';
+    doing: string | null;                 // 最近一句
+    pending: number;
+    watch: string[];                      // 「诸葛负责」那几行
+    log: { at: string; text: string }[];  // 本周完成，最近 5 条
+    grants: { key: string; label: string; mode: 'auto' | 'confirm' }[];
+    cadence: 'daily' | 'confirm_only' | 'paused';
+  }[];                                    // core 五位
+  chain: { advisor: OpsAdvisorKey | null; at: string; text: string }[];   // 今天的协作，最后一项 advisor=null 表示「待你处理」
+  upcoming: { key: string; at: string; advisor: OpsAdvisorKey; text: string; paused: boolean }[];   // 未来 7 天
+  specialists: OpsSpecialistCard[];
+  dataAdvisors: { key: string; name: string; role: string; duty: string; needs: string }[];   // 待上线
+}
+```
+
+- 改权限和通知频率：`PUT /api/ops-plan/grants/:id/team/advisors/:key`，body `{ cadence?, grants?: { [grantKey]: 'auto' | 'confirm' } }` → `OpsTeamView`。不是 core 五位 404 `OPS_ADVISOR_NOT_FOUND`；不是这位的权限项、频率不认识 400。
+- 暂停 / 恢复某一项：`PUT /api/ops-plan/grants/:id/team/upcoming`，body `{ key, paused }` → `OpsTeamView`。`key` 照 `upcoming[].key`（`make:` `remind:` `backfill:` `review:` 开头）。
+- 权限项（每位两项，第一项默认直接做、第二项默认先问你；开通时的四个权限作初值：`auto` → 直接做，`confirm` 和 `off` → 先问你）：
+
+| 参谋 | 第一项 | 第二项 |
+|---|---|---|
+| 诸葛 | `weekly_review` 你回填后生成周复盘 | `adjust_plan` 按复盘调整下周计划（开通时的 `adjust_plan`） |
+| 易谋 | `produce_scripts` 按计划写脚本，交给 Agent 制作（开通时的 `produce_scripts`） | `swap_topics` 更换已排期的选题 |
+| 鸣璋 | `check_tone` 按人设检查每条脚本的口吻 | `adjust_persona` 调整人设 |
+| 青衍 | `suggest_campaigns` 提出活动建议（开通时的 `suggest_campaigns`） | `campaign_adjust` 按活动调整已排期的计划 |
+| 墨言 | `reply_comments` 按确认过的口吻写回复（开通时的 `reply_comments`） | `price_replies` 写涉及价格的回复 |
+
+- 权限怎么起作用：动作按第 2.4 节的表；没有动作的那几项写进参谋的提示词（比如 `price_replies` 是先问你，墨言写价格回复前先问）。`weekly_review` 是直接做时，按周回填（第四段 2.3）保存后军师接着生成那一周的复盘（只在那一周还没生成过时；还没到能复盘的时候、模型不可用就不生成，回填照常保存）；`adjust_plan` 也是直接做时接着采纳（最多 3 条）。
+- 各项的计算：`advisors[].log` = 本周这位参谋做成的动作（结果原文），易谋另算本周有了选题的任务（「写好《…》」），诸葛另算本周生成的复盘；`weekDone` 是全部 `log` 的条数；`pending` / `state:'待你处理'` = 等你点的动作；`doing` = 这位最近一条回答的第一句；`chain` = 今天参谋的回答（有动作结果的写结果），按时间顺序。
+- `upcoming` 由计划推出来：要实拍的任务「素材上传后 · 易谋 · 交给 Agent 剪辑」、纯 AI 任务「前一天 20:00 · 易谋 · 交给 Agent 制作」、下一个提醒时间「诸葛 · 在微信发送当天安排」、本周六 20:00「诸葛 · 提醒你回填本周数据」、「回填后 · 诸葛 · 生成第 N 周复盘」。
+- 「发布由你操作。超出方案额度、要花积分的制作，始终需要你确认」是固定文字，前端照画板写。
+
+## 4. 记账与存储
+
+| 表 | 字段 |
+|---|---|
+| `ops_advisor_setting`（新） | `grantId, advisorKey, cadence, grantsJson`（只存改过的权限项）；`(grantId, advisorKey)` 唯一 |
+| `ops_upcoming_pause`（新） | `grantId, itemKey, createdAt`；`(grantId, itemKey)` 唯一，有行 = 暂停 |
+| `session` 加 | `opsGrantId`（有值 = 参谋团对话，一份开通一个） |
+| `ops_plan_grant` 加 | `chatDate, chatCount`（每天条数，真建了一轮才记） |
+| `generation_job.requestJson` | 加 `ops: { grantId, to, advisor, handoff }`（建单时冻结；用户消息的 `to` 从这里读） |
+| `message.contentJson`（回答） | 加 `ops: { advisor, to, handoff, relay, quote, tool, action }`（即 `ChatReply.ops`） |
+
+## 5. 失败
+
+- 模型没接真实 key：照现有对话降级 mock，回答照常落库（mock 不带协议块，没有动作）。
+- 路由的辅助模型失败：诸葛接，不报错。
+- 协议块解析不出：只要正文，`relay/action` 为空，不编。
+- 动作执行失败：`state:'failed'`，`result` 写原因，回答本身不撤。
+
+## 6. 专项参谋（按次，扣费在声量AI）
+
+```ts
+interface OpsSpecialistCard {
+  key: OpsAdvisorKey; name: string; title: string; skills: string; duty: string; out: string;   // 「产出：战略体检」
+  open: boolean;              // false = 暂未开放
+  points: number | null;      // 每次积分；没开放为 null
+}
+```
+
+- 配置在运营开关 `ops-plan` 的 `payload.specialists`：`{ enabled: boolean, advisors: { [key]: { points: number } } }`。缺省关闭，`open:false`，前端照画板显示入口、写「暂未开放」。价格和方案内含次数待定。
+- **本次提交的状态**：卡片和 `POST …/specialists/:key/requests`（一律 409 `OPS_SPECIALIST_CLOSED`）已就位；下面的确认卡、冻结、结算、释放等声量AI 确认接口后再接（代码里 `SPECIALIST_BILLING_READY = false`，配置打开也不会开放）。
+- **一次**：用户对一位专项参谋提一个需求，确认后，这位参谋产出一份结果（如「战略体检」）。同一次里的追问不另算。
+- **流程**：
+  1. `POST /api/ops-plan/grants/:id/specialists/:key/requests`，body `{ text, clientRequestId }` → 在对话里落用户消息，再落一张这位参谋的确认卡（`action.type = 'specialist_run'`，`mode:'confirm'`，`params: { points }`），不调模型。没开放 409 `OPS_SPECIALIST_CLOSED`。
+  2. 用户点确认（第 2.4 节的接口）→ 军师向声量AI **冻结**，按这张卡的消息 id 幂等；冻结成功才建生成任务。积分不够等冻结失败，卡片 `state:'failed'`，`result` 写声量AI 给的原因。
+  3. 生成 `completed`（不是截断、失败、取消，正文非空）= **成功** → **结算**；其余 → **释放**。由定时任务 `ops-specialist-settle` 收口，失败会重试，声量AI 那边按消息 id 幂等。
+- 和声量AI 的接口（声量AI 后端 2026-12-09 的草案，军师已回复同意，待它确认两点后两边各进契约；鉴权同第三段契约 §6.5 的运营方案服务令牌）：
+
+```
+POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges          { messageId, uid, consultant }   冻结一次的价钱
+POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/commit    成功后结算
+POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release   失败时释放
+  → 200 { messageId, status: 'held' | 'committed' | 'released', credits, payer: 'personal' | 'enterprise' }
+  → 402 INSUFFICIENT_CREDITS（积分不够）  503 OPS_PLAN_CONSULT_NOT_OPEN（没配价，不扣）  403 用户所在站点没有军师
+  → 409 OPS_PLAN_CONSULT_CHARGE_ENDED（release 之后再 commit）
+```
+
+  - `messageId` = 这张确认卡的消息 id，冻结、结算、释放都按它幂等；`uid` 是账号中心 uid（`user.identityUid`）；`consultant` 只写进流水说明。
+  - 付款方：用户有默认企业付款账户用企业积分，否则个人积分，不弹确认（声量AI 判断）。
+  - 声量AI 冻结 30 分钟没结算的自动释放；军师 commit 晚于自动释放收到 409 时当这次没收费，不补扣。
+  - 待声量AI 确认：冻结是先占住余额、commit 才真扣；价格有缺省价、可按参谋覆盖（军师 2026-12-09 已提）。方案内含次数用户没定，不做。
+  - 军师没配地址或令牌时，专项参谋一律 `open:false`。
+
+## 7. 错误码
+
+| 码 | HTTP | 什么时候 |
+|---|---|---|
+| `OPS_CHAT_DAILY_LIMIT` | 429 | 今天的条数用完（「今天的 N 条已经用完，明天 0 点恢复」） |
+| `PLAN_REQUIRED` / `PLAN_EXPIRED` | 403 | 只在开关切到「要求军师套餐」时出现 |
+| `OPS_ADVISOR_NOT_FOUND` | 404 | 没有这位参谋，或不在这份方案里 |
+| `OPS_ACTION_SETTLED` | 409 | 动作已经处理过 |
+| `OPS_ACTION_NOT_FOUND` | 404 | 这条消息没有动作 |
+| `OPS_SPECIALIST_CLOSED` | 409 | 专项参谋没开放 |
+| `OPS_PLAN_REVOKED` | 409 | 开通已撤销 |
+
+## 8. 小程序
+
+小程序和现有军师对话走原路径，行为不变；`Session.opsGrantId` 有值的会话不出现在会话列表和搜索里。`/generate` 的请求体里没有任何参谋团字段，客户端不能自己声明「这是参谋团对话」来绕开套餐和额度。
+
+## 9. 对不上的地方
+
+1. **方案里没有参谋字段**：画板写「按方案装配」，但方案内容（声量AI §12.3 `OpsPlanContent`）没有「启用哪些参谋」，所以每份方案都是 core 五位。要按方案选参谋，声量AI 方案内容要加字段。
+2. **「调整计划」挪日期**（画板 m4「已把《圣诞款怎么选不显俗》提前到 12-12」）：现有接口没有改任务日期，本段不做；青衍的建议只能走「按这个方向重出选题」。
+3. **超出额度的额外制作**（画板 m6「这条超出方案额度，600 积分」）：要新加一条计划外任务，并由声量AI 扣积分制作，本段不做，参谋会建议「换掉计划里的一条」。
+4. **工具卡片**：画板的「已调用「写脚本」/「AI 视频」/「读截图」」是参谋真的调了工具；本段只有上表五个动作和记录资料会出工具卡片，写脚本、读截图、做视频仍在声量AI 的制作链路里，对话里不调。
+5. **自动做的事谁来执行**：`upcoming` 里「交给 Agent 制作」「在微信发送当天安排」是声量AI 做的；暂停、`produce_scripts` 权限、通知频率军师只存、通过 `GET …/team` 给出，声量AI 要读这些才会生效（需统筹定要不要让声量AI 读）。
+6. **快捷问题**（画板输入框上方的几个按钮）是示例文字，后端不出，前端照画板写或不放。
+
+## 10. 计费（2026-12-09 统筹定 A，规则待用户最终确认）
+
+1. **A（默认）**：方案在期内，参谋团对话不要求军师套餐、不扣军师 token 额度；每份开通每天最多 N 条，N 在 `ops-plan` 开关的 `payload.advisorDailyMessages`（缺省 50）。已经有军师套餐的用户在参谋团里也不扣（一个入口一套规则）；军师原有对话的计费一字不改。
+2. **切到 B 不改代码**：`payload.advisorRequireJunshiPlan: true` 时，参谋团对话照军师对话的规则走——没有军师套餐 403 `PLAN_REQUIRED`，套餐过期 403 `PLAN_EXPIRED`，扣军师 token 额度（预留、结算同军师对话）。每天条数上限照旧。开关在**建单时冻结**进 job（`requestMeta.ops.billJunshi`），改开关不影响已发出的那条。
+3. **到上限**：429 `OPS_CHAT_DAILY_LIMIT`，文案「今天的 N 条已经用完，明天 0 点恢复」（北京时间自然日），不引导买军师套餐。
+4. **成本**：每条参谋团消息的模型用量照常记进 `token_usage`（按会话），一份开通一个对话，所以按开通加总：`GET /api/admin/ops-plan/grants/:id/chat-usage` → `{ grantId, sessionId, messages, inputTokens, outputTokens, totalTokens, costYuan }`（运营后台鉴权）。谁来接话的那次便宜调用不挂会话，不在内。
+2. 专项参谋的价格、方案内含次数（待用户定）；声量AI 冻结 / 结算 / 释放接口等声量AI 后端回复。

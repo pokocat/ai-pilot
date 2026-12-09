@@ -218,6 +218,15 @@ export async function parseDocumentInProcess(buf: Buffer, fileName: string, mime
  * 192MB 老生代 + 20s 超时是安全边界；超限只会终止该文件，不影响 API 进程。
  */
 export async function parseDocument(buf: Buffer, fileName: string, mime?: string): Promise<{ type: DocType; text: string }> {
+  return runParseWorker(buf, fileName, mime);
+}
+
+/** 表格读取（xlsx / csv → 行列），同一个受限 Worker。失败抛出的 message 可直接给用户看。 */
+export async function parseTable(buf: Buffer, fileName: string, mime?: string): Promise<import('./tableParse.js').ParsedTable> {
+  return runParseWorker(buf, fileName, mime, 'table');
+}
+
+async function runParseWorker<T>(buf: Buffer, fileName: string, mime: string | undefined, mode?: 'table'): Promise<T> {
   const { Worker } = await import('node:worker_threads');
   const bytes = Uint8Array.from(buf);
   const worker = new Worker(new URL('./docParseWorker.js', import.meta.url), {
@@ -227,7 +236,7 @@ export async function parseDocument(buf: Buffer, fileName: string, mime?: string
       stackSizeMb: 4,
     },
   });
-  return await new Promise((resolve, reject) => {
+  return await new Promise<T>((resolve, reject) => {
     let settled = false;
     const finish = (fn: () => void) => {
       if (settled) return;
@@ -238,7 +247,7 @@ export async function parseDocument(buf: Buffer, fileName: string, mime?: string
     };
     const timer = setTimeout(() => finish(() => reject(new Error('文档解析超时（上限 20 秒）'))), 20_000);
     timer.unref?.();
-    worker.once('message', (message: { ok: true; value: { type: DocType; text: string } } | { ok: false; error: string }) => {
+    worker.once('message', (message: { ok: true; value: T } | { ok: false; error: string }) => {
       if (message.ok) finish(() => resolve(message.value));
       else finish(() => reject(new Error(message.error)));
     });
@@ -246,6 +255,6 @@ export async function parseDocument(buf: Buffer, fileName: string, mime?: string
     worker.once('exit', (code) => {
       if (code !== 0) finish(() => reject(new Error(`文档解析工作线程异常退出（${code}）`)));
     });
-    worker.postMessage({ buffer: bytes.buffer, fileName, mime }, [bytes.buffer]);
+    worker.postMessage({ buffer: bytes.buffer, fileName, mime, mode }, [bytes.buffer]);
   });
 }

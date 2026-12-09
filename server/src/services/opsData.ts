@@ -1,6 +1,7 @@
 // 运营方案 · 数据页与行业对比（第四段）。契约 docs/OPS_PLAN_SEGMENT4_CONTRACT.md §4、§5。
 // - 所有数字由代码从回填（ops_post_metric 缓存在任务上）、「今天」页每天填的线索三步、经营周报里算，不调模型。
 // - 行业对比只有两种来源：平台内同行（同行业同经营形态、至少 10 人）和运营录入的 IndustryBenchmark；都没有就是「暂无对比」。
+import { processingImport } from './opsBizImport.js';
 import { Prisma } from '@prisma/client';
 import type {
   OpsBenchRow, OpsDataSourceState, OpsDataView, OpsMetricSourceKind, OpsPlanTask, OpsPostMetrics, OpsTargetState,
@@ -364,9 +365,12 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     shop: lastBiz?.createdAt ?? null,
     finance: lastBiz?.createdAt ?? null,
   };
+  const busy = await processingImport(user);
   const sources = DATA_SOURCES.filter((d) => d.tier === 'basic').map((d) => ({
     key: d.key, label: d.label, covers: d.scope.join('、'),
-    state: (has[d.key] ? 'has' : 'none') as 'has' | 'none', at: has[d.key]?.toISOString() ?? null,
+    state: (d.key === 'finance' && busy ? 'busy' : has[d.key] ? 'has' : 'none') as 'has' | 'none' | 'busy',
+    at: has[d.key]?.toISOString() ?? null,
+    file: d.key === 'finance' && busy ? busy.fileName : null,
   }));
 
   const judged = reviews.filter((r) => Array.isArray(r.judgmentsJson) && (r.judgmentsJson as unknown[]).length).sort((a, b) => b.week - a.week)[0];

@@ -97,3 +97,23 @@ export async function confirmBizForUser(user: Actor, key: string, body: unknown)
   });
   return bizRows(user);
 }
+
+/**
+ * 两份经营数据的先后（统筹 2026-12-09 定，契约 docs/OPS_PLAN_SEGMENT4_CONTRACT.md §4.1）：
+ * 有生效中运营方案的用户，以这里已确认的值为准（每项最新一条已确认的）；没有的项才回落原有 /biz-metrics。
+ * 没有运营方案的用户返回 null，调用方照旧。不做双写。
+ */
+export async function confirmedOpsBiz(user: Actor): Promise<{ key: string; label: string; unit: string; value: number; periodLabel: string | null }[] | null> {
+  const active = await prisma.opsPlanGrant.findFirst({
+    where: { userId: user.id, tenantId: user.tenantId, status: 'active', OR: [{ endAt: null }, { endAt: { gt: new Date() } }] }, select: { id: true },
+  });
+  if (!active) return null;
+  const form = await userForm(user);
+  const rows = await prisma.opsBizMetric.findMany({ where: { userId: user.id, tenantId: user.tenantId, status: 'confirmed' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+  const out: { key: string; label: string; unit: string; value: number; periodLabel: string | null }[] = [];
+  for (const d of opsBizDefsFor(form)) {
+    const hit = rows.find((r) => r.key === d.key);
+    if (hit) out.push({ key: d.key, label: opsBizLabel(d, form), unit: d.unit, value: hit.value, periodLabel: periodLabel(hit.period) });
+  }
+  return out;
+}

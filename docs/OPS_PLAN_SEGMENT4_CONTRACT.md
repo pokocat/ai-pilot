@@ -213,6 +213,7 @@ interface OpsBizRow {
 - `POST /api/ops-plan/biz/:key/confirm`，body `{ ref }` → `{ items }`。`ref` 不是这一项当前那条时 409 `OPS_BIZ_CHANGED`（刷新再确认）。
 - 每次写追加一条（`ops_biz_metric`），显示的是这一项最新写的那条。比例 0–100，金额、天数非负；没有这一项 404 `OPS_BIZ_METRIC_NOT_FOUND`。MFill 的「本周营业额」写的是期为这一周的一条。
 - 现有 `/biz-metrics`（经营周报，项目来自运营录入的行业基准表）不动，数据页不再读它（见第 9 节第 3 条）。
+- **两份经营数据谁为准**（2026-12-09 统筹定，这一期不合表）：有生效中运营方案的用户，对话上下文和参谋读经营数据时，以这里**已确认**的值为准（每项最新一条已确认的；待确认的不算）；这里没有的项，才回落原有 `/biz-metrics` 周报（同 key 的周报项不再出）。没有运营方案的用户、小程序：`/biz-metrics` 行为一字不改。不双写。实现：`services/opsBiz.ts` 的 `confirmedOpsBiz` + `services/bizMetric.ts` 的 `bizMetricBlock(…, ops)`。以后合表记在 `docs/agents/13-todo.md`。
 
 ### 4.2 每条点评（画板 4.3「诸葛的点评」，2026-12-09 补）
 
@@ -232,6 +233,27 @@ interface OpsCommentsResult {
 - 前端在数据页看到 `commentPending` 的条时调一次即可；一次最多 12 条（日期近的先），每份开通每天 5 次，超了 429 `COMMENT_DAILY_LIMIT`。
 - 没接真实模型 503 `AI_UNAVAILABLE`；模型没给出结果 502 `OPS_COMMENT_FAILED`；任务不属于这份开通 404。
 - 提示词 `server/prompts/ops-plan-post-comment.md`。
+
+### 4.3 经营数据表格导入（xlsx / csv，画板 4.3「上传截图或表格」，2026-12-09 统筹定做）
+
+- `POST /api/ops-plan/biz/imports`，multipart 一个 `file` → **202** `OpsBizImportView`（`status: 'processing'`）。只收 xlsx、csv（旧 .xls 不收）；≤ 5MB（413 `FILE_TOO_LARGE`）。
+- **当场读表**（与资料库文档同一个受限 Worker）：读不了、类型不对、空表、超过 2000 行（整份文件非空行）或 50 列 → 400 `BAD_TABLE`，原因原样给（如「表格超过 2000 行，请只留要整理的部分」）。xlsx 只读前 5 张工作表；csv 先按 UTF-8，解不通按 GB18030。读表失败不占次数。
+- 要有生效中的运营方案（409 `OPS_PLAN_INACTIVE`）；与截图识别**共用每天 20 次**（429 `RECOGNIZE_DAILY_LIMIT`，「今天识别截图和表格的次数用完了，可以直接填」）。
+- 原文件进现有私有存储（与截图同一套），库里存 key（`ops_biz_import.fileKey`）。生产没配对象存储 503 `STORAGE_UNAVAILABLE`。
+- **整理在后台**：模型只看「格子地址=内容」的预览（每张表前 40 行 + 后 5 行），只回答每一项在哪个格子（`cell`），或者——只有总额类（营业额 / 出货额 / 销售额…，key `revenue`）——哪一段同一列或同一行加起来（`sum`），以及是哪个月（`month`，晚于本月的不认）。**数由代码从格子里取**：去掉「元 / ¥ / 逗号」、「万」乘一万、比例去 %、不带 % 且 ≤1 的比例按小数换成百分数；取不出数、超出范围（比例 0–100、天数 ≤3650）的这一项不写。模型没对上的项不写，不编。
+- 读出的每一项追加一条 `ops_biz_metric`：**待确认**，`source.kind = 'document'`，`source.ref` = 文件名，期为月份或当前值；用户照 §4.1 确认。
+- `GET /api/ops-plan/biz/imports` → `{ items }`（最近 20 份）；`GET /api/ops-plan/biz/imports/:id` → `OpsBizImportView`（别人的 404 `OPS_BIZ_IMPORT_NOT_FOUND`）。前端上传后轮询这个，`processing` 显示「AI 整理中」。
+- 数据页 `sources`：有表格在整理中时，「财务经营」这一行 `state: 'busy'`、`file` 是文件名（画板「《11 月流水.xlsx》AI 整理中」）；其余行 `file: null`。整理中的表格挂在财务经营上是照画板，读出来可能是客单价、复购率这类别的来源的项（第 9 节第 8 条）。
+- 失败：模型暂时不可用时留在整理中、5 分钟后由定时任务 `ops-plan-biz-import` 再做，最多 3 次；模型回了但读不出 / 其它错误 → `failed`，`error` 给原因（「整理失败，可以重新上传或直接填」）。一项都没对上算 `done`、`read: []`。
+
+```ts
+interface OpsBizImportView {
+  id: string; fileName: string;
+  status: 'processing' | 'done' | 'failed';
+  read: { key: string; label: string; unit: string; value: number; periodLabel: string | null; cell: string }[];  // cell 如「流水!C5」「流水!B2:B31」
+  error: string | null; createdAt: string; finishedAt: string | null;
+}
+```
 
 ## 5. 和行业比
 
@@ -302,5 +324,6 @@ interface OpsWeekReviewView {
    - 画板「粉丝 1 千以内的账号」这一层分组：样本更少，本段不分。
 5. **「诸葛的点评」**：每条一句已做（4.2）；画板 4.3 顶部的「诸葛：…」取最近一份复盘的第一句判断，不另调模型。
 6. **数据来源分区**：六类基础来源的状态按有没有数据算；「授权接入」两类画板标了「待上线」，前端照画板放占位，「上线时通知我」只做按钮的样子，不存、不通知。
-7. **表格识别**：画板 4.3 数据来源里「上传截图或表格」**没有标待上线**，「财务经营」还画了「《11 月流水.xlsx》AI 整理中」。本段只做了截图，表格（xlsx）识别没做，已报统筹。
+7. **表格识别**：画板 4.3 数据来源里「上传截图或表格」没有标待上线，统筹 2026-12-09 定做，见 §4.3。
+8. **整理中挂在哪个来源**：画板只画了「财务经营」下的「《11 月流水.xlsx》AI 整理中」。整理完之前不知道表里是哪几项，所以整理中一律挂在财务经营上；整理完后读出的项按 §4.1 进经营数据。
 8. **周复盘「已制作的内容将重新进入待确认」**（画板 4.4）：军师的下周调整只改还没开始制作的任务（统筹第三段定的）。要照画板改已做好的，声量AI 得加「做好的内容因计划调整回到待确认」，回执也要改，需统筹拍板；现在按只改未开始的做，声量AI 不用动。

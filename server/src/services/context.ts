@@ -1,3 +1,4 @@
+import { confirmedOpsBiz } from './opsBiz.js';
 import { prisma } from '../db.js';
 import { isAiTestMode } from '../env.js';
 import { decryptSecretSafe } from './secretBox.js';
@@ -185,7 +186,8 @@ export async function buildGenContext(opts: {
     // 行业基准（WO-08）：DB 分位数块（宁缺勿假）。
     benchmarkBlock(profile?.industry),
     // 经营序列（WO-10）：本周实报 + 与基准差（服务端算）。无填报不注入。
-    bizMetricBlock(opts.userId, profile?.industry),
+    // 有生效中运营方案的用户：运营方案里已确认的经营数据为准，没有的项才回落周报（统筹 2026-12-09）。
+    confirmedOpsBiz({ id: opts.userId, tenantId: opts.tenantId }).catch(() => null).then((ops) => bizMetricBlock(opts.userId, profile?.industry, ops)),
     // 天势档案（M1 PR-2）：命盘算好存库，这里只组装简报；不信命理/开关关闭 → 走 opt-out，无命盘 → 不注入。
     believe ? loadChart(opts.userId) : Promise.resolve(null),
     // 本轮消息里的图片引用 → 多模态入参（读 OSS 原件转 base64，至多 4 张）；档案访谈轮不带图。

@@ -1,0 +1,98 @@
+// 运营方案：军师 → 声量AI 的通知发件箱。现在只有「计划调整后把已做好、还没发布的内容放回待确认」一种。
+// 契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §6.5（接口照声量AI 后端 2026-12-09 的写法）。没配地址或令牌时只排队不发。
+// 先写库（与改选题同一个事务），再由定时任务发；声量AI 按 requestId 幂等，所以失败重发安全。
+import { Prisma } from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../db.js';
+import { now } from './clock.js';
+import { isFeatureEnabled } from './featureFlag.js';
+
+/** 发给声量AI 的就是这三项。 */
+export interface ReopenPayload { requestId: string; orderNo: string; taskIds: string[] }
+
+/** 在调用方的事务里排一条。requestId 只用字母、数字、_、-（声量AI 的要求），≤64 位。 */
+export async function enqueueReopen(tx: Prisma.TransactionClient, args: { grantId: string; orderNo: string; week: number; taskIds: string[] }): Promise<string> {
+  const n = await tx.opsPlanOutbox.count({ where: { grantId: args.grantId, kind: 'reopen' } });
+  const requestId = `reopen_${args.grantId}_${args.week}_${n + 1}`.slice(0, 64);
+  const payload: ReopenPayload = { requestId, orderNo: args.orderNo, taskIds: args.taskIds.slice(0, 100) };
+  await tx.opsPlanOutbox.create({ data: { grantId: args.grantId, kind: 'reopen', week: args.week, requestId, payloadJson: payload as unknown as Prisma.InputJsonValue } });
+  return requestId;
+}
+
+/** 声量AI 回包：reset = 放回待确认的；unchanged = 本来就在待确认；skipped 带原因（published / in_production / not_made / unknown_task）。 */
+const ResultSchema = z.object({
+  status: z.string(),
+  reset: z.array(z.string()).default([]),
+  unchanged: z.array(z.string()).default([]),
+  skipped: z.array(z.object({ taskId: z.string(), reason: z.string() })).default([]),
+}).passthrough();
+export type ReopenResult = z.infer<typeof ResultSchema>;
+
+/** 永久失败（4xx 里除 408/429，如 409 OPS_PLAN_NOT_ACTIVE）不再重试；其余按退避重试。 */
+export class OutboxSendError extends Error {
+  constructor(message: string, readonly permanent: boolean) { super(message); }
+}
+
+export type OutboxSender = (path: string, body: unknown) => Promise<unknown>;
+
+export const REOPEN_PATH = '/api/s2s/ops-plan/plan-adjustments';
+
+export function studioOpsConfigured(): boolean {
+  return !!process.env.OPS_STUDIO_API_BASE?.trim() && !!process.env.OPS_STUDIO_S2S_TOKEN?.trim();
+}
+
+/** 鉴权：声量AI 给运营方案单独的一把服务令牌（Bearer，只放行 /api/s2s/ops-plan/**），不与快出片共用。 */
+const defaultSender: OutboxSender = async (path, body) => {
+  const base = process.env.OPS_STUDIO_API_BASE!.trim().replace(/\/+$/, '');
+  const res = await fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPS_STUDIO_S2S_TOKEN!.trim()}` },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+  });
+  const data = await res.json().catch(() => null) as { code?: string } | null;
+  if (!res.ok) throw new OutboxSendError(`声量AI 返回 ${res.status}${data?.code ? ` ${data.code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
+  return data;
+};
+let sender: OutboxSender = defaultSender;
+let configured: () => boolean = studioOpsConfigured;
+export function __setOpsOutboxSenderForTest(fn: OutboxSender | null): void {
+  sender = fn ?? defaultSender;
+  configured = fn ? () => true : studioOpsConfigured;
+}
+
+export const OUTBOX_MAX_ATTEMPTS = 12;
+const backoffMs = (attempts: number) => Math.min(6 * 3600_000, 60_000 * 2 ** Math.max(0, attempts - 1));
+
+/** 定时任务：发到期的通知。开关关着、没配地址时不发（留着，配好后补发）。返回发成功的条数。 */
+export async function flushOpsOutbox(limit = 20): Promise<number> {
+  if (!(await isFeatureEnabled('ops-plan', false))) return 0;
+  if (!configured()) return 0;
+  const due = await prisma.opsPlanOutbox.findMany({
+    where: { status: 'pending', nextAttemptAt: { lte: now() } }, orderBy: { createdAt: 'asc' }, take: limit,
+  });
+  let sent = 0;
+  for (const item of due) {
+    try {
+      const p = item.payloadJson as unknown as ReopenPayload;
+      const raw = await sender(REOPEN_PATH, { requestId: p.requestId, orderNo: p.orderNo, taskIds: p.taskIds });
+      const parsed = ResultSchema.safeParse(raw);
+      await prisma.opsPlanOutbox.update({
+        where: { id: item.id },
+        data: { status: 'sent', sentAt: now(), attempts: item.attempts + 1, lastError: null, resultJson: (parsed.success ? parsed.data : raw ?? null) as Prisma.InputJsonValue },
+      });
+      sent += 1;
+    } catch (error) {
+      const attempts = item.attempts + 1;
+      const permanent = error instanceof OutboxSendError && error.permanent;
+      await prisma.opsPlanOutbox.update({
+        where: { id: item.id },
+        data: {
+          attempts, lastError: (error as Error).message.slice(0, 300),
+          status: permanent || attempts >= OUTBOX_MAX_ATTEMPTS ? 'failed' : 'pending',
+          nextAttemptAt: new Date(now().getTime() + backoffMs(attempts)),
+        },
+      });
+    }
+  }
+  return sent;
+}

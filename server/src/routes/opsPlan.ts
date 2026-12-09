@@ -10,7 +10,7 @@ import { BIZ_MISSING_ORDER, bizItemDef } from '../data/businessProfile.js';
 import { authorizePlanGrantCaller, PlanGrantError } from '../services/externalPlanGrant.js';
 import {
   createOrReplayOpsGrant, findOpsGrant, listUserOpsGrants, opsGrantRequestSchema, opsGrantView, opsPlanEnabled,
-  OpsPlanError, opsRevokeSchema, opsScheduleView, opsTodayView, revokeOpsGrant,
+  OpsPlanError, opsRevokeSchema, opsScheduleView, opsTodayView, revokeOpsGrant, userGrant,
 } from '../services/opsPlanGrant.js';
 import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagnosis.js';
 import { generateTopicsForUser } from '../services/opsTopics.js';
@@ -21,7 +21,45 @@ import { opsDataView } from '../services/opsData.js';
 import { weekFillView, writeWeekFill } from '../services/opsWeekFill.js';
 import { generateComments } from '../services/opsComments.js';
 import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.js';
+import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
+import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
+import { opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
+import { enqueueDurableGeneration } from '../services/generationRequest.js';
+import { GenerationJobError } from '../services/generationJobs.js';
+import { pipeGenerationSSE, setupGenerationSSE } from './generations.js';
+import { prisma } from '../db.js';
+import { OPS_CORE_ADVISORS } from '../data/opsAdvisors.js';
+import type { MessageRef } from '../llm/schema.js';
+import { z } from 'zod';
 import type { BizProfileMissingItem } from '../../../shared/contracts';
+
+const chatSendSchema = z.object({
+  text: z.string().trim().min(1, '发送内容不能为空').max(4000),
+  clientRequestId: z.string().trim().min(1).max(128),
+  refs: z.array(z.unknown()).max(9).optional(),
+  to: z.enum(OPS_CORE_ADVISORS).optional(),
+});
+
+/**
+ * 按周回填保存后：诸葛「你回填后生成周复盘」是直接做时接着生成那一周的复盘（只在还没生成过时，免得每次保存都调模型）；
+ * 「按复盘调整下周计划」也是直接做时接着采纳。失败不影响回填本身。
+ */
+async function autoReviewAfterFill(user: { id: string; tenantId: string }, grantId: string, rawWeek: string): Promise<void> {
+  try {
+    const row = await userGrant(user, grantId);
+    if (row.status !== 'active') return;
+    const mode = await weeklyReviewAfterFill(row);
+    if (mode === 'none') return;
+    const week = Number(rawWeek);
+    const done = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } }, select: { generatedAt: true } });
+    if (done?.generatedAt) return;
+    const view = await generateWeekReview(user, grantId, rawWeek);
+    if (mode === 'auto_apply' && view.adjustments?.length) {
+      await applyWeekAdjustments(user, grantId, rawWeek, { adjustmentIds: view.adjustments.slice(0, 3).map((a) => a.id) });
+    }
+  } catch { /* 复盘生成不了（还没到时候、模型不可用）不影响回填 */ }
+}
+
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof PlanGrantError || error instanceof OpsPlanError || error instanceof BizProfileError) {
@@ -111,7 +149,8 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const snap = await profileSnapshot(user, state.answerFactIds);
       const missing: BizProfileMissingItem[] = BIZ_MISSING_ORDER.filter((k) => !snap.items.has(k))
         .map((k) => { const d = bizItemDef(k)!; return { key: k, label: d.label, section: d.section, placeholder: d.placeholder ?? '' }; });
-      return await opsTodayView(user, { missing, needsBusiness: !snap.items.has('business_forms') });
+      const diagnosed = !!(await diagnosisState(user)).diagnosis;
+      return await opsTodayView(user, { missing, needsBusiness: !snap.items.has('business_forms'), diagnosed });
     } catch (error) { return fail(reply, error); }
   });
 
@@ -206,6 +245,7 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const view = await writeWeekFill(user, req.params.id, req.params.week, req.body);
       const b = (req.body ?? {}) as { platform?: string; recognitionId?: string };
       await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.weekfill', payload: { grantId: req.params.id, week: Number(req.params.week), platform: b.platform ?? null, screenshot: !!b.recognitionId } });
+      void autoReviewAfterFill(user, req.params.id, req.params.week);
       return view;
     } catch (error) { return fail(reply, error); }
   });
@@ -231,6 +271,38 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const items = await writeBizForUser(user, req.params.key, req.body);
       await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.biz', payload: { key: req.params.key, origin: (req.body as { origin?: string } | null)?.origin ?? 'user' } });
       return { items };
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // 经营数据表格导入（xlsx / csv，契约第四段 §4.3）：当场读表，后台整理，读出的记成待确认。
+  app.post('/ops-plan/biz/imports', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      let data;
+      try { data = await req.file({ limits: { fileSize: BIZ_IMPORT_MAX_BYTES } }); } catch { return reply.code(413).send({ error: '表格过大（上限 5MB）', code: 'FILE_TOO_LARGE' }); }
+      if (!data) return reply.code(400).send({ error: '没有收到表格', code: 'BAD_TABLE' });
+      let buf: Buffer;
+      try { buf = await data.toBuffer(); } catch { return reply.code(413).send({ error: '表格过大（上限 5MB）', code: 'FILE_TOO_LARGE' }); }
+      const row = await startBizImport(user, { buf, fileName: data.filename || 'table', mime: data.mimetype });
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.bizimport', payload: { importId: row.id, fileType: row.fileType, fileSize: row.fileSize } });
+      // 整理在后台做（画板「AI 整理中」）；进程没了由定时任务 ops-plan-biz-import 接着做。
+      setImmediate(() => { void processBizImport(row.id).catch(() => {}); });
+      return reply.code(202).send(await bizImportView(user, row.id));
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get('/ops-plan/biz/imports', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await bizImportsView(await userOf(req));
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get<{ Params: { id: string } }>('/ops-plan/biz/imports/:id', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await bizImportView(await userOf(req), req.params.id);
     } catch (error) { return fail(reply, error); }
   });
 
@@ -262,6 +334,101 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     try {
       await requireOn(404);
       return await applyWeekAdjustments(await userOf(req), req.params.id, req.params.week, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // —— 第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） ——
+
+  app.get<{ Params: { id: string }; Querystring: { advisor?: string; before?: string; limit?: string } }>('/ops-plan/grants/:id/chat', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await opsChatView(await userOf(req), req.params.id, req.query ?? {});
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // 发消息：同 /generate 的持久生成链路与 SSE 事件（no-transform），多一个 advisor 事件。
+  app.post<{ Params: { id: string } }>('/ops-plan/grants/:id/chat', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const row = await userGrant(user, req.params.id);
+      if (row.status !== 'active') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
+      const parsed = chatSendSchema.safeParse(req.body ?? {});
+      if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
+      const body = parsed.data;
+      const session = await opsChatSession(user, row);
+      let turn = await existingTurn(user.id, body.clientRequestId);
+      if (!turn) {
+        await assertChatLeft(row);
+        turn = { ...await routeAdvisor(row.id, body.text, body.to ?? null), billJunshi: await requireJunshiPlan() };
+      }
+      const created = await enqueueDurableGeneration(user, {
+        text: body.text, clientRequestId: body.clientRequestId, sessionId: session.id, refs: body.refs as MessageRef[] | undefined,
+      }, undefined, undefined, turn);
+      if (!created.attached) await countChat(row.id);
+      setupGenerationSSE(reply);
+      reply.raw.write(`event: generation\ndata: ${JSON.stringify({ generationId: created.job.id, sessionId: created.job.sessionId, attached: created.attached, status: created.job.status, phase: created.job.phase, snapshotVersion: created.job.snapshotVersion })}\n\n`);
+      reply.raw.write(`event: advisor\ndata: ${JSON.stringify({ advisor: turn.advisor, to: turn.to, handoff: turn.handoff })}\n\n`);
+      reply.raw.write(`event: meta\ndata: ${JSON.stringify({ kind: created.kind, refNotices: created.refNotices, generationId: created.job.id })}\n\n`);
+      await pipeGenerationSSE(reply, created.job.id, { compatibilityEvents: true });
+      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+      return;
+    } catch (error) {
+      if (reply.raw.headersSent) {
+        const e = error as Error & { code?: string };
+        if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+          reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: e.message, code: e.code ?? 'INTERNAL' })}\n\n`);
+          reply.raw.end();
+        }
+        return;
+      }
+      if (error instanceof GenerationJobError) {
+        return reply.code(error.statusCode).send({ error: error.message, code: error.code, ...(error.generationId ? { generationId: error.generationId } : {}) });
+      }
+      const e = error as Error & { statusCode?: number; code?: string };
+      if (!(error instanceof OpsPlanError) && e.statusCode && e.code) return reply.code(e.statusCode).send({ error: e.message, code: e.code });
+      return fail(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string; messageId: string } }>('/ops-plan/grants/:id/chat/actions/:messageId', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const msg = await decideAction(user, req.params.id, req.params.messageId, req.body);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.chataction', payload: { grantId: req.params.id, messageId: req.params.messageId, type: msg.action?.type ?? null, state: msg.action?.state ?? null } });
+      return msg;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get<{ Params: { id: string } }>('/ops-plan/grants/:id/team', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await opsTeamView(await userOf(req), req.params.id);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { id: string; key: string } }>('/ops-plan/grants/:id/team/advisors/:key', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const view = await updateAdvisorSetting(user, req.params.id, req.params.key, req.body);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.advisor', payload: { grantId: req.params.id, advisor: req.params.key, body: req.body as object } });
+      return view;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { id: string } }>('/ops-plan/grants/:id/team/upcoming', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await setUpcomingPause(await userOf(req), req.params.id, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { id: string; key: string } }>('/ops-plan/grants/:id/specialists/:key/requests', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await requestSpecialist(await userOf(req), req.params.id, req.params.key);
     } catch (error) { return fail(reply, error); }
   });
 

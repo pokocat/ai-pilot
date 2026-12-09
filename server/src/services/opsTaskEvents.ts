@@ -26,6 +26,8 @@ export const receiptSchema = z.object({
   workId: z.string().max(64).nullish(),
   revisionsLeft: z.number().int().min(0).max(99).nullish(),
   channels: z.array(z.string().max(20)).max(10).nullish(),
+  /** 只加不改：produced 可带 plan_adjusted = 计划调整后把已做好的内容放回待确认（第三段契约 §6）。 */
+  reason: z.enum(['plan_adjusted']).nullish(),
 });
 export type ReceiptInput = z.infer<typeof receiptSchema>;
 

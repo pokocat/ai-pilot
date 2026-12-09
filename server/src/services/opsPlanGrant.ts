@@ -14,7 +14,7 @@ import type {
   OpsPlanScheduleView,
   OpsPlanStageView,
   OpsPlanTask,
-  OpsPlanTodayView,
+  OpsPlanTodayView, OpsPlanCurrentNone,
   OpsPlanVersionSnapshot,
   OpsPostMetrics,
 } from '../../../shared/contracts';
@@ -266,6 +266,14 @@ export async function hasPendingOpsGrant(uid: string): Promise<boolean> {
   return !!await prisma.opsPlanGrant.findFirst({ where: { identityUid: uid, status: 'pending' }, select: { id: true } });
 }
 
+/** 有没有生效中且在期内的开通（第五段：套餐禁写闸对 /api/ops-plan/ 的放行条件）。 */
+export async function hasActiveOpsGrant(userId: string): Promise<boolean> {
+  const t = now();
+  return !!await prisma.opsPlanGrant.findFirst({
+    where: { userId, status: 'active', OR: [{ endAt: null }, { endAt: { gt: t } }] }, select: { id: true },
+  });
+}
+
 /** 领取挂在 uid 上的开通（首登建档 / 网页拉状态时）。返回本次落地的笔数。调用方吞错。 */
 export async function claimPendingOpsGrants(uid: string): Promise<number> {
   const pending = await prisma.opsPlanGrant.findMany({ where: { identityUid: uid, status: 'pending' }, orderBy: { createdAt: 'asc' }, select: { id: true, source: true, orderNo: true } });
@@ -398,12 +406,12 @@ export async function listUserOpsGrants(user: { id: string; tenantId: string }):
   return rows.map(summaryOf);
 }
 
-export async function opsTodayView(user: { id: string; tenantId: string }, extra: { missing: OpsPlanTodayView['missing']; needsBusiness: boolean }): Promise<OpsPlanTodayView | { grant: null }> {
+export async function opsTodayView(user: { id: string; tenantId: string }, extra: { missing: OpsPlanTodayView['missing']; needsBusiness: boolean; diagnosed: boolean }): Promise<OpsPlanTodayView | OpsPlanCurrentNone> {
   const row = await prisma.opsPlanGrant.findFirst({
     where: { userId: user.id, tenantId: user.tenantId, status: 'active' },
     orderBy: [{ appliedAt: 'desc' }, { createdAt: 'desc' }],
   });
-  if (!row) return { grant: null };
+  if (!row) return { grant: null, diagnosed: extra.diagnosed, sellJunshiPlan: true };
   const today = dateKey(now());
   const grant = summaryOf(row);
   const { stages, tasks } = await grantTasks(row);
@@ -423,6 +431,8 @@ export async function opsTodayView(user: { id: string; tenantId: string }, extra
     doneCount: tasks.filter((t) => t.done).length,
     missing: extra.missing,
     needsBusiness: extra.needsBusiness,
+    diagnosed: extra.diagnosed,
+    sellJunshiPlan: false,
     contentTypes: CONTENT_TYPES(),
     statusLabels: STATUS_LABELS(),
   };

@@ -15,6 +15,7 @@ import { ORDER_SELECT, swapCandidates } from '../src/services/opsPlanGrant.js';
 import { __setOpsTopicsModelForTest, checkTopic, rulesFor, weeksToGenerate, type TopicsModel } from '../src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest, canReviewWeek, judgeTargets, weekSummary, weightedRate } from '../src/services/opsWeekly.js';
 import { deadlinePassed, scanOpsSwaps } from '../src/services/opsTaskEvents.js';
+import { __setOpsOutboxSenderForTest, flushOpsOutbox } from '../src/services/opsOutbox.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
@@ -386,6 +387,12 @@ describe('周复盘与下周调整', () => {
     const knowledge = (await rowsOf(g.grantId)).filter((o) => weekOf(startDate, o.date) === 2 && o.contentType === 'knowledge');
     const started = knowledge[0];
     assert.equal((await s2s(R, receipt(g, started.id, 'pdwk:1', 'production_started', new Date()))).status, 200);
+    // 另一条已经做好、用户确认过、还没发布：调整会改它的选题并通知声量AI 放回待确认。
+    const made = knowledge[1];
+    assert.ok(made, '第 2 周至少两条干货');
+    for (const [i, ev] of (['production_started', 'produced', 'approved'] as const).entries()) {
+      assert.equal((await s2s(R, receipt(g, made.id, `pdmk:${i + 1}`, ev, new Date(Date.now() + i)))).status, 200);
+    }
 
     // 生成：下周没有的类型、重复的类型丢掉。
     __setOpsWeeklyModelForTest(async () => ({
@@ -402,7 +409,8 @@ describe('周复盘与下周调整', () => {
     assert.equal(gen.body.adjustments.length, 1);
     const adj = gen.body.adjustments[0];
     assert.equal(adj.contentType, 'knowledge');
-    assert.ok(!adj.taskIds.includes(started.id), '已开始制作的不在可改范围');
+    assert.ok(!adj.taskIds.includes(started.id), '正在制作的不在可改范围');
+    assert.ok(adj.taskIds.includes(made.id), '已做好、还没发布的在可改范围');
     assert.equal(adj.taskIds.length, knowledge.length - 1);
 
     // 采纳失败：整批不改。
@@ -435,12 +443,31 @@ describe('周复盘与下周调整', () => {
     assert.equal(ap.body.applied.length, adj.taskIds.length);
     assert.ok(ap.body.applied.every((a: any) => a.before.title && a.after.title.startsWith('调整')));
     assert.equal(ap.body.adjustments[0].applied, true);
+    // 已做好的那条：标 reopened，发件箱排一条通知；任务状态等声量AI 回执，军师不自己改。
+    assert.deepEqual(ap.body.applied.filter((a: any) => a.reopened).map((a: any) => a.taskId), [made.id]);
+    assert.deepEqual(ap.body.reopen.map((x: any) => [x.taskIds, x.status]), [[[made.id], 'pending']]);
+    assert.equal(byId.get(made.id)!.opsStatus, 'approved');
+    const box = await prisma.opsPlanOutbox.findFirstOrThrow({ where: { grantId: g.grantId } });
+    assert.deepEqual(box.payloadJson, { requestId: `reopen_${g.grantId}_2_1`, orderNo: g.orderNo, taskIds: [made.id] });
+    assert.equal(box.week, 2);
+    const sent: any[] = [];
+    __setOpsOutboxSenderForTest(async (path, body) => { sent.push({ path, body }); return { status: 'applied', reset: [made.id], unchanged: [], skipped: [] }; });
+    try { assert.equal(await flushOpsOutbox(), 1); } finally { __setOpsOutboxSenderForTest(null); }
+    assert.deepEqual(sent.map((x) => [x.path, x.body]), [['/api/s2s/ops-plan/plan-adjustments', { requestId: `reopen_${g.grantId}_2_1`, orderNo: g.orderNo, taskIds: [made.id] }]]);
+    const boxAfter = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: box.id } });
+    assert.equal(boxAfter.status, 'sent');
+    assert.deepEqual((boxAfter.resultJson as any).reset, [made.id]);
+    // 声量AI 放回后发回执 produced + reason，任务回到待确认。
+    const back = await s2s(R, receipt(g, made.id, 'pdmk:4', 'produced', new Date(Date.now() + 10), { reason: 'plan_adjusted' }));
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    assert.equal(back.body.taskStatus, 'review');
     // 再采纳一次：幂等，不调模型。
     topicCalls = 0;
     const again = await api('POST', `${base}/review/apply`, { token, body: { adjustmentIds: [adj.id] } });
     assert.equal(again.status, 200);
     assert.equal(topicCalls, 0);
     assert.equal(again.body.applied.length, adj.taskIds.length);
+    assert.equal(await prisma.opsPlanOutbox.count({ where: { grantId: g.grantId } }), 1, '再采纳不再通知');
     // 计划页上能看到改过的任务。
     const sch = await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token });
     const t = sch.body.stages.flatMap((s: any) => s.tasks).find((x: any) => x.id === adj.taskIds[0]);

@@ -15,7 +15,8 @@ import { OPS_CONTENT_KEYS, OPS_MODEL_DAILY_LIMIT, OPS_PLATFORMS, opsContentLabel
 import { accountByGrant, accountTotal, appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
-import { draftTopics, loadOpsPrompt, rulesFor, shanghaiClock, writeTopics } from './opsTopics.js';
+import { draftTopics, isMadeUnpublished, loadOpsPrompt, rulesFor, shanghaiClock, writeMadeTopics, writeTopics } from './opsTopics.js';
+import { enqueueReopen } from './opsOutbox.js';
 
 type Actor = { id: string; tenantId: string };
 
@@ -185,7 +186,7 @@ export function judgeTargets(metrics: { key: string; threshold: number | null }[
 // —— 视图 ——
 
 type StoredAdjustment = { id: string; contentType: OpsContentType; title: string; desc: string };
-type StoredApplied = OpsWeekReviewView['applied'][number];
+type StoredApplied = Omit<OpsWeekReviewView['applied'][number], 'reopened'> & { reopened?: boolean };
 const adjustmentsOf = (r: OpsPlanWeekReview | null) => (r?.adjustmentsJson as StoredAdjustment[] | null) ?? null;
 const appliedOf = (r: OpsPlanWeekReview | null) => ((r?.appliedJson as StoredApplied[] | null) ?? []);
 
@@ -213,7 +214,11 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     { account, funnel: weekFunnelOf(review?.funnelJson) });
   const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary, form);
   const { avgPlays: _a, profileVisits: _p, hasDaily: _h, known: _k, ...publicSummary } = summary;
-  const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o));
+  // 下周能被调整改到的：还没开始制作的，加上已做好、还没发布的（改完放回待确认）。
+  const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && (isOpen(o) || isMadeUnpublished(o)));
+  const reopen = (await prisma.opsPlanOutbox.findMany({ where: { grantId: row.id, kind: 'reopen' }, orderBy: { createdAt: 'asc' } }))
+    .filter((x) => x.week === week + 1)
+    .map((x) => ({ requestId: x.requestId, taskIds: (x.payloadJson as { taskIds?: string[] }).taskIds ?? [], status: x.status as 'pending' | 'sent' | 'failed' }));
   const applied = appliedOf(review);
   const appliedIds = new Set(applied.map((a) => a.adjustmentId));
   const adj = adjustmentsOf(review);
@@ -228,7 +233,8 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
       ...a, applied: appliedIds.has(a.id),
       taskIds: appliedIds.has(a.id) ? applied.filter((x) => x.adjustmentId === a.id && x.taskId).map((x) => x.taskId) : nextOpen.filter((o) => o.contentType === a.contentType).map((o) => o.id),
     })) : null,
-    applied: applied.filter((x) => x.taskId),
+    applied: applied.filter((x) => x.taskId).map((x) => ({ ...x, reopened: x.reopened === true })),
+    reopen,
     generatedAt: review?.generatedAt?.toISOString() ?? null,
     canGenerate: row.status === 'active' && canReviewWeek(startDate, week, today),
     // 填了账号整周数的周，不再逐条追问。
@@ -360,13 +366,13 @@ export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek
 
   const startDate = dateKey(row.startAt!);
   const { rows } = await grantTasks(row);
-  const targets = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o) && picked.some((a) => a.contentType === o.contentType));
+  const targets = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && (isOpen(o) || isMadeUnpublished(o)) && picked.some((a) => a.contentType === o.contentType));
   const byTask = new Map(targets.map((o) => [o.id, picked.find((a) => a.contentType === o.contentType)!]));
   const beforeTitle = new Map(targets.map((o) => [o.id, (o.opsTopicJson as StoredTopic | null)?.title ?? null]));
   let topics = new Map<string, StoredTopic>();
   if (targets.length) {
     await reserveWeekRun(row.id, week);
-    ({ topics } = await draftTopics(row, week + 1, { taskIds: targets.map((o) => o.id), overwrite: true, directions: picked, skipReserve: true }));
+    ({ topics } = await draftTopics(row, week + 1, { taskIds: targets.map((o) => o.id), overwrite: true, directions: picked, skipReserve: true, includeMade: true }));
     // 一条都没写好按模型失败算：整批不改，可以重试。
     if (!topics.size) throw new OpsPlanError('这次调整没写好，请再试一次', 502, 'TOPICS_INVALID');
   }
@@ -380,13 +386,20 @@ export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek
     if (!still.length) return fresh!;
     const stillIds = new Set(still.map((a) => a.id));
     const mine = new Map([...topics].filter(([taskId]) => stillIds.has(byTask.get(taskId)!.id)));
-    const written = await writeTopics(tx, mine, true, (taskId) => ({
-      opsAdjustJson: { reviewWeek: week, adjustmentId: byTask.get(taskId)!.id, title: byTask.get(taskId)!.title },
-    }));
+    const adjustOf = (taskId: string) => ({ opsAdjustJson: { reviewWeek: week, adjustmentId: byTask.get(taskId)!.id, title: byTask.get(taskId)!.title } });
+    const openWritten = await writeTopics(tx, mine, true, adjustOf);
+    // 已做好、还没发布的：选题照样改，内容不重做，通知声量AI 放回待确认（不扣额度、不动已发布的）。
+    const made = new Map([...mine].filter(([taskId]) => !openWritten.includes(taskId)));
+    const madeWritten = made.size ? await writeMadeTopics(tx, made, adjustOf) : [];
+    const written = [...openWritten, ...madeWritten];
     const records: StoredApplied[] = written.map((taskId) => ({
       adjustmentId: byTask.get(taskId)!.id, taskId,
       before: { title: beforeTitle.get(taskId) ?? null }, after: { title: mine.get(taskId)!.title }, at,
+      reopened: madeWritten.includes(taskId),
     }));
+    if (madeWritten.length) {
+      await enqueueReopen(tx, { grantId: row.id, orderNo: row.orderNo, week: week + 1, taskIds: madeWritten });
+    }
     // 下周这一类已经没有能改的任务：记一条空记录，表示这条建议已经采纳过。
     for (const a of still) if (!records.some((r) => r.adjustmentId === a.id)) records.push({ adjustmentId: a.id, taskId: '', before: { title: null }, after: { title: null }, at });
     await tx.auditLog.create({

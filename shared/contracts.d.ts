@@ -1280,6 +1280,8 @@ export interface ChatReply {
    * 「还没写完」呈现并给「继续」入口，不能当失败气泡，也不能丢弃。
    */
   truncated?: boolean;
+  /** 运营方案参谋团对话的一条回答（docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2）；只在参谋团对话里有。 */
+  ops?: OpsReplyMeta;
 }
 export interface ReplyTemplate { t: string; points: string[]; acts: [string, string][]; }
 
@@ -4383,7 +4385,13 @@ export interface OpsPlanTodayView {
   needsBusiness: boolean;
   contentTypes: { key: OpsContentType; label: string }[];
   statusLabels: Record<OpsTaskStatus, string>;
+  /** 第五段：诊断接口有没有结果（不看有没有案卷）。 */
+  diagnosed: boolean;
+  /** 第五段：左侧对话要不要卖「开通军师」；有生效中的运营方案时为 false。 */
+  sellJunshiPlan: boolean;
 }
+/** GET /ops-plan/current 没有生效中的开通时。 */
+export interface OpsPlanCurrentNone { grant: null; diagnosed: boolean; sellJunshiPlan: true; }
 export interface OpsPlanWeekSummary {
   week: number;
   startDate: string;
@@ -4440,7 +4448,10 @@ export interface OpsWeekReviewView {
   /** 没生成过为 null。 */
   judgments: { kind: 'effective' | 'improve' | 'hold'; text: string }[] | null;
   adjustments: OpsWeekAdjustment[] | null;
-  applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string }[];
+  /** reopened = 这条已做好、还没发布，改了选题后放回待确认（第三段契约 §6）。 */
+  applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string; reopened: boolean }[];
+  /** 通知声量AI 放回待确认的记录（这一次复盘调整的是下一周）。pending = 还没发出去（失败会重试）。 */
+  reopen: { requestId: string; taskIds: string[]; status: 'pending' | 'sent' | 'failed' }[];
   generatedAt: string | null;
   canGenerate: boolean;
   /** 第四段：已发布但没有任何回填的内容（复盘不拦，照实写缺哪几条）。 */
@@ -4524,7 +4535,8 @@ export interface OpsDataView {
   /** 经营数据（画板 4.3）：叫法按经营形态，每项带已确认 / 待确认。 */
   business: OpsBizRow[];
   bench: OpsBenchRow[];
-  sources: { key: string; label: string; covers: string; state: 'has' | 'none'; at: string | null }[];
+  /** busy = 有表格在「AI 整理中」（画板「《11 月流水.xlsx》AI 整理中」，挂在财务经营上），file 是文件名。 */
+  sources: { key: string; label: string; covers: string; state: 'has' | 'none' | 'busy'; at: string | null; file: string | null }[];
 }
 
 /** 每条内容的点评：模型只写话，里面的数字都来自这条的回填和阶段达标线。 */
@@ -4545,6 +4557,17 @@ export interface OpsBizRow {
   status: 'confirmed' | 'pending' | null; // pending = 参谋从对话 / 文件里记下的，等用户确认
   source: { kind: 'manual' | 'screenshot' | 'chat' | 'document' | 'none'; ref: string | null; at: string | null };
   ref: string | null;     // 确认时带回，防止确认到已被改过的值
+}
+/** 经营数据表格导入（xlsx / csv）。POST /api/ops-plan/biz/imports（multipart file）、GET …/imports、GET …/imports/:id。 */
+export interface OpsBizImportView {
+  id: string;
+  fileName: string;
+  status: 'processing' | 'done' | 'failed';   // processing =「AI 整理中」
+  /** 读出来、已记成待确认的项；cell 是在表里的位置，如「Sheet1!C5」「Sheet1!B2:B31」（一列加起来）。 */
+  read: { key: string; label: string; unit: string; value: number; periodLabel: string | null; cell: string }[];
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
 }
 /** PUT /api/ops-plan/biz/:key。origin=chat 时必须带本人的 sessionId，记成待确认。 */
 export interface OpsBizWrite { value: number; month?: string | null; origin?: 'user' | 'chat'; sessionId?: string }
@@ -4593,5 +4616,98 @@ export interface OpsPlanReceiptRequest {
   revisionsLeft?: number | null;
   /** 只在 published 时带。 */
   channels?: string[] | null;
+  /** 2026-12-09 加（只加不改）：produced 带 plan_adjusted = 计划调整后把已做好的内容放回待确认。 */
+  reason?: 'plan_adjusted' | null;
 }
 export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskStatus; stale?: boolean; }
+
+/* —— 运营方案第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） —— */
+export type OpsAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy' | 'strat' | 'ops' | 'poster' | 'promo' | 'brand' | 'model' | 'fund' | 'org';
+export interface OpsAdvisorCard { key: OpsAdvisorKey; name: string; role: string; title: string; skills: string; duty: string; tier: 'core' | 'plus'; }
+export interface OpsSpecialistCard {
+  key: OpsAdvisorKey; name: string; title: string; skills: string; duty: string;
+  /** 「战略体检」。 */
+  out: string;
+  /** false = 暂未开放。 */
+  open: boolean;
+  /** 每次积分；没开放为 null。 */
+  points: number | null;
+}
+export interface OpsChatAction {
+  type: 'retopic' | 'apply_week' | 'revise' | 'record_profile' | 'record_biz';
+  label: string;
+  params: Record<string, unknown>;
+  /** running = 正在做（服务端在执行）。 */
+  state: 'pending' | 'running' | 'done' | 'rejected' | 'failed';
+  /** auto = 按权限直接做；confirm = 等你点。 */
+  mode: 'auto' | 'confirm';
+  result: string | null;
+}
+export interface OpsReplyMeta {
+  advisor: OpsAdvisorKey;
+  to: OpsAdvisorKey | null;
+  handoff: { from: 'jun'; to: OpsAdvisorKey; text: string } | null;
+  relay: { advisor: OpsAdvisorKey; text: string }[];
+  quote: string | null;
+  /** 本段恒为 null（契约第 9 节第 4 条）。 */
+  tool: { name: string; input: string; output: string } | null;
+  action: OpsChatAction | null;
+}
+export interface OpsChatMessage {
+  id: string; at: string;
+  mine: boolean;
+  /** 用户 @ 的参谋；null = 发给全部。 */
+  to: OpsAdvisorKey | null;
+  /** 回答的参谋；用户消息为 null。 */
+  advisor: OpsAdvisorKey | null;
+  text: string;
+  handoff: OpsReplyMeta['handoff'];
+  relay: OpsReplyMeta['relay'];
+  quote: string | null;
+  tool: OpsReplyMeta['tool'];
+  action: OpsChatAction | null;
+  asks?: ChatAsk[];
+  truncated?: boolean;
+}
+export interface OpsChatView {
+  sessionId: string;
+  header: { planName: string; stageLine: string | null; diagnosed: boolean; sellJunshiPlan: boolean };
+  advisors: (OpsAdvisorCard & { pending: number })[];
+  specialists: OpsSpecialistCard[];
+  generating: { generationId: string; advisor: OpsAdvisorKey } | null;
+  /** 旧的在前。 */
+  messages: OpsChatMessage[];
+  hasMore: boolean;
+  dailyLeft: number;
+}
+export interface OpsChatSend {
+  text: string;
+  clientRequestId: string;
+  refs?: MessageRef[];
+  /** 只能是 core 五位；不带 = 发给全部，由诸葛分配。 */
+  to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+}
+export interface OpsChatDecision { decision: 'accept' | 'reject'; result?: string; }
+export type OpsAdvisorCadence = 'daily' | 'confirm_only' | 'paused';
+export interface OpsTeamView {
+  lead: { stageName: string; day: number; totalDays: number };
+  weekDone: number;
+  pending: number;
+  advisors: {
+    key: OpsAdvisorKey; name: string; role: string;
+    state: '待你处理' | '已完成' | '空闲';
+    doing: string | null;
+    pending: number;
+    watch: string[];
+    log: { at: string; text: string }[];
+    grants: { key: string; label: string; mode: 'auto' | 'confirm' }[];
+    cadence: OpsAdvisorCadence;
+  }[];
+  /** 今天的协作；最后一项 advisor=null 表示「待你处理」。 */
+  chain: { advisor: OpsAdvisorKey | null; at: string; text: string }[];
+  upcoming: { key: string; at: string; advisor: OpsAdvisorKey; text: string; paused: boolean }[];
+  specialists: OpsSpecialistCard[];
+  dataAdvisors: { key: string; name: string; role: string; duty: string; needs: string }[];
+}
+export interface OpsAdvisorSettingWrite { cadence?: OpsAdvisorCadence; grants?: Record<string, 'auto' | 'confirm'>; }
+export interface OpsUpcomingPauseWrite { key: string; paused: boolean; }

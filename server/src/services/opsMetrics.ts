@@ -237,13 +237,14 @@ export function cleanRecognized(raw: RecognizeRaw): OpsMetricRecognition['fields
   });
 }
 
-async function reserveRecognize(grantId: string): Promise<void> {
+/** 预占一次识别（截图、表格共用每天的次数）。 */
+export async function reserveRecognize(grantId: string, what = '截图'): Promise<void> {
   const today = dateKey(now());
   await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsrecognize:${grantId}`}))`;
     const g = await tx.opsPlanGrant.findUnique({ where: { id: grantId }, select: { recognizeDate: true, recognizeCount: true } });
     const count = g?.recognizeDate === today ? g.recognizeCount : 0;
-    if (count >= OPS_RECOGNIZE_DAILY_LIMIT) throw new OpsPlanError('今天识别截图的次数用完了，可以直接填', 429, 'RECOGNIZE_DAILY_LIMIT');
+    if (count >= OPS_RECOGNIZE_DAILY_LIMIT) throw new OpsPlanError(`今天识别${what}的次数用完了，可以直接填`, 429, 'RECOGNIZE_DAILY_LIMIT');
     await tx.opsPlanGrant.update({ where: { id: grantId }, data: { recognizeDate: today, recognizeCount: count + 1 } });
   });
 }

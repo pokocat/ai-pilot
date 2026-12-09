@@ -509,6 +509,7 @@ model Session {
   activeGenerationId String?   @unique // 同一会话最多一个在途 GenerationJob；终态事务清空
   lineageId          String? // 同一主线标识；新建主线显式写入，存量/非聊天会话允许空以便无损迁移
   continuationOf     String? // 直接来源 Session；自关联只用于血缘，不复制消息
+  opsGrantId         String? // 运营方案参谋团对话：一份开通一个（第五段）；有值的会话不进现有会话列表
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
@@ -531,6 +532,7 @@ model Session {
   @@index([lineageId])
   @@index([continuationOf])
   @@index([projectId])
+  @@index([opsGrantId])
   @@map("session")
 }
 
@@ -1172,6 +1174,8 @@ model OpsPlanGrant {
   recognizeCount   Int      @default(0) // 当天已识别次数（每天 20 次）
   commentDate      String? // 每条点评：北京时间日期
   commentCount     Int      @default(0) // 当天已生成点评的次数（每天 5 次）
+  chatDate         String? // 参谋团对话：北京时间日期
+  chatCount        Int      @default(0) // 当天已发的条数（每天上限见运营开关 ops-plan payload.advisorDailyMessages）
   appliedAt        DateTime?
   revokedAt        DateTime?
   createdAt        DateTime  @default(now())
@@ -1181,6 +1185,51 @@ model OpsPlanGrant {
   @@index([identityUid, status])
   @@index([userId, status])
   @@map("ops_plan_grant")
+}
+
+/// 运营方案第五段：参谋团每位参谋的权限与通知频率（画板 6.2）。没有行 = 默认（开通时的四个权限 + 画板默认）。
+model OpsAdvisorSetting {
+  id         String   @id @default(cuid())
+  grantId    String
+  advisorKey String
+  cadence    String   @default("daily") // daily | confirm_only | paused
+  grantsJson Json? // { [权限项]: 'auto' | 'confirm' }，只存改过的
+  updatedAt  DateTime @updatedAt
+
+  @@unique([grantId, advisorKey])
+  @@map("ops_advisor_setting")
+}
+
+/// 运营方案第五段：参谋团「接下来 7 天」里被暂停的事项；有行 = 暂停。
+model OpsUpcomingPause {
+  id        String   @id @default(cuid())
+  grantId   String
+  itemKey   String
+  createdAt DateTime @default(now())
+
+  @@unique([grantId, itemKey])
+  @@map("ops_upcoming_pause")
+}
+
+/// 运营方案：军师发给声量AI 的通知（发件箱，失败重试）。现在只有一种：计划调整后把已做好、还没发布的内容放回待确认。
+model OpsPlanOutbox {
+  id            String    @id @default(cuid())
+  grantId       String
+  kind          String // reopen
+  week          Int? // reopen：被调整的那一周
+  requestId     String    @unique // reopen_<grantId>_<week>_<序号>（声量AI 只收字母数字 _ -，≤64），声量AI 按它幂等
+  payloadJson   Json
+  status        String    @default("pending") // pending | sent | failed
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  lastError     String?
+  resultJson    Json?
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([status, nextAttemptAt])
+  @@index([grantId])
+  @@map("ops_plan_outbox")
 }
 
 /// 运营方案制作回执（声量AI → 军师，第三段，声量AI ops-plan-system-design.md §14.4）。防重 (source, receiptId)。
@@ -1240,6 +1289,29 @@ model OpsBizMetric {
 
   @@index([userId, key, createdAt])
   @@map("ops_biz_metric")
+}
+
+/// 运营方案经营数据表格导入（xlsx / csv）：代码读表，模型只把行列对到经营数据项；读出的值写进 ops_biz_metric（待确认）。
+model OpsBizImport {
+  id         String    @id @default(cuid())
+  tenantId   String
+  userId     String
+  grantId    String // 用哪份开通的每日识别次数（与截图识别共用）
+  fileName   String
+  fileKey    String // 私有存储 key
+  fileType   String // xlsx | csv
+  fileSize   Int
+  status     String    @default("processing") // processing | done | failed
+  attempts   Int       @default(0)
+  error      String?
+  resultJson Json? // { read: [{ key, value, period, cell }], unmatched: string[] }
+  finishedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([status, updatedAt])
+  @@map("ops_biz_import")
 }
 
 /// 运营方案截图识别（第四段）：只存读出的结果和原图 key，用户确认后才写进 ops_post_metric。

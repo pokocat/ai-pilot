@@ -6,6 +6,23 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案：经营数据表格导入（xlsx / csv） · 影响面：新接口 `POST/GET /api/ops-plan/biz/imports[/:id]`；数据页 `sources[]` 加 `busy` 与 `file`；新表 `ops_biz_import`、定时任务 `ops-plan-biz-import`；`docParse` 的受限 Worker 多一种「读表」模式
+
+- 照画板 4.3「上传截图或表格」与「《11 月流水.xlsx》AI 整理中」：上传当场读表（类型、5MB、2000 行、50 列当场报错），原文件进私有存储，整理在后台跑。模型只回答每一项在哪个格子（总额类可以按一列加起来），数由代码从格子里取；读出的记成待确认、来源是文件，对不上的不写。与截图识别共用每天 20 次。契约第四段 §4.3；测试 `opsPlanSegment4.test.ts`。没用真实模型验过（见 13-todo）。
+
+### 2026-12-09 · 运营方案：计划调整改到已做好的内容放回待确认；两份经营数据谁为准 · 影响面：周复盘采纳 `…/review/apply` 的可改范围与返回（`applied[].reopened`、`reopen[]`）；制作回执加可选 `reason`；新表 `ops_plan_outbox` 与定时任务 `ops-plan-outbox`；对话上下文【经营序列】对有运营方案的用户改读运营方案已确认的经营数据
+
+- 统筹定：采纳下周调整时，被改到的任务里已做好、还没发布的（待确认 / 已确认）也改选题，内容不重做、不扣额度，通知声量AI 放回待确认；正在制作、已发布、制作失败的照旧不动。通知走发件箱（与改选题同一事务），定时任务 5 分钟发一次，失败退避重试，调声量AI `POST /api/s2s/ops-plan/plan-adjustments`（运营方案专用服务令牌 `OPS_STUDIO_S2S_TOKEN`）；没配 `OPS_STUDIO_API_BASE` / 令牌时只排队不发（第三段契约 §6.5）。声量AI 放回后发 `produced` 回执带 `reason: 'plan_adjusted'`（只加不改），军师照现有先后规则改回待确认。
+- 两份经营数据这一期不合表：有生效中运营方案的用户，对话上下文以 `ops_biz_metric` 已确认的值为准，没有的项回落 `/biz-metrics` 周报；没有运营方案的用户、小程序一字不改，不双写（第四段契约 §4.1）。测试 `opsPlanSegment3.test.ts`、`opsPlanSegment5.test.ts`。
+
+### 2026-12-09 · 运营方案第五段：参谋团对话与参谋团页（军师后端） · 影响面：新接口 `/api/ops-plan/grants/:id/chat*`、`/team*`、`/specialists/:key/requests`；`/api/ops-plan/current` 加 `diagnosed/sellJunshiPlan`；套餐禁写闸对 `/api/ops-plan/` 放行有生效中开通的用户；`session.opsGrantId`、两张新表；全在开关 `ops-plan` 后
+
+- 照画板 6.1 / 6.2：一份开通一个参谋团对话，复用现有持久生成链路和 SSE（`no-transform`），多一个 `advisor` 事件。一次只有一位参谋在想；用户能 @ 五位核心参谋；没 @ 时代码定谁接（关键词只命中一位才算，否则一次辅助档模型，失败由诸葛接），不是诸葛接时带交接说明；结果在建单时冻结。消息带参谋，能按人筛选。
+- 参谋的人设和说话方式在 `server/prompts/ops-advisor-*.md`（五位核心 + 八位专项 + 分配 + 回答协议），名字、职责、权限项在 `server/src/data/opsAdvisors.ts`。参谋能读企业资料、诊断、方案阶段、本周和下周任务、回填和复盘；回答末尾的 `<ops>` 协议块由服务端解析成接话、可复制的一段、动作。动作只有换选题、采纳复盘调整、提交修改意见、记企业资料、记经营数据五种，走已有服务，不碰钱和额度；按参谋团页的权限决定直接做还是先问你。
+- 参谋团页：每位两项权限（开通时的四个权限作初值）、通知频率、本周做完的事、今天的协作、接下来 7 天（可暂停）。诸葛「你回填后生成周复盘」是直接做时，按周回填保存后接着生成复盘。
+- 计费照统筹定的 A：方案在期内不要求军师套餐、不扣军师 token 额度（有军师套餐的在参谋团里也不扣），每份开通每天 `payload.advisorDailyMessages` 条（缺省 50），到上限说「明天 0 点恢复」、不引导买套餐；`payload.advisorRequireJunshiPlan: true` 切到 B（要套餐、扣额度），建单时冻结。套餐禁写闸放行有生效中开通的用户写 `/api/ops-plan/`。参谋团对话的模型用量按开通汇总：`GET /api/admin/ops-plan/grants/:id/chat-usage`。
+- 现有会话列表和搜索不显示参谋团对话；`/generate` 不能往参谋团对话里写。契约 `docs/OPS_PLAN_SEGMENT5_CONTRACT.md`；测试 `server/test/opsPlanSegment5.test.ts`。
+
 ### 2026-12-09 · 运营方案第四段补：按账号填整周（MFill）、每条点评、经营数据待确认 · 影响面：`/api/ops-plan/grants/:id/weeks/:week/fill`、`/comments`、`/api/ops-plan/biz*`；数据页 `posts/funnel/business` 字段变化；全在开关 `ops-plan` 后
 
 - 照画板 3.7 支持按账号填整周，和按条回填并存，同表 `ops_post_metric` 用 `scope` 标粒度。一周里账号整周数有的项覆盖按条加起来的，两者不相加；数据页、复盘、行业对比同一条规则。线索三步预填「今天」每天的合计，用户改了以按周的为准（`ops_plan_week_review.funnelJson`）。

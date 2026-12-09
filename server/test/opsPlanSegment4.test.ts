@@ -20,6 +20,10 @@ import { benchValues, median } from '../src/services/opsData.js';
 import { opsMetricBase, opsMetricLabel } from '../src/data/opsPlan.js';
 import { __setOpsCommentModelForTest, commentFacts, numbersOk } from '../src/services/opsComments.js';
 import { mergeWeek } from '../src/services/opsMetrics.js';
+import JSZip from 'jszip';
+import { __setOpsBizImportModelForTest, cellValue, readMapped } from '../src/services/opsBizImport.js';
+import { cellAddr, colName, decodeCsv, parseCsvText, parseTableInProcess } from '../src/services/tableParse.js';
+import { OPS_BIZ_METRICS } from '../src/data/opsPlan.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
@@ -118,6 +122,7 @@ after(async () => {
   __setOpsWeeklyModelForTest(null);
   __setOpsRecognizeModelForTest(null);
   __setOpsCommentModelForTest(null);
+  __setOpsBizImportModelForTest(null);
   await setFeatureFlag('ops-plan', false);
   await closeApp();
 });
@@ -138,6 +143,7 @@ beforeEach(async () => {
   __setOpsWeeklyModelForTest(null);
   __setOpsRecognizeModelForTest(null);
   __setOpsCommentModelForTest(null);
+  __setOpsBizImportModelForTest(null);
 });
 
 
@@ -167,6 +173,36 @@ async function upload(token: string, grantId: string, buf: Buffer, name = 'shot.
     headers: { 'x-user-id': token, 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: Buffer.concat(parts),
   });
   return { status: r.statusCode, body: r.json() as any };
+}
+/** 用 jszip 拼一个最小的 xlsx：数字直接写，文字用 inlineStr。 */
+async function xlsx(sheet: string, rows: (string | number | null)[][]): Promise<Buffer> {
+  const z = new JSZip();
+  z.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+  z.file('_rels/.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+  z.file('xl/workbook.xml', `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${sheet}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+  z.file('xl/_rels/workbook.xml.rels', '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>');
+  const xml = rows.map((r, i) => `<row r="${i + 1}">${r.map((c, j) => {
+    const ref = `${colName(j)}${i + 1}`;
+    if (c == null) return '';
+    return typeof c === 'number' ? `<c r="${ref}"><v>${c}</v></c>` : `<c r="${ref}" t="inlineStr"><is><t>${c}</t></is></c>`;
+  }).join('')}</row>`).join('');
+  z.file('xl/worksheets/sheet1.xml', `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${xml}</sheetData></worksheet>`);
+  return z.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+async function uploadTable(token: string, buf: Buffer, name: string, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+  const app = await getApp();
+  const boundary = '----opsBizBoundary';
+  const payload = Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n`), buf, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const r = await app.inject({ method: 'POST', url: '/api/ops-plan/biz/imports', headers: { 'x-user-id': token, 'content-type': `multipart/form-data; boundary=${boundary}` }, payload });
+  return { status: r.statusCode, body: r.json() as any };
+}
+async function waitImport(token: string, id: string) {
+  for (let i = 0; i < 300; i++) {
+    const r = await api('GET', `/api/ops-plan/biz/imports/${id}`, { token });
+    if (r.body.status !== 'processing') return r.body;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  throw new Error('导入一直在整理中');
 }
 const png = () => sharp({ create: { width: 40, height: 40, channels: 3, background: '#ffffff' } }).png().toBuffer();
 
@@ -536,5 +572,83 @@ describe('经营数据（已确认 / 待确认）', () => {
     const d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
     assert.equal(d.body.business.find((x: any) => x.key === 'revenue').value, 42000);
     assert.equal(d.body.sources.find((s: any) => s.key === 'finance').state, 'has');
+  });
+});
+
+describe('经营数据表格导入（xlsx / csv）', () => {
+  test('读表与取数（纯函数）：单位、比例、地址、csv 引号与 GB18030、上限；只有总额能按列加；未来月份不认', async () => {
+    const def = (k: string) => OPS_BIZ_METRICS.find((d) => d.key === k)!;
+    assert.equal(cellValue(0.32, def('repurchase_rate')), 32);
+    assert.equal(cellValue('35%', def('repurchase_rate')), 35);
+    assert.equal(cellValue(150, def('repurchase_rate')), null);
+    assert.equal(cellValue('1.2万', def('revenue')), 12000);
+    assert.equal(cellValue('¥3,420', def('revenue')), 3420);
+    assert.equal(cellValue('12天', def('payment_cycle')), 12);
+    assert.equal(cellValue('营业额', def('revenue')), null);
+    assert.deepEqual(cellAddr('B12'), { row: 11, col: 1 });
+    assert.equal(cellAddr('AA1')!.col, 26);
+    assert.equal(colName(27), 'AB');
+    assert.equal(cellAddr('B0'), null);
+    assert.deepEqual(parseCsvText('a,"b,c","d""e"\r\n1,2,3'), [['a', 'b,c', 'd"e'], ['1', '2', '3']]);
+    assert.equal(decodeCsv(Buffer.from([0xd3, 0xaa, 0xd2, 0xb5, 0xb6, 0xee])), '营业额');
+    assert.equal(decodeCsv(Buffer.from('\uFEFF营业额', 'utf8')), '营业额');
+    await assert.rejects(parseTableInProcess(Buffer.from(Array.from({ length: 2001 }, (_, i) => `${i},1`).join('\n')), 'big.csv'), /超过 2000 行/);
+    await assert.rejects(parseTableInProcess(Buffer.from(''), 'empty.csv'), /空的/);
+    await assert.rejects(parseTableInProcess(Buffer.from('x'), 'a.pdf'), /只支持 xlsx 和 csv/);
+
+    const t = { type: 'csv' as const, sheets: [{ name: 'Sheet1', rows: [['日', '营业额', '客单价'], ['1', 100, 50], ['2', 200, 60]] }] };
+    const got = readMapped(t, { items: [
+      { key: 'revenue', sum: 'B2:B3', month: '2999-01' },
+      { key: 'avg_order_value', sum: 'C2:C3' },
+      { key: 'profit', cell: 'B2' },
+    ] }, 'local_store', '2026-12-09');
+    assert.deepEqual(got, [{ key: 'revenue', value: 300, period: '', cell: 'Sheet1!B2:B3' }]);
+  });
+
+  test('当场读表、后台整理（财务经营显示整理中）；读出的记成待确认、来源是文件；对不上的不写；坏文件当场报错；与截图共用次数', async () => {
+    const { token, g } = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let seen = '';
+    __setOpsBizImportModelForTest(async ({ user }) => {
+      seen = user;
+      await gate;
+      return { live: true, attempts: 1, data: { items: [
+        { key: 'revenue', sheet: '流水', sum: 'B2:B4', month: '2026-11' },
+        { key: 'avg_order_value', sheet: '流水', cell: 'C5' },
+        { key: 'repurchase_rate', sheet: '流水', cell: 'D2' },
+        { key: 'new_customer_share', sheet: '流水', cell: 'A1' },
+        { key: 'profit', sheet: '流水', cell: 'B2' },
+      ] } };
+    });
+    const raw = await xlsx('流水', [['日期', '营业额', '客单价', '复购率'], ['11-01', 1000, null, 0.32], ['11-02', 2000], ['11-03', 3000], [null, null, '168元']]);
+    const up = await uploadTable(token, raw, '11 月流水.xlsx');
+    assert.equal(up.status, 202, JSON.stringify(up.body));
+    assert.equal(up.body.status, 'processing');
+    const d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    const fin = d.body.sources.find((s: any) => s.key === 'finance');
+    assert.deepEqual([fin.state, fin.file], ['busy', '11 月流水.xlsx']);
+    release();
+    const done = await waitImport(token, up.body.id);
+    assert.equal(done.status, 'done', JSON.stringify(done));
+    assert.deepEqual(done.read.map((x: any) => [x.key, x.value, x.periodLabel, x.cell]),
+      [['revenue', 6000, '11 月', '流水!B2:B4'], ['avg_order_value', 168, null, '流水!C5'], ['repurchase_rate', 32, null, '流水!D2']]);
+    assert.match(seen, /B2=1000/);
+    assert.match(seen, /revenue：营业额（元），可以按一列或一行加起来/);
+    const items = (await api('GET', '/api/ops-plan/biz', { token })).body.items;
+    const rev = items.find((x: any) => x.key === 'revenue');
+    assert.deepEqual([rev.value, rev.status, rev.source.kind, rev.source.ref], [6000, 'pending', 'document', '11 月流水.xlsx']);
+    assert.equal(items.find((x: any) => x.key === 'new_customer_share').value, null, '对不上的不写');
+    assert.equal((await api('GET', '/api/ops-plan/biz/imports', { token })).body.items.length, 1);
+
+    const bad = await uploadTable(token, Buffer.from('%PDF-1.4'), 'a.pdf', 'application/pdf');
+    assert.deepEqual([bad.status, bad.body.code], [400, 'BAD_TABLE']);
+    await prisma.opsPlanGrant.update({ where: { id: g.grantId }, data: { recognizeDate: dateKey(), recognizeCount: 20 } });
+    const over = await uploadTable(token, Buffer.from('营业额\n100'), 'a.csv', 'text/csv');
+    assert.deepEqual([over.status, over.body.code], [429, 'RECOGNIZE_DAILY_LIMIT']);
+    const other = await newUser();
+    const none = await uploadTable(other.token, Buffer.from('营业额\n100'), 'a.csv', 'text/csv');
+    assert.deepEqual([none.status, none.body.code], [409, 'OPS_PLAN_INACTIVE']);
+    assert.equal((await api('GET', `/api/ops-plan/biz/imports/${up.body.id}`, { token: other.token })).status, 404);
   });
 });
