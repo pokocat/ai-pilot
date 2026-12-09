@@ -11,7 +11,8 @@ import type {
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { structuredMetered } from '../llm/gateway.js';
-import { OPS_CONTENT_KEYS, OPS_METRIC_LABELS, OPS_MODEL_DAILY_LIMIT, opsContentLabel } from '../data/opsPlan.js';
+import { OPS_CONTENT_KEYS, OPS_MODEL_DAILY_LIMIT, OPS_PLATFORMS, opsContentLabel, opsFunnelLabels, opsMetricBase, opsMetricLabel } from '../data/opsPlan.js';
+import { appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { draftTopics, loadOpsPrompt, rulesFor, shanghaiClock, writeTopics } from './opsTopics.js';
@@ -20,13 +21,12 @@ type Actor = { id: string; tenantId: string };
 
 // —— 回填 ——
 
-const pct = z.number().finite().min(0).max(100).optional();
-const cnt = z.number().int().min(0).max(1_000_000_000).optional();
+// 每条的数字写进 ops_post_metric（第四段），platform 不带记为 other（未分平台）。
 export const backfillSchema = z.object({
   followers: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
-  posts: z.array(z.object({
+  posts: z.array(postMetricsSchema.extend({
     taskId: z.string().min(1).max(64),
-    plays: cnt, completionRate: pct, localShare: pct, followersGained: cnt, engagementRate: pct, profileVisits: cnt, consults: cnt,
+    platform: z.enum(OPS_PLATFORMS).optional(),
   }).strict()).max(40).default([]),
 });
 
@@ -55,8 +55,9 @@ export async function backfillWeek(user: Actor, grantId: string, rawWeek: string
   const bad = parsed.data.posts.find((p) => !owned.has(p.taskId));
   if (bad) throw new OpsPlanError('只能回填这一周里你自己的任务', 404, 'OPS_PLAN_TASK_NOT_FOUND');
   await prisma.$transaction(async (tx) => {
-    for (const { taskId, ...m } of parsed.data.posts) {
-      await tx.casefileOrder.update({ where: { id: taskId }, data: { opsMetricsJson: m as Prisma.InputJsonValue } });
+    for (const { taskId, platform, ...m } of parsed.data.posts) {
+      if (!Object.keys(normalizeMetrics(m)).length) continue;
+      await appendPostMetric(tx, { user, grantId: row.id, taskId, platform: platform ?? 'other', metrics: m, source: 'manual' });
     }
     if (parsed.data.followers !== undefined) {
       await tx.opsPlanWeekReview.upsert({
@@ -84,8 +85,17 @@ export function weightedRate(posts: OpsPostMetrics[], key: 'completionRate' | 'l
   return Math.round(sum / total);
 }
 
+/** 没填互动率、有互动次数和播放时，按互动 / 播放算。 */
+export function withDerived(m: OpsPostMetrics): OpsPostMetrics {
+  const n = normalizeMetrics(m);
+  if (n.engagementRate === undefined && typeof n.interactions === 'number' && (n.plays ?? 0) > 0) {
+    n.engagementRate = Math.round((n.interactions / n.plays!) * 1000) / 10;
+  }
+  return n;
+}
+
 export function weekSummary(posts: PostForSummary[], daily: DailyForSummary[], followers: number | null): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean } {
-  const ms = posts.map((p) => p.metrics).filter((m): m is OpsPostMetrics => !!m);
+  const ms = posts.map((p) => p.metrics).filter((m): m is OpsPostMetrics => !!m).map(withDerived);
   const withPlays = ms.filter((m) => typeof m.plays === 'number');
   const plays = withPlays.reduce((a, m) => a + m.plays!, 0);
   const visits = ms.filter((m) => typeof m.profileVisits === 'number');
@@ -108,7 +118,7 @@ export function weekSummary(posts: PostForSummary[], daily: DailyForSummary[], f
 }
 
 /** 阶段指标对照：只有「不低于」；没有数据是 nodata，不算未达标。 */
-export function judgeTargets(metrics: { key: string; threshold: number | null }[], s: ReturnType<typeof weekSummary>): OpsWeekReviewView['targets'] {
+export function judgeTargets(metrics: { key: string; threshold: number | null }[], s: ReturnType<typeof weekSummary>, form: string | null = null): OpsWeekReviewView['targets'] {
   const valueOf = (key: string): number | null => {
     switch (key) {
       case 'plays': return s.avgPlays;
@@ -124,9 +134,10 @@ export function judgeTargets(metrics: { key: string; threshold: number | null }[
     }
   };
   return metrics.map((m) => {
-    const value = valueOf(m.key);
+    // 方案里按经营形态写的 key（local_store.leads）按对应的一步取数，叫法也按经营形态。
+    const value = valueOf(opsMetricBase(m.key));
     const state: OpsTargetState = value == null || m.threshold == null ? 'nodata' : value >= m.threshold ? 'met' : 'unmet';
-    return { key: m.key, label: OPS_METRIC_LABELS[m.key] ?? m.key, value, threshold: m.threshold, state };
+    return { key: m.key, label: opsMetricLabel(m.key, form), value, threshold: m.threshold, state };
   });
 }
 
@@ -145,6 +156,7 @@ export function canReviewWeek(startDate: string, week: number, clock: { date: st
 }
 
 async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekReview | null): Promise<OpsWeekReviewView> {
+  const form = await userForm({ id: row.userId!, tenantId: row.tenantId! });
   const startDate = dateKey(row.startAt!);
   const r = weekRange(startDate, week);
   const { stages, tasks, rows } = await grantTasks(row);
@@ -156,7 +168,7 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     select: { leads: true, consults: true, deals: true },
   });
   const summary = weekSummary(weekTasks.map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, review?.followers ?? null);
-  const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary);
+  const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary, form);
   const { avgPlays: _a, profileVisits: _p, hasDaily: _h, ...publicSummary } = summary;
   const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o));
   const applied = appliedOf(review);
@@ -167,7 +179,7 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     week, ...r, stageIndex, stageName: stages[stageIndex]?.name ?? '',
     summary: publicSummary,
     targets, metCount: targets.filter((t) => t.state === 'met').length,
-    posts: weekTasks.map((t) => ({ taskId: t.id, date: t.date, contentType: t.contentType, contentLabel: t.contentLabel, title: t.title, status: t.status, metrics: t.metrics })),
+    posts: weekTasks.map((t) => ({ taskId: t.id, date: t.date, contentType: t.contentType, contentLabel: t.contentLabel, title: t.title, status: t.status, metrics: t.metrics ? normalizeMetrics(t.metrics) : null })),
     judgments: (review?.judgmentsJson as OpsWeekReviewView['judgments']) ?? null,
     adjustments: adj ? adj.map((a): OpsWeekAdjustment => ({
       ...a, applied: appliedIds.has(a.id),
@@ -176,6 +188,10 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     applied: applied.filter((x) => x.taskId),
     generatedAt: review?.generatedAt?.toISOString() ?? null,
     canGenerate: row.status === 'active' && canReviewWeek(startDate, week, today),
+    missing: weekTasks.filter((t) => t.status === 'published' && !(t.metrics && Object.keys(normalizeMetrics(t.metrics)).length))
+      .map((t) => ({ taskId: t.id, title: t.title, date: t.date })),
+    missingFollowers: (review?.followers ?? null) == null,
+    funnelLabels: opsFunnelLabels(form),
   };
 }
 
@@ -216,9 +232,14 @@ async function reserveWeekRun(grantId: string, week: number): Promise<void> {
 
 function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTypes: Map<OpsContentType, number>, rules: string[]): string {
   const s = view.summary;
+  const [l1, l2, l3] = view.funnelLabels;
   const L: string[] = ['【方案】', `${row.planName}｜第 ${view.week} 周（${view.startDate} 至 ${view.endDate}）｜${view.stageName}`];
   L.push('', '【本周数字】',
-    `发布 ${s.published} / ${s.planned}｜播放 ${s.plays}｜完播率 ${s.completionRate ?? '-'}%｜同城占比 ${s.localShare ?? '-'}%｜互动率 ${s.engagementRate ?? '-'}%｜涨粉 ${s.followersGained}｜粉丝 ${s.followers ?? '-'}｜咨询 ${s.consults}｜线索 ${s.leads}｜成交 ${s.deals}`);
+    `发布 ${s.published} / ${s.planned}｜播放 ${s.plays}｜完播率 ${s.completionRate ?? '-'}%｜同城占比 ${s.localShare ?? '-'}%｜互动率 ${s.engagementRate ?? '-'}%｜涨粉 ${s.followersGained}｜粉丝 ${s.followers ?? '-'}｜${l1} ${s.leads}｜${l2} ${s.consults}｜${l3} ${s.deals}`);
+  L.push('', '【数据缺口】');
+  if (!view.missing.length && !view.missingFollowers) L.push('（没有）');
+  view.missing.forEach((m) => L.push(`- 已发布但没有回填：${m.date}《${m.title ?? '无标题'}》`));
+  if (view.missingFollowers) L.push('- 本周粉丝总数没有填');
   L.push('', '【阶段指标】');
   if (!view.targets.length) L.push('（没有）');
   const stateText = { met: '已达标', unmet: '未达标', nodata: '没有数据' } as const;
@@ -226,7 +247,7 @@ function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTypes: Map
   L.push('', '【本周每条】');
   view.posts.forEach((p) => {
     const m = p.metrics ?? {};
-    L.push(`- ${p.contentLabel}｜${p.title ?? '（无标题）'}｜${p.date}｜播放 ${m.plays ?? '-'}｜完播 ${m.completionRate ?? '-'}%｜同城 ${m.localShare ?? '-'}%｜涨粉 ${m.followersGained ?? '-'}｜咨询 ${m.consults ?? '-'}`);
+    L.push(`- ${p.contentLabel}｜${p.title ?? '（无标题）'}｜${p.date}｜播放 ${m.plays ?? '-'}｜完播 ${m.completionRate ?? '-'}%｜互动 ${m.interactions ?? '-'}｜同城 ${m.localShare ?? '-'}%｜涨粉 ${m.followersGained ?? '-'}｜${l1} ${m.leads ?? '-'}`);
   });
   L.push('', '【下周任务】');
   if (!nextTypes.size) L.push('（没有可以调整的任务）');

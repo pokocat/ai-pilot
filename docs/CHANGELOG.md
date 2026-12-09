@@ -6,6 +6,16 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案第四段：回填、截图识别、数据页、行业对比、复盘接回填 · 影响面：`/api/ops-plan/grants/:id/tasks/:taskId/metrics`、`/metrics/recognize`、`/data`；周回填与复盘视图；`structuredMetered` 可带图片；全在开关 `ops-plan` 后，小程序接口不变
+
+- 每条内容、每个平台各一份回填，每次填写追加一条（新表 `ops_post_metric`），没传的项沿用上一条；任务上的 `opsMetricsJson` 改为各平台合计的缓存（计数相加、比例按播放加权）。第三段周回填写进同一张表（不带平台记为「未分平台」），`consults` 照收存成 `leads`。
+- 截图识别：图存现有私有对象存储、库里存 key（新表 `ops_metric_recognition`），模型只读看得见的数字，读不出为 null、单位不对的当没读出；结果不入库，用户确认后带 `recognitionId` 走回填才入库。没接真实模型 503、一项没读出 502、每份开通每天 20 次。提示词 `server/prompts/ops-plan-metrics-recognize.md`。`structuredMetered` 加可选 `images`，不传时行为不变。
+- 数据页 `GET …/data?range=week|stage|all`：卡片（含本周达标、比上周、近 5 周趋势、来源）、每条、线索三步（叫法按经营形态，取「今天」页每天填的合计）、经营数据（现有经营周报，只读）、行业对比、六类数据来源、最近一份复盘的第一句判断。数字全由代码算，不调模型。
+- 行业对比只有两种来源：同行业同经营形态的其他开通用户近 4 周的中位数（至少 10 人），或运营录入的 `IndustryBenchmark`；都没有就是「暂无对比」并写明原因。方案达标线不当行业中位数用。
+- 复盘：阶段指标里按经营形态写的 key（`local_store.leads` 等）按对应一步判断、叫法按经营形态（第三段漏了）；视图加 `missing / missingFollowers / funnelLabels`，提示词照实写缺哪几条，不拦复盘。通用三步叫法改为线索 / 跟进 / 成交（同声量AI 取值表）。
+- 资料页（4.2）沿用第一段接口，不加接口。
+- 测试：`opsPlanSegment4.test.ts` 新增 7 条；相关 5 个文件 71 条全过；截图识别与复盘的真实模型效果未验。契约 `docs/OPS_PLAN_SEGMENT4_CONTRACT.md`。
+
 ### 2026-12-09 · 运营方案制作回执定稿为 receipts 版（统筹最终拍板） · 影响面：`/api/s2s/ops-plan-receipts`；`/api/s2s/ops-plan-productions` 不再存在
 
 - 统筹最终定为声量AI §14.4 的 receipts 版：`receiptId + event`，含 `production_failed`，之后不再改。8e08785d（回到 productions 版）整体撤回，代码与文档回到 9db9b549。中间来回是两边与统筹的消息交错，没有别的原因。

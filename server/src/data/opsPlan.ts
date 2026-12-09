@@ -77,8 +77,76 @@ export const OPS_SHOOT_DEADLINE_HOUR = 20;
 /** 周复盘对照用的指标叫法（key 与声量AI §12 一致）。 */
 export const OPS_METRIC_LABELS: Record<string, string> = {
   plays: '播放', completion_rate: '完播率', engagement_rate: '互动率', followers: '粉丝', local_play_share: '同城播放占比',
-  profile_visits: '主页访问', leads: '线索', consults: '咨询', deals: '成交',
+  profile_visits: '主页访问', leads: '线索', consults: '跟进', deals: '成交',
 };
+
+// —— 第四段：回填与数据页 ——
+
+/** 线索三步的叫法，按经营形态（同声量AI ops-plan-system-design.md §2 取值表）。 */
+export const OPS_FUNNEL_STEPS = ['leads', 'consults', 'deals'] as const;
+export type OpsFunnelStep = typeof OPS_FUNNEL_STEPS[number];
+export const OPS_FUNNEL_LABELS: Record<string, [string, string, string]> = {
+  local_store: ['咨询', '到店', '核销'],
+  factory: ['询盘', '报价', '成单'],
+  wholesale: ['询盘', '报价', '成单'],
+  ecommerce: ['进店', '下单', '复购'],
+  pro_service: ['留资', '面谈', '签约'],
+  personal_ip: ['咨询', '下单', '复购'],
+};
+export const OPS_FUNNEL_GENERIC: [string, string, string] = ['线索', '跟进', '成交'];
+export const opsFunnelLabels = (form: string | null | undefined): [string, string, string] =>
+  (form && OPS_FUNNEL_LABELS[form]) || OPS_FUNNEL_GENERIC;
+
+/** 方案指标 key → 判断用的通用 key：`local_store.leads` → leads。 */
+export function opsMetricBase(key: string): string {
+  const i = key.indexOf('.');
+  const step = i > 0 ? key.slice(i + 1) : key;
+  return i > 0 && (OPS_FUNNEL_STEPS as readonly string[]).includes(step) ? step : key;
+}
+/** 指标叫法：线索三步按经营形态（方案 key 自带形态时按它）。 */
+export function opsMetricLabel(key: string, form: string | null | undefined): string {
+  const i = key.indexOf('.');
+  const ownForm = i > 0 ? key.slice(0, i) : null;
+  const base = opsMetricBase(key);
+  const step = OPS_FUNNEL_STEPS.indexOf(base as OpsFunnelStep);
+  if (step >= 0) return opsFunnelLabels(ownForm ?? form)[step];
+  return OPS_METRIC_LABELS[base] ?? key;
+}
+
+/** 发布平台。 */
+export const OPS_PLATFORMS = ['douyin', 'shipinhao', 'xiaohongshu', 'kuaishou', 'other'] as const;
+export type OpsPlatformKey = typeof OPS_PLATFORMS[number];
+export const OPS_PLATFORM_LABELS: Record<OpsPlatformKey, string> = {
+  douyin: '抖音', shipinhao: '视频号', xiaohongshu: '小红书', kuaishou: '快手', other: '未分平台',
+};
+/** 声量AI 发布渠道的叫法 → 平台 key（认不出的归 other）。 */
+export function opsPlatformOf(name: string): OpsPlatformKey {
+  const n = name.trim();
+  const hit = (Object.entries(OPS_PLATFORM_LABELS) as [OpsPlatformKey, string][]).find(([k, l]) => k === n || l === n);
+  return hit ? hit[0] : 'other';
+}
+
+/** 每条内容的指标（回填、截图识别共用）。kind=rate 是 0–100 的百分数。 */
+export const OPS_POST_METRICS = [
+  { key: 'plays', label: '播放', unit: '次', kind: 'count' },
+  { key: 'completionRate', label: '完播率', unit: '%', kind: 'rate' },
+  { key: 'interactions', label: '互动', unit: '次', kind: 'count' },
+  { key: 'engagementRate', label: '互动率', unit: '%', kind: 'rate' },
+  { key: 'localShare', label: '同城播放占比', unit: '%', kind: 'rate' },
+  { key: 'followersGained', label: '涨粉', unit: '人', kind: 'count' },
+  { key: 'profileVisits', label: '主页访问', unit: '次', kind: 'count' },
+  { key: 'leads', label: '线索', unit: '个', kind: 'count' },
+] as const;
+export type OpsPostMetricKey = typeof OPS_POST_METRICS[number]['key'];
+/** 回填表单固定出的项；其余三项只在方案阶段指标用到时出。 */
+export const OPS_POST_FIELDS_ALWAYS: OpsPostMetricKey[] = ['plays', 'completionRate', 'interactions', 'followersGained', 'leads'];
+export const OPS_POST_FIELD_BY_PLAN_METRIC: Record<string, OpsPostMetricKey> = {
+  local_play_share: 'localShare', profile_visits: 'profileVisits', engagement_rate: 'engagementRate',
+};
+/** 截图识别、回填每天的次数上限（每份开通）。 */
+export const OPS_RECOGNIZE_DAILY_LIMIT = 20;
+/** 和同行比：至少多少个人才显示。 */
+export const OPS_PEER_MIN_SAMPLE = 10;
 
 /** 选题、周复盘每份开通每天最多调几次模型。 */
 export const OPS_MODEL_DAILY_LIMIT = 5;

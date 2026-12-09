@@ -1168,6 +1168,8 @@ model OpsPlanGrant {
   topicGenDate     String? // 选题生成的每日次数（北京时间日期 + 次数）
   topicGenCount    Int       @default(0)
   topicAutoJson    Json? // 定时自动出选题：{ date, weeks[] }，同一周每天最多自动试一次
+  recognizeDate    String? // 截图识别：北京时间日期
+  recognizeCount   Int      @default(0) // 当天已识别次数（每天 20 次）
   appliedAt        DateTime?
   revokedAt        DateTime?
   createdAt        DateTime  @default(now())
@@ -1196,6 +1198,41 @@ model OpsPlanReceipt {
   @@unique([source, receiptId])
   @@index([taskId])
   @@map("ops_plan_receipt")
+}
+
+/// 运营方案每条内容的数据（第四段）：每条内容、每个平台，每次填写追加一条，最新一条是当前值。
+model OpsPostMetric {
+  id            String   @id @default(cuid())
+  tenantId      String
+  userId        String
+  grantId       String
+  taskId        String
+  platform      String // douyin | shipinhao | xiaohongshu | kuaishou | other
+  metricsJson   Json // OpsPostMetrics（合并上一条之后的完整当前值）
+  source        String // manual | screenshot
+  recognitionId String?
+  createdAt     DateTime @default(now())
+
+  @@index([taskId, platform, createdAt])
+  @@index([grantId])
+  @@map("ops_post_metric")
+}
+
+/// 运营方案截图识别（第四段）：只存读出的结果和原图 key，用户确认后才写进 ops_post_metric。
+model OpsMetricRecognition {
+  id         String   @id @default(cuid())
+  tenantId   String
+  userId     String
+  grantId    String
+  taskId     String?
+  imageKey   String
+  platform   String?
+  period     String?
+  fieldsJson Json
+  createdAt  DateTime @default(now())
+
+  @@index([grantId])
+  @@map("ops_metric_recognition")
 }
 
 /// 运营方案周复盘（第三段）：回填的粉丝总数、模型写的判断与下周调整、采纳记录。

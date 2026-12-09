@@ -4299,10 +4299,15 @@ export interface OpsTaskScript { shots: { visual: string; line: string; seconds:
 export interface OpsPostMetrics {
   plays?: number;
   completionRate?: number;
+  /** 点赞、评论、转发合计（次）。 */
+  interactions?: number;
   localShare?: number;
   followersGained?: number;
   engagementRate?: number;
   profileVisits?: number;
+  /** 这条内容带来的第一步线索（叫法按经营形态：咨询 / 询盘 / 进店 / 留资）。 */
+  leads?: number;
+  /** 第三段的写法，写入时照收并存成 leads；读出不再给。 */
   consults?: number;
 }
 export interface OpsPlanTask {
@@ -4438,8 +4443,83 @@ export interface OpsWeekReviewView {
   applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string }[];
   generatedAt: string | null;
   canGenerate: boolean;
+  /** 第四段：已发布但没有任何回填的内容（复盘不拦，照实写缺哪几条）。 */
+  missing: { taskId: string; title: string | null; date: string }[];
+  missingFollowers: boolean;
+  /** 线索三步的叫法（按经营形态）。 */
+  funnelLabels: [string, string, string];
 }
 export interface OpsWeekApplyRequest { adjustmentIds: string[]; }
+
+/* —— 运营方案第四段：回填、截图识别、数据页（docs/OPS_PLAN_SEGMENT4_CONTRACT.md） —— */
+
+export type OpsPlatform = 'douyin' | 'shipinhao' | 'xiaohongshu' | 'kuaishou' | 'other';
+export type OpsMetricSourceKind = 'manual' | 'screenshot';
+export type OpsPostMetricKey = 'plays' | 'completionRate' | 'interactions' | 'engagementRate' | 'localShare' | 'followersGained' | 'profileVisits' | 'leads';
+
+export interface OpsTaskMetricsWrite {
+  platform: OpsPlatform;
+  metrics: OpsPostMetrics;
+  recognitionId?: string | null;
+}
+export interface OpsTaskMetricsView {
+  taskId: string;
+  fields: { key: OpsPostMetricKey; label: string; unit: string }[];
+  platforms: {
+    platform: OpsPlatform; label: string;
+    current: OpsPostMetrics;
+    source: OpsMetricSourceKind;
+    at: string;
+    history: { metrics: OpsPostMetrics; source: OpsMetricSourceKind; at: string }[];
+  }[];
+  total: OpsPostMetrics | null;
+}
+export interface OpsMetricRecognition {
+  recognitionId: string;
+  platform: OpsPlatform | null;
+  period: string | null;
+  fields: { key: OpsPostMetricKey | 'followers'; label: string; value: number | null }[];
+  readCount: number;
+}
+export type OpsDataSourceState = { kind: OpsMetricSourceKind | 'mixed' | 'none'; at: string | null };
+export interface OpsBenchRow {
+  key: string; label: string; unit: string;
+  you: number | null;
+  /** null = 暂无对比。 */
+  median: number | null;
+  gap: number | null;
+  basis: 'peers' | 'industry_benchmark' | null;
+  basisText: string;
+}
+export interface OpsDataView {
+  range: 'week' | 'stage' | 'all';
+  rangeLabel: string;
+  startDate: string;
+  endDate: string;
+  companyLine: string | null;
+  verdict: { text: string; week: number } | null;
+  nextBackfillDate: string;
+  kpis: {
+    key: string; label: string; value: number | null; unit: string;
+    sub: string | null;
+    state: OpsTargetState | null;
+    trend: (number | null)[];
+    source: OpsDataSourceState;
+  }[];
+  posts: {
+    taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null;
+    metrics: OpsPostMetrics | null; platforms: OpsPlatform[];
+    source: OpsDataSourceState;
+  }[];
+  funnel: {
+    labels: [string, string, string];
+    form: string | null;
+    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number }[];
+  };
+  business: { key: string; label: string; unit: string; value: number | null; weekStart: string | null }[];
+  bench: OpsBenchRow[];
+  sources: { key: string; label: string; covers: string; state: 'has' | 'none'; at: string | null }[];
+}
 
 /** 声量AI → 军师 POST /api/s2s/ops-plan-receipts（声量AI ops-plan-system-design.md §14.4）。 */
 export interface OpsPlanReceiptRequest {

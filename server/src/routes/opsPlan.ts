@@ -16,6 +16,8 @@ import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagno
 import { generateTopicsForUser } from '../services/opsTopics.js';
 import { applyWeekAdjustments, backfillWeek, generateWeekReview, weekReviewView } from '../services/opsWeekly.js';
 import { receiptSchema, recordReceipt } from '../services/opsTaskEvents.js';
+import { recognizeScreenshot, taskMetricsView, writeTaskMetrics } from '../services/opsMetrics.js';
+import { opsDataView } from '../services/opsData.js';
 import type { BizProfileMissingItem } from '../../../shared/contracts';
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -140,6 +142,48 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     try {
       await requireOn(404);
       return await backfillWeek(await userOf(req), req.params.id, req.params.week, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // —— 第四段：回填、截图识别、数据页 ——
+
+  app.get<{ Params: { id: string; taskId: string } }>('/ops-plan/grants/:id/tasks/:taskId/metrics', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await taskMetricsView(await userOf(req), req.params.id, req.params.taskId);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { id: string; taskId: string } }>('/ops-plan/grants/:id/tasks/:taskId/metrics', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const view = await writeTaskMetrics(user, req.params.id, req.params.taskId, req.body);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.metrics', payload: { grantId: req.params.id, taskId: req.params.taskId, platform: (req.body as { platform?: string } | null)?.platform ?? null, screenshot: !!(req.body as { recognitionId?: string } | null)?.recognitionId } });
+      return view;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { id: string } }>('/ops-plan/grants/:id/metrics/recognize', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      let data;
+      try { data = await req.file(); } catch { return reply.code(413).send({ error: '图片过大（上限 10MB）', code: 'FILE_TOO_LARGE' }); }
+      if (!data) return reply.code(400).send({ error: '没有收到图片', code: 'BAD_IMAGE' });
+      let buf: Buffer;
+      try { buf = await data.toBuffer(); } catch { return reply.code(413).send({ error: '图片过大（上限 10MB）', code: 'FILE_TOO_LARGE' }); }
+      const taskId = (data.fields as Record<string, { value?: string } | undefined> | undefined)?.taskId?.value || null;
+      const out = await recognizeScreenshot(user, req.params.id, { buf, taskId });
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.recognize', payload: { grantId: req.params.id, taskId, readCount: out.readCount } });
+      return out;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { range?: string } }>('/ops-plan/grants/:id/data', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await opsDataView(await userOf(req), req.params.id, req.query.range);
     } catch (error) { return fail(reply, error); }
   });
 

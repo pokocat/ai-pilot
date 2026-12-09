@@ -22,6 +22,8 @@ export async function resetBusinessData(prisma: PrismaClient): Promise<void> {
   await prisma.opsPlanGrant.deleteMany();
   await prisma.opsPlanReceipt.deleteMany();
   await prisma.opsPlanWeekReview.deleteMany();
+  await prisma.opsPostMetric.deleteMany();
+  await prisma.opsMetricRecognition.deleteMany();
   await prisma.monthlyCreditGrant.deleteMany();
   await prisma.tokenQuotaAdjustment.deleteMany();
   await prisma.planEntitlement.deleteMany();

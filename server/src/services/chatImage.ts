@@ -106,6 +106,9 @@ async function putChatImage(key: string, buf: Buffer, contentType: string): Prom
   memStore.set(key, buf);
 }
 
+/** 运营方案截图识别也存在这里（同一套私有存储）。 */
+export { putChatImage as putPrivateImage, getChatImage as getPrivateImage };
+
 /** 读一张图的原始字节（OSS or 内存暂存）；不存在返回 null。 */
 async function getChatImage(key: string): Promise<Buffer | null> {
   if (ossConfigured()) return ossGetBuffer(key);
