@@ -10,7 +10,7 @@ import type { OpsContentType, OpsPlanTopicsResult } from '../../../shared/contra
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { structuredMetered } from '../llm/gateway.js';
-import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_FORMAT_BY_TYPE, OPS_METRIC_LABELS, opsContentLabel } from '../data/opsPlan.js';
+import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_METRIC_LABELS, OPS_OPEN_STATUSES, opsContentLabel, opsFormatText } from '../data/opsPlan.js';
 import { profileSnapshot } from './businessProfile.js';
 import { readOnboardingState } from './bizOnboarding.js';
 import { gatherEvidence, missingOf, verifyBasis, type Evidence } from './opsDiagnosis.js';
@@ -29,6 +29,12 @@ const TopicItem = z.object({
   why: z.string().trim(),
   points: z.array(z.string().trim()).catch([]),
   shootHint: z.string().trim().nullish().catch(null),
+  script: z.object({
+    shots: z.array(z.object({
+      visual: z.string().trim().min(1).max(60), line: z.string().trim().max(80).catch(''),
+      seconds: z.number().int().min(1).max(30), shoot: z.boolean().catch(false),
+    })).min(2).max(8),
+  }).nullish().catch(null),
   items: ids, files: ids, sessions: ids,
 });
 const TopicsSchema = z.object({ tasks: z.array(z.unknown()).max(40) });
@@ -37,7 +43,7 @@ export type TopicsModel = (args: { system: string; user: string }) => Promise<{ 
 
 const MODEL_CHARS = 14_000;
 const defaultModel: TopicsModel = (args) => structuredMetered(TopicsSchema, {
-  system: args.system, user: args.user, maxChars: MODEL_CHARS + 200, maxTokens: 3000, allowAux: false,
+  system: args.system, user: args.user, maxChars: MODEL_CHARS + 200, maxTokens: 6000, allowAux: false,
 });
 let topicsModel: TopicsModel = defaultModel;
 /** 测试 seam：规则测试不触达真实模型。 */
@@ -64,6 +70,8 @@ export function checkTopic(raw: unknown, allowed: Set<string>): z.infer<typeof T
   const points = t.points.filter(Boolean);
   if (t.title.length < 1 || t.title.length > 30 || !t.why || t.why.length > 80) return null;
   if (points.length < 2 || points.length > 4 || points.some((x) => x.length > 40)) return null;
+  // 脚本是声量AI 制作的依据：没有或镜头不合格，这条保持待出。
+  if (!t.script) return null;
   return { ...t, points };
 }
 
@@ -118,7 +126,7 @@ function buildPrompt(args: {
   for (const o of args.targets) {
     const type = (o.contentType ?? 'persona') as OpsContentType;
     const material = (o.opsMaterial as 'shoot' | 'ai' | null) ?? 'ai';
-    L.push(`- ${o.id}｜${o.date}｜${opsContentLabel(type)}（${type}）｜${material === 'shoot' ? '需要老板拍' : OPS_MATERIAL_LABEL.ai}｜${OPS_FORMAT_BY_TYPE[type]}`);
+    L.push(`- ${o.id}｜${o.date}｜${opsContentLabel(type)}（${type}）｜${material === 'shoot' ? '需要老板拍' : OPS_MATERIAL_LABEL.ai}｜${opsFormatText(type)}`);
   }
   L.push('', '【上周数据】');
   if (!args.lastWeek.length) L.push('（没有）');
@@ -186,9 +194,12 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
   for (const raw of out.data.tasks) {
     const t = checkTopic(raw, targetIds);
     if (!t || topics.has(t.taskId)) continue;
+    const shoot = materialOf.get(t.taskId) === 'shoot';
     topics.set(t.taskId, {
       title: t.title, why: t.why, points: t.points,
-      shootHint: materialOf.get(t.taskId) === 'shoot' ? (t.shootHint?.slice(0, 60) || null) : null,
+      shootHint: shoot ? (t.shootHint?.slice(0, 60) || null) : null,
+      // 不用拍的内容，镜头一律不标「要你拍」。
+      script: { shots: t.script!.shots.map((x) => ({ ...x, shoot: shoot && x.shoot })) },
       basis: verifyBasis(ev, t), missing,
     });
   }
@@ -201,7 +212,7 @@ export async function writeTopics(tx: Prisma.TransactionClient, topics: Map<stri
   for (const [taskId, topic] of topics) {
     const r = await tx.casefileOrder.updateMany({
       where: {
-        id: taskId, opsStartedAt: null, OR: [{ opsStatus: null }, { opsStatus: { in: ['scheduled', 'returned'] } }],
+        id: taskId, opsStartedAt: null, OR: [{ opsStatus: null }, { opsStatus: { in: OPS_OPEN_STATUSES } }],
         ...(overwrite ? {} : { opsTopicJson: { equals: Prisma.DbNull } }),
       },
       data: { opsTopicJson: topic as unknown as Prisma.InputJsonValue, ...(extra?.(taskId) ?? {}) },

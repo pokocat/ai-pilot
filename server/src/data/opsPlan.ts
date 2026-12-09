@@ -40,21 +40,30 @@ export const OPS_MATERIAL_BY_TYPE: Record<OpsContentType, 'shoot' | 'ai'> = {
 export const OPS_MATERIAL_LABEL: Record<'shoot' | 'ai', string> = { shoot: '需要你拍摄', ai: 'Agent 制作' };
 
 /** 成片形式：照 Plan 画板，平台由声量AI 定、这里不写。 */
-export const OPS_FORMAT_BY_TYPE: Record<OpsContentType, string> = {
-  persona: '30 秒竖屏视频', knowledge: '25 秒竖屏视频', story: '15 秒竖屏视频', seeding: '30 秒竖屏视频', ad: '20 秒竖屏视频',
+export const OPS_DURATION_BY_TYPE: Record<OpsContentType, number> = { persona: 30, knowledge: 25, story: 15, seeding: 30, ad: 20 };
+export const OPS_FORM = '竖屏视频';
+export const opsFormatText = (t: OpsContentType) => `${OPS_DURATION_BY_TYPE[t]} 秒${OPS_FORM}`;
+
+/** 不用拍的内容，素材一栏照 Plan 画板原话。 */
+export const OPS_AI_MATERIAL_HINT: Partial<Record<OpsContentType, string>> = {
+  story: 'Agent 用 AI 生成画面，使用企业的固定形象',
+  ad: 'Agent 用店里已有素材和活动海报剪辑',
 };
 
-export type OpsTaskStatusKey = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned';
+/** 计划发布时间：画板默认 19:00（北京时间），方案快照里没有这一项。 */
+export const OPS_PUBLISH_HOUR = 19;
+
+/** 任务状态：取值与声量AI ops-plan-system-design.md §14 的制作状态一致。 */
+export const OPS_TASK_STATUSES = [
+  'scheduled', 'awaiting_material', 'producing', 'pending_review', 'revising', 'approved', 'published', 'rejected', 'failed',
+] as const;
+export type OpsTaskStatusKey = typeof OPS_TASK_STATUSES[number];
 export const OPS_STATUS_LABELS: Record<OpsTaskStatusKey, string> = {
-  scheduled: '已排期', making: 'Agent 制作中', review: '待确认', approved: '待发布', published: '已发布', returned: '已退回',
+  scheduled: '已排期', awaiting_material: '待上传素材', producing: 'Agent 制作中', pending_review: '待确认', revising: 'Agent 修改中',
+  approved: '待发布', published: '已发布', rejected: '已退回', failed: '制作失败',
 };
-
-/** 回执事件 → 任务状态。 */
-export const OPS_RECEIPT_EVENTS = ['production_started', 'produced', 'approved', 'returned', 'published'] as const;
-export type OpsReceiptEvent = typeof OPS_RECEIPT_EVENTS[number];
-export const OPS_STATUS_BY_EVENT: Record<OpsReceiptEvent, OpsTaskStatusKey> = {
-  production_started: 'making', produced: 'review', approved: 'approved', returned: 'returned', published: 'published',
-};
+/** 还没开始制作：可以出 / 改选题、可以顺延。 */
+export const OPS_OPEN_STATUSES: OpsTaskStatusKey[] = ['scheduled', 'awaiting_material'];
 
 /** 没传素材顺延：截止时间 = 发布日前一天北京时间 20:00。 */
 export const OPS_SHOOT_DEADLINE_HOUR = 20;

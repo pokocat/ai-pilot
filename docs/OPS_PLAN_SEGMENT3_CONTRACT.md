@@ -2,7 +2,7 @@
 
 > 状态：2026-12-09 照统筹定的方向直接实现（不等确认），对不上的列在第 9 节。
 > 接在第二段 `docs/OPS_PLAN_SEGMENT2_CONTRACT.md` 后面：开通、排任务、今天页的接口和规则不变，这里只写新增和扩展。
-> 依据：声量AI 仓库 `docs/design/studio/ops-plan/` 的 `Today`（3.2）、`Review`（3.3 待确认）、`Plan`（4.1 计划日历）、`Weekly`（4.4 周复盘里的「下周调整」）、`Handoff`（5.1）。制作回执的请求体以声量AI 后端 §14 为准，这里先写军师期望的字段（第 9 节第 1 条）。
+> 依据：声量AI 仓库 `docs/design/studio/ops-plan/` 的 `Today`（3.2）、`Review`（3.3 待确认）、`Plan`（4.1 计划日历）、`Weekly`（4.4 周复盘里的「下周调整」）、`Handoff`（5.1）。制作回执照声量AI `docs/ops-plan-system-design.md` §14（提交 71e38b26c）对齐。
 > 开关同第二段：FeatureFlag `ops-plan`，缺省关；关着时用户接口 404、服务间 503。
 
 ## 0. 一句话
@@ -12,7 +12,7 @@
 - **素材**：每条任务标 `material: 'shoot' | 'ai'`，规则由代码按内容类型定（4.1）。
 - **计划页**：整周期按阶段、按周给全每条任务和状态。
 - **每周调整**：周复盘的数字由代码算，达标与否由代码判；模型只写判断和至多 3 条「下周调整」。用户勾选后，只改下周还没开始制作的任务的选题，条数不变，留调整记录。
-- **制作回执**：声量AI 通知「开始制作 / 做好待确认 / 用户通过 / 退回 / 已发布」，军师更新任务状态。服务间通道、机器令牌、防重做法同第二段。
+- **制作回执**：声量AI 每次制作状态变化发一条（§14），军师按 seq 更新任务状态；用户退回的补一条新任务进计划。服务间通道、机器令牌同第二段。
 
 ## 1. 任务上新增的字段
 
@@ -31,27 +31,42 @@ interface OpsPlanTask {
   material: 'shoot' | 'ai';           // 要不要你实拍素材（4.1）
   materialLabel: string;              // 「需要你拍摄」/「Agent 制作」
   shootHint: string | null;           // 拍什么、怎么拍（只有 shoot 才有）
+  needsMaterial: boolean;             // = material === 'shoot'（声量AI 登记任务用）
+  materialHint: string | null;        // 要拍的 = shootHint；不用拍的照画板写 Agent 用什么做
+  script: { shots: { visual: string; line: string; seconds: number; shoot: boolean }[] } | null;  // 易谋写的脚本，和选题一起出
   format: string;                     // 「30 秒竖屏视频」
+  form: string;                       // 「竖屏视频」
+  durationSec: number;                // 30
+  publishAt: string;                  // 计划发布时间：任务日期 19:00（北京时间，ISO 带 +08:00）
+  channels: null;                     // 军师不定发布平台，用声量AI 的账号设置
   status: OpsTaskStatus;              // 见第 5 节
   statusAt: string | null;
   advisor: 'lead' | 'director';       // 画板任务上的参谋：等你拍 / 制作中 = 编导易谋，其余 = 诸葛
   swap: { deadline: string; postponeTo: string; pullForward: { taskId: string; title: string | null } } | null;  // 4.3
   metrics: OpsPostMetrics | null;     // 已回填的这条数据（第 6 节）
   adjustedBy: { reviewWeek: number; title: string } | null;   // 被哪次周调整改过
+  production: { productionId; seq; revisionsUsed; revisionsPerItem; publishedUrl } | null;  // 最近一次制作回执
+  replacesTaskId: string | null;      // 替哪条被退回的任务补进来的
 }
-type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned';
+// 与声量AI §14 的制作状态同一组取值
+type OpsTaskStatus = 'scheduled' | 'awaiting_material' | 'producing' | 'pending_review' | 'revising' | 'approved' | 'published' | 'rejected' | 'failed';
 ```
+
+声量AI 登记任务时从前端取的字段（§14 说明 1）对应关系：`taskId`=`id`、`kind`=`contentType`、`title`、`form`、`durationSec`、`script`、`points`、`publishAt`、`channels`、`needsMaterial`、`materialHint`。
 
 状态的中文叫法（随接口下发 `statusLabels`）：
 
-| status | 叫法 |
-|---|---|
-| `scheduled` | 已排期（material=shoot 时显示「待上传素材」） |
-| `making` | Agent 制作中 |
-| `review` | 待确认 |
-| `approved` | 待发布 |
-| `published` | 已发布 |
-| `returned` | 已退回 |
+| status | 叫法 | 算不算已开始制作 |
+|---|---|---|
+| `scheduled` | 已排期 | 否 |
+| `awaiting_material` | 待上传素材 | 否 |
+| `producing` | Agent 制作中 | 是 |
+| `pending_review` | 待确认 | 是 |
+| `revising` | Agent 修改中 | 是 |
+| `approved` | 待发布 | 是 |
+| `published` | 已发布 | 是 |
+| `rejected` | 已退回（已由补进来的那条接替，不算进条数） | 是 |
+| `failed` | 制作失败 | 是（不改选题、不顺延，等声量AI 重做） |
 
 ## 2. 选题
 
@@ -89,9 +104,10 @@ type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published
 
 ### 2.4 模型产出与核对
 
-每条任务输出 `{ taskId, title, why, points, shootHint, items, files, sessions }`，服务端核对：
+每条任务输出 `{ taskId, title, why, points, shootHint, script, items, files, sessions }`，服务端核对：
 
 - `taskId` 必须是这次给的。
+- 脚本 2–8 个镜头，每个镜头画面 ≤ 40 字、口播 ≤ 60 字、秒数 1–30；没有脚本或不合格，这条保持 `pending`。不用拍的内容，镜头的 `shoot` 一律记成 false。
 - 标题 1–30 字，原因 ≤ 80 字，要点 2–4 条，每条 ≤ 40 字。不合格的那条丢掉，保持 `pending`。
 - 依据同诊断：只留真实的记录，什么都不剩就是 `general`。
 - `shootHint` 只在 material=shoot 时保留。
@@ -123,48 +139,40 @@ type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published
 ### 4.3 没传素材就顺延（Today、Plan 两张画板都画了）
 
 - 截止时间：material=shoot 的任务，发布日前一天北京时间 20:00。
-- 到截止时间还没开始制作（status 仍为 `scheduled`）：这条和同一阶段里、日期在它之后、最近的一条「`ai` 素材、还没开始制作」的任务对调日期。画板原话：「这条顺延到 12-10，《闺蜜陪做甲》提前到 12-09」。
+- 到截止时间还没开始制作（status 仍为 `scheduled` 或 `awaiting_material`）：这条和同一阶段里、日期在它之后、最近的一条「`ai` 素材、还没开始制作」的任务对调日期。画板原话：「这条顺延到 12-10，《闺蜜陪做甲》提前到 12-09」。
 - 找不到可对调的就不动，`swap` 为 `null`。
 - 定时任务 `ops-plan-swap` 每 30 分钟检查一次，只看今天及以后的任务。每条任务只顺延一次（`opsSwappedAt`），对调记在审计日志 `system.opsplan.swap`（改前改后的日期）。
 - 任务视图里的 `swap` 是预告：截止时间、会顺延到哪天、哪条会提前。
 
-## 5. 制作回执（声量AI → 军师）
+## 5. 制作回执（声量AI → 军师，照声量AI §14）
 
 ### 5.1 请求
 
-`POST /api/s2s/ops-plan-receipts`，机器令牌同第二段。字段先按军师期望的写，§14 定稿后对齐：
+`POST /api/s2s/ops-plan-productions`，机器令牌、scope 同开通通知（`junshi:plan.grant`），重试规则也一样（5xx / 429 重试，其余 4xx 停发等人工）。
 
 ```ts
-interface OpsPlanReceiptRequest {
-  source: 'studio';
-  receiptId: string;        // 防重键之一（source + receiptId）
-  orderNo: string;          // 哪笔开通
+interface OpsPlanProductionRequest {
+  source: 'studio'; orderNo: string; openingId: string; identityUid: string;
   taskId: string;           // 军师任务 id
-  event: 'production_started' | 'produced' | 'approved' | 'returned' | 'published';
-  at: string;               // ISO，事件发生时间
-  workId?: string | null;   // 声量AI 作品 id，只留档
-  revisionsLeft?: number | null;
-  channels?: string[] | null;   // published 时发到了哪些平台
+  productionId: string;     // 声量AI 的一次制作
+  seq: number;              // 同一个 productionId 递增
+  status: OpsTaskStatus;    // 见第 1 节
+  revisionsUsed?: number | null; revisionsPerItem?: number | null;
+  publishedUrl?: string | null;
+  at: string;               // ISO
 }
 ```
 
-### 5.2 状态怎么变
+### 5.2 怎么记
 
-| event | 任务状态 | 其它 |
-|---|---|---|
-| `production_started` | `making` | 记开始制作的时间。从此这条任务不被周调整、顺延改动 |
-| `produced` | `review` | |
-| `approved` | `approved` | |
-| `returned` | `returned` | 清掉选题，回到 `pending`，下一轮出选题时重出；开始制作的时间也清掉；`done` 不动 |
-| `published` | `published` | 同时标 `done=true`、`doneAt=at`：小程序案卷、复盘照常统计 |
-
-- **先后**：按 `at` 判断，比任务当前 `statusAt` 早的回执只存档、不改状态（同一时刻的照常生效）。`returned` 之后可以重新开始制作。
-- **开始制作丢了**：`produced` / `approved` / `published` 到的时候还没记过开始制作，就把这条的 `at` 记成开始制作的时间。
-- 同一条任务的回执在库里串行处理（任务级锁），并发到达时最终状态等于时间最晚的那条。
-- **防重**：`(source, receiptId)` 唯一。同号同内容返回第一次的结果；同号不同内容 409 `OPS_PLAN_RECEIPT_CONFLICT`。
-- **找不到对象**：`taskId` 不属于这个 `orderNo` 的开通，或开通不存在，回 404 `OPS_PLAN_TASK_NOT_FOUND`。
-- **已撤销**：已撤销的开通照收，已发布、已做完的状态照样记。
-- 返回 200 `{ status: 'recorded', taskStatus }`；只存档没改状态时 `taskStatus` 是任务现在的状态，另带 `stale: true`。
+- **防重**：`(source, productionId, seq)` 唯一。同号同内容重放回第一次的结果；同号不同内容 409 `OPS_PLAN_RECEIPT_CONFLICT`。
+- **先后**：同一个 `productionId` 只认 seq 最大的那条，小的晚到只存档（回包带 `stale: true`，也是 200）。同一条任务换了新的 `productionId`，按 `at` 判断谁新。
+- **对不上**：`identityUid` 或 `openingId` 和这笔开通不一致 409 `OPS_PLAN_RECEIPT_MISMATCH`；`taskId` 不属于这笔 `orderNo` 的开通、或开通不存在 404 `OPS_PLAN_TASK_NOT_FOUND`。
+- **开始制作**：状态不在 `scheduled / awaiting_material` 就算开始，从此不被周调整、顺延改动；回到这两个状态时取消开始。
+- **已发布**：`published` 记 `done=true`，小程序案卷、复盘照常统计；撤销（`published → approved`）取消完成。
+- **退回**：`rejected` 时补一条新任务进计划——同类型、同阶段、同素材，日期不早于今天（原日期在今天之后就用原日期），选题等下一轮重出，`replacesTaskId` 指向被退回的那条；回包带 `replacementTaskId`。重放不会补第二条。撤销退回（`rejected → pending_review`）时，补进来的那条还没开始制作就删掉，已经开始了就留着。
+- 同一条任务的回执在库里串行处理（任务级锁）。已撤销的开通照收。
+- 返回 200 `{ status: 'recorded', taskStatus, stale?, replacementTaskId }`（声量AI 只看 `status`，其余字段可以忽略）。
 
 ## 6. 周复盘与下周调整（画板 Weekly 的「下周调整」部分）
 
@@ -218,7 +226,7 @@ type OpsPostMetrics = Omit<OpsWeekBackfillRequest['posts'][number], 'taskId'>;
 
 `POST /api/ops-plan/grants/:id/weeks/:week/review/apply`，`{ adjustmentIds: string[] }` → `OpsWeekReviewView`
 
-- 只改下一周里、这些调整涉及、还没开始制作（`scheduled` 或 `returned`）的任务。
+- 只改下一周里、这些调整涉及、还没开始制作（`scheduled` 或 `awaiting_material`）的任务。
 - 按调整方向**重出这些任务的选题**（一次模型调用，同第 2 节的提示词，带上调整方向）。
 - 条数、日期、类型、素材都不变。
 - 模型失败就整批不改，回 503 / 502，可以重试。
@@ -265,19 +273,20 @@ interface OpsPlanScheduleView {
 
 | 表 | 改动 |
 |---|---|
-| `casefile_order` | 加 `opsTopicJson Json?`（title / why / points / shootHint / basis / missing）、`opsMaterial String?`、`opsStatus String?`、`opsStatusAt DateTime?`、`opsStartedAt DateTime?`、`opsMetricsJson Json?`、`opsAdjustJson Json?`、`opsSwappedAt DateTime?` |
-| 新表 `ops_plan_receipt` | `id, source, receiptId, grantId?, taskId, event, at, payloadJson, requestHash, applied Boolean, createdAt`；`@@unique([source, receiptId])` |
+| `casefile_order` | 加 `opsTopicJson Json?`（title / why / points / shootHint / basis / missing）、`opsMaterial String?`、`opsStatus String?`、`opsStatusAt DateTime?`、`opsStartedAt DateTime?`、`opsMetricsJson Json?`、`opsAdjustJson Json?`、`opsSwappedAt DateTime?`、`opsProductionJson Json?`（最近一次制作回执）、`opsReplacesId String?`（替哪条被退回的） |
+| 新表 `ops_plan_receipt` | `id, source, productionId, seq, grantId?, taskId, status, at, payloadJson, requestHash, applied Boolean, createdAt`；`@@unique([source, productionId, seq])` |
 | 新表 `ops_plan_week_review` | `id, grantId, week, startDate, endDate, followers Int?, judgmentsJson?, adjustmentsJson?, appliedJson, generatedAt?, genCount, genDate, createdAt, updatedAt`；`@@unique([grantId, week])` |
 | `ops_plan_grant` | 加 `topicGenDate String?`、`topicGenCount Int @default(0)`（选题每日次数）、`topicAutoJson Json?`（定时自动出选题试过哪几周） |
 
 ## 9. 对不上、没画、我定的
 
-1. **制作回执的字段**是军师期望的写法，等声量AI §14 定稿后对齐。另外声量AI 之前说「开始制作」要军师回传，第三段统筹定的分工是制作在声量AI，所以改成声量AI 发 `production_started` 给军师。
+1. **制作回执已按声量AI §14 对齐**（2026-12-09）。脚本（`script`）原来不在统筹给的第三段方向里，声量AI 登记任务需要，按 Handoff 画板「易谋写脚本」和选题一起出（同一次模型调用），没有另开接口。`publishAt` 方案快照里没有，先按画板固定 19:00；`channels` 军师不定，给 null。退回补任务的日期规则是我定的。退回那条额度照扣，等统筹确认（声量AI 那边的事）。
 2. **素材按类型定**，照 `Plan` 画板。同一类内容在不同生意里可能不一样（工厂的干货不一定要拍手部），这一段不按行业细分。
 3. **成片形式按类型给固定时长**，平台不写（画板里写了平台，但发布渠道是声量AI 的设置）。
 4. **任务上的参谋**按状态给（等你拍、制作中是易谋，其余是诸葛），画板只画了几种。
 5. **周调整只改选题方向**（画板三条都是这种）。画板周复盘写了「同城占比未达 60%，诸葛会建议定位期延长 1 周」，没画怎么执行，这一段不做。
 6. **已开始制作的任务不动**（统筹定的）。画板写的是「已制作的内容将重新进入待确认」，和统筹的方向不一致，照统筹。
+15. **顺延和声量AI 自动开工同在前一天 20:00**：顺延会把一条纯 AI 任务提前到明天，声量AI 要在 20:00 之后再从军师取一次任务日期，再按日期开工，否则提前的那条会漏开工。
 7. **顺延**只在同一阶段里对调，找不到就不动。画板只画了能对调的情况。
 8. **回填**：画板说「周日回填」，没画回填表单的字段，我按周复盘表格的列（播放、完播、同城占比、涨粉）加上画板指标 key 里的互动率、主页访问、咨询来定。
 9. **计划页的「更换内容」「修改日期」「交给 Agent 制作」**：前两个是改计划，这一段不做；「交给 Agent 制作」是声量AI 的动作，结果用回执回来。
