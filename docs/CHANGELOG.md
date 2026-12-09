@@ -6,6 +6,13 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案第一段：企业资料汇总与可跳过的建档（军师后端） · 影响面：新增 `/api/business-profile/*`、`user_journey`/`memory` 各加一列、`/facts` 与客户硬事实块
+
+- 按已确认的契约 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md`（第 8 节全部按建议）实现。企业资料一个读接口拼出六块；逐项填、改、确认、删；建档四题按经营形态出选项，每题可跳过、可补答，老用户带出已有七项确认；「用几句话说明 / 上传介绍」经模型网关识别成建议，不落库，没模型或失败明确报错。
+- 不新建资料表：名称、行业、最想先解决的问题写现有列（与 `PUT /api/me`、`PUT /api/profile` 同一处），其余写 `UserFact`（`biz.*`）；品牌资产包、案卷目标、营收段只读带出。数据库两列纯加法：`UserJourney.bizOnboardingJson`、`Memory.confirmedAt`，发布前先在预发 `db push`。
+- 行业包加 `shortLabel`（画板短名），小程序问卷选项不变。建档类写接口加进套餐闸的无套餐放行，过期照拦。`GET /api/facts` 过滤 `biz.*`，`/facts/:id/confirm` 不处理它们；`biz.*` 进对话由 FeatureFlag `biz-profile-context` 控制，缺省关，关着时注入内容与改动前一致。
+- 验证：Mini 上 tsc 0；新测试 22/22，相关 12 个测试文件 212 通过 2 跳过 0 失败（独立库 `junshi_test_ops_plan`）。小程序回归：同一组 21 个请求（`/survey`、`/profile` 读写、`/quickscan` mock、`/facts`、`/me/memory-library`、`/knowledge/pipeline`、无套餐与无 token）改动前后去掉 id 与时间后逐字相同。**未验**：真实模型识别（本机模型 key 是占位，见 `docs/agents/13-todo.md`）。
+
 ### 2026-11-25 · 声量AI 接军师正式上线（军师侧） · 影响面：正式 RDS、军师 A/B、小程序开发版
 
 - 正式 RDS `junshi_prod` 新建 `external_plan_grant` 与三个索引（`deploy/sql/2026-11-24-external-plan-grant.sql`，临时迁移账号执行，属主 `aibuzz`，`junshi_app` 读写，临时账号已删除）；执行前核对最近全量快照成功、日志备份开启。

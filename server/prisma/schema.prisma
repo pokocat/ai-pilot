@@ -95,6 +95,9 @@ model UserJourney {
   quickScanAt    DateTime?
   planAcceptedAt DateTime?
   firstReviewAt  DateTime?
+  /// 运营方案 · 可跳过的建档状态（status / skipped / answerFactIds / 时间戳 / 方案市场提示是否关掉）。
+  /// 答案本身写进企业资料各项，这里不存答案。见 docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §4.4。
+  bizOnboardingJson Json?
   updatedAt      DateTime  @updatedAt
   createdAt      DateTime  @default(now())
 
@@ -736,6 +739,7 @@ model Memory {
   createdAt    DateTime  @default(now())
   reinforcedAt DateTime? // 近重提权时间；不得再改写原始 createdAt
   expiresAt    DateTime?
+  confirmedAt  DateTime? // 用户在企业资料「军师记事」里确认 / 修改过；空 = 待确认（运营方案第一段）
 
   tenant  Tenant   @relation(fields: [tenantId], references: [id])
   user    User     @relation(fields: [userId], references: [id])

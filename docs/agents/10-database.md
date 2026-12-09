@@ -15,6 +15,7 @@
 - `Project`（项目主线，租户级，`(tenantId,slug)` 唯一）；`Session.projectId` / `Memory.projectId` / `Deliverable.projectId` 归属项目。
 - `ReportDoc`（逻辑报告，`(tenantId,slug)` 唯一，`currentVersion`）+ `ReportVersion`（不可变快照，`contentHash` 去重，`changeSummary` 变更摘要，`(reportId,version)` 唯一）。`Deliverable.reportId` 桥接。
 - `KnowledgeItem`（知识条目，可挂项目）+ `KnowledgeChunk`（切片 + `embedding`）。
+- 运营方案企业资料（2026-12-09）**不建表**：两列纯加法——`UserJourney.bizOnboardingJson`（建档状态：status / 跳过的题 / 建档写下的 `UserFact` id / 时间戳，答案本身不在这里）、`Memory.confirmedAt`（军师记事确认过；空 = 待确认）。新资料项是 `UserFact`，factKey 前缀 `biz.`，沿用 `userId:factKey` 的 advisory lock；建档状态另一把锁 `bizonb:<userId>`。发布前按 `docs/MIGRATION_SOP.md` 先在预发库 `db push` 核对两列。
 - `Message.refsJson`（本条消息引用的 项目/报告/知识/记忆）。
 - 大模型真源为 `AiCredential` / `AiEndpoint` / `AiRoute` / `AiRouteMember`；旧 `AiSetting` / `AiModel` 只用于一次性迁移和 `AI_CONFIG_V2=false` 应急历史快照。pgvector 开启时 `knowledge_chunk` / `memory` 另有 `embedding_vec vector(N)` 列（由 `prisma/pgvector.sql` 建，非 Prisma 管理）。
 - `Referral`（邀请关系，`userId` 主键 = **单推荐人公理**，绑定后不可变更）+ `ReferralAttribution`（**每次带码进线都落一行，成功与失败都留痕**，含 `clientIp`/`userAgent` 作风控原料）。物化路径 `lv1/lv2/lv3` **从第一天就写全**（运营侧邀请树要看完整链路），但对用户呈现与将来的激励口径**只看一级**。判环**必须沿 `referrerId` 递归上溯**（物化只到三级，A→B→C→D 这种链上只比 lv1/lv2/lv3 会漏判并建出环），带 hop 上限兜底。`outcome ∈ bound|self|cycle|unknown_code|expired|already_bound|config_unavailable|no_timestamp`（后三个是复核时补的：`cycle` 与 `self` 分开是因为运营看到 `self` 会以为用户在拿自己的码、排查方向不同；`config_unavailable` / `no_timestamp` 都表示「判不了就不建这条改不回来的关系」）。

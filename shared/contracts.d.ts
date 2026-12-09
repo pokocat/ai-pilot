@@ -3970,3 +3970,196 @@ export interface ClipTemplateFromProject {
 
 // Unified identity lifecycle metadata (UID tombstones, event cursor, token version)
 // stays internal to the server; public LoginResult/User contracts are unchanged.
+
+// 契约全文：docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md（接口在 server/src/routes/businessProfile.ts）。
+/* ────────────── 运营方案 · 企业资料与建档（第一段） ────────────── */
+
+/** 经营形态（与声量AI 后端 OpsBusinessForm 同一组 key）。 */
+export type BusinessFormKey = 'local_store' | 'factory' | 'wholesale' | 'ecommerce' | 'pro_service' | 'personal_ip';
+
+export type BizProfileSectionKey = 'basic' | 'product' | 'boss' | 'goal';
+
+export type BizProfileItemKey =
+  | 'company_name' | 'industry' | 'business_forms' | 'location' | 'scale' | 'operating_years'
+  | 'main_offer' | 'price_range' | 'selling_points' | 'customer_type' | 'acquisition_channels' | 'close_method' | 'sales_cycle'
+  | 'presenter' | 'persona' | 'catchphrase' | 'on_camera_style' | 'reply_tone' | 'taboos'
+  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time';
+
+export type BizProfileItemStatus = 'confirmed' | 'pending';
+
+export type BizProfileSourceKind = 'user' | 'chat' | 'document' | 'synced' | 'brand_kit' | 'casefile';
+
+export interface BizProfileSource {
+  kind: BizProfileSourceKind;
+  /** kind=user：替换了更早的值（画板「你改的」）。 */
+  edited?: boolean;
+  /** kind=user：建档时答的（画板「你填的 · 诊断时」）。 */
+  via?: 'onboarding' | null;
+  /** kind=chat */
+  sessionId?: string | null;
+  agentKey?: string | null;
+  agentName?: string | null;
+  /** kind=document */
+  documentId?: string | null;
+  documentName?: string | null;
+  /** 记下 / 填写 / 同步的时间；取不到为 null。 */
+  at: string | null;
+}
+
+export interface BizProfileItem {
+  key: BizProfileItemKey;
+  label: string;                 // 画板叫法，如「所在地和服务范围」
+  section: BizProfileSectionKey;
+  required: boolean;
+  /** 显示文字；老用户确认列表里没值的项为 null。 */
+  value: string | null;
+  /** business_forms：经营形态 key；industry：[行业 key]；acquisition_channels：叫法数组。其余不给。 */
+  values?: string[];
+  status: BizProfileItemStatus;
+  source: BizProfileSource;
+  updatedAt: string | null;
+  /** 当前显示的那条记录，确认 / 删除时原样带回，用来发现并发改动。 */
+  ref: string;
+  /** 显示的是待确认新值时，原来的已确认值。 */
+  replaces?: { value: string; updatedAt: string | null } | null;
+}
+
+export interface BizProfileSection {
+  key: BizProfileSectionKey;
+  title: string;                 // 基本信息 / 产品与客户 / 老板与出镜 / 目标与约束
+  items: BizProfileItem[];       // 只含有值的项，按 §2.1 顺序
+  pendingCount: number;
+}
+
+export interface BizProfileMissingItem {
+  key: BizProfileItemKey;
+  label: string;
+  section: BizProfileSectionKey;
+  placeholder: string;           // 「例如：麦香烘焙」
+}
+
+export type BizLibraryFileState = 'new' | 'organizing' | 'pending' | 'done' | 'failed';
+
+export interface BizLibraryFile {
+  id: string;                    // KnowledgeItem.id
+  fileName: string;
+  ext: string;                   // 'PDF' | 'DOC' | 'XLS' | 'JPG' …，按文件名 / fileType 归一成大写
+  category: string;              // bizCategories key；未整理为 'unknown'
+  categoryLabel: string;
+  state: BizLibraryFileState;
+  /** 画板「提取 N 条」。口径待定（§8 第 9 条），定之前恒为 null。 */
+  extractedCount: number | null;
+  batchId: string | null;
+  error?: string | null;         // state=failed
+  createdAt: string;
+}
+
+export interface BizLibraryView {
+  steps: { new: number; organizing: number; pending: number; done: number };
+  categories: { key: string; label: string; count: number }[];  // 固定 8 类
+  files: BizLibraryFile[];
+  quota: { usedDocs: number; freeDocs: number; usedBytes: number; freeBytes: number };
+  pendingCount: number;          // = steps.pending
+}
+
+export interface BizMemoEntry {
+  id: string;                    // Memory.id；战略档案带出的为 sp-mc / sp-pos / sp-track / sp-stage
+  text: string;
+  status: BizProfileItemStatus;
+  source: BizProfileSource;
+}
+
+export interface BizMemoGroup {
+  category: MemoryCategoryKey;
+  fill: MemoryFillLevel;         // 直接取 buildMemoryLibrary
+  entries: BizMemoEntry[];
+}
+
+export interface BizMemoView {
+  total: number;
+  groups: BizMemoGroup[];        // 固定 6 组、固定顺序
+  updatedAt: string | null;
+  pendingCount: number;
+}
+
+export interface BusinessProfileView {
+  companyName: string | null;    // 页头；没填为 null，前端显示「企业名称未填写」
+  sections: BizProfileSection[]; // 固定 4 块
+  missing: BizProfileMissingItem[];
+  library: BizLibraryView;
+  memo: BizMemoView;
+  /** 六块的待确认数之和（页头「N 项待确认」）。 */
+  pendingTotal: number;
+  /** 能否生成诊断（经营形态和行业都有已确认值）。 */
+  canDiagnose: boolean;
+}
+
+/* —— 写 —— */
+
+export interface BizProfileItemWriteRequest {
+  /** 多选项可以传数组（经营形态传 key，客户从哪来传叫法）；也可以传「、」连接的文字。 */
+  value: string | string[];
+  /** 缺省 'user'（直接算已确认）。'chat' = 记成待确认，必须带本人的 sessionId。 */
+  origin?: 'user' | 'chat';
+  sessionId?: string;
+}
+export interface BizProfileItemRefRequest { ref: string; }
+export interface BizMemoEditRequest { text: string; }
+
+/* —— 建档 —— */
+
+export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time';
+export type BizOnboardingQuestionState = 'unanswered' | 'answered' | 'skipped';
+export type BizOnboardingStatus = 'not_started' | 'in_progress' | 'completed' | 'skipped';
+
+export interface BizOnboardingAnswers {
+  businessForms: BusinessFormKey[];
+  industry: string | null;       // 行业 key
+  acquisition: string[];         // 选项叫法
+  topProblem: string | null;
+  weeklyTime: string | null;
+}
+
+export interface BizOnboardingCatalog {
+  businessForms: { key: BusinessFormKey; label: string }[];          // 6
+  industries: { key: string; label: string }[];                      // 14，label 为画板短名
+  acquisitionByForm: Record<BusinessFormKey, string[]>;
+  topProblemByForm: Record<BusinessFormKey, string[]>;
+  topProblemCommon: string[];                                        // ['不知道拍什么']，选了经营形态才追加
+  weeklyTime: string[];                                              // 3
+}
+
+export interface BizOnboardingView {
+  mode: 'new' | 'returning';
+  status: BizOnboardingStatus;
+  questions: { key: BizOnboardingQuestionKey; state: BizOnboardingQuestionState }[];
+  answers: BizOnboardingAnswers; // 从资料里读出的当前值
+  known: BizProfileItem[] | null;// mode=returning 时的 7 项
+  canDiagnose: boolean;
+  marketTipDismissed: boolean;
+  catalog: BizOnboardingCatalog;
+}
+
+export interface BizOnboardingUpdateRequest {
+  /** 只传要写的题；某个字段传 null / [] 表示清空这一题的答案。 */
+  answers?: Partial<BizOnboardingAnswers>;
+  skip?: BizOnboardingQuestionKey[];
+  unskip?: BizOnboardingQuestionKey[];
+  /** 用户点了「查看诊断结果」/「查看方案」。 */
+  done?: boolean;
+}
+
+export interface BizOnboardingConfirmKnownRequest {
+  /** 只放改过的项。 */
+  edits?: Partial<Record<BizProfileItemKey, string | string[]>>;
+}
+
+export interface BizOnboardingParseTextRequest { text: string; }
+
+export interface BizOnboardingSuggestion {
+  answers: Partial<BizOnboardingAnswers>;
+  /** 没识别出来的题里的项：'business_forms' | 'industry' | 'acquisition' | 'top_problem' | 'weekly_time'。 */
+  missing: Array<'business_forms' | 'industry' | 'acquisition' | 'top_problem' | 'weekly_time'>;
+  /** 上传时的文件名（画板「已读取《企业介绍.pdf》」）。 */
+  fileName?: string | null;
+}

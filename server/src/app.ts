@@ -16,6 +16,7 @@ import { quickscanRoutes } from './routes/quickscan.js';
 import { journeyRoutes } from './routes/journey.js';
 import { prescriptionRoutes } from './routes/prescriptions.js';
 import { brandKitRoutes } from './routes/brandKit.js';
+import { businessProfileRoutes } from './routes/businessProfile.js';
 import { creativeRoutes } from './routes/creative.js';
 import { bizMetricRoutes } from './routes/bizMetrics.js';
 import { sayingRoutes } from './routes/sayings.js';
@@ -241,6 +242,8 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       'PUT /api/profile',
       'POST /api/quickscan',
     ]);
+    // 运营方案 · 企业资料与建档：填资料是开通前就要能做的事（同 PUT /api/profile），无套餐放行；已过期照常拦。
+    const ALLOW_NONE_PREFIX = ['/api/business-profile'];
     // 注销是法定退出能力，不属于商业写权限；无套餐与已过期账号都必须可用。
     const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel']);
     app.addHook('onRequest', async (req, reply) => {
@@ -269,6 +272,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       const state = await planGateState(userId);
       if (state === 'none') {
         if (ALLOW_NONE_ONLY.has(`${req.method} ${path}`)) return;
+        if (ALLOW_NONE_PREFIX.some((p) => path === p || path.startsWith(`${p}/`))) return;
         notePlanGateBlocked('none');
         const e = new PlanRequiredError();
         return reply.code(403).send({ error: e.message, code: e.code });
@@ -300,6 +304,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   if (allProfile) await app.register(quickscanRoutes, { prefix: '/api' }); // 3 问速诊（WO-06：获客入口 → 初诊卡）
   if (allProfile) await app.register(journeyRoutes, { prefix: '/api' }); // 用户 journey 状态机（WO-07：全 tab「下一步」卡）
   if (allProfile) await app.register(prescriptionRoutes, { prefix: '/api' }); // 处方引擎（WO-12：诊断结论 → 生态工具的结构化桥）
+  if (allProfile) await app.register(businessProfileRoutes, { prefix: '/api' }); // 运营方案 · 企业资料汇总与可跳过建档
   if (allProfile) await app.register(brandKitRoutes, { prefix: '/api' }); // 品牌资产包（WO-13：档案 → 数字人/短剧预填输入）
   if (allProfile) await app.register(creativeRoutes, { prefix: '/api' }); // 海报成品图（canvas_design：产物型技能 kind='artifact'）
   if (shouldRegister('video')) await app.register(videoRoutes, { prefix: '/api' }); // 快出片 BFF：军师鉴权/钻石账/审核 → aidrama clip

@@ -1,6 +1,6 @@
 # 运营方案 · 第一段军师后端：企业资料汇总与可跳过的建档（接口契约）
 
-> 状态：2026-12-09 契约草稿，等统筹确认后实现。只是契约，没有实现。
+> 状态：2026-12-09 已确认，统筹回复「按建议实现」：第 8 节 22 条全部照「我的建议」执行。已实现：`server/src/routes/businessProfile.ts`、`services/businessProfile.ts`、`services/bizOnboarding.ts`、`data/businessProfile.ts`，识别提示词 `server/prompts/business-profile-parse.md`，测试 `server/test/businessProfile.test.ts`。没做完的见 `docs/agents/13-todo.md` 顶部「运营方案第一段」。
 > 依据：声量AI 仓库 `docs/ops-plan-system-design.md` 第 2、2.1、4.1、11 节；设计稿定稿副本 `docs/design/studio/ops-plan/` 的 `Profile`（4.2 资料）、`Onboard`（1.2 诊断中）、`Welcome`（1.1）、`MarketSkip`（2.1b）、`Kickoff`（3.1「跳过诊断」）；本仓 `origin/main a37c82b6` 的源码。
 > 经营形态和行业的 key 与声量AI 后端契约（同一文档第 12.1 节）一致，三边用同一组。
 > 所有错误沿用全站格式 `{ "error": "中文说明", "code": "机器码" }`。
@@ -516,7 +516,7 @@ export interface BizOnboardingSuggestion {
 
 ## 8. 设计稿与代码对不上的地方、缺的内容、要你定的
 
-每条后面是我的建议。
+每条后面是我的建议。2026-12-09 统筹定：全部按建议。
 
 1. **其余经营形态的选项其实画板里有。** `Onboard.dc.html` 脚本的 `SRC`、`FIX` 六种形态都写了（§4.1 表）。建议直接用。另外：工厂与制造和批发贸易两套完全一样；本地门店写「老客介绍」、专业服务写「老客户介绍」，同时选这两种会出现两个很像的选项。建议照画板不动，你觉得要统一就统一成「老客户介绍」。
 2. **小程序的「最头疼的事」和新的「最想先解决什么」共用 `Profile.pain`，选项不同。** 小程序是「增长乏力 / 现金流 / 融资 / 组织 / 定位」，新的是「新客太少」等。意思一样，所以建议共用一列（两边改的是同一件事）；小程序老用户在新页面上会看到旧选项的值，可以照常修改。另一个选择是新开一项不碰 `pain`，但那样小程序和网页会各有一份「最想解决的问题」。

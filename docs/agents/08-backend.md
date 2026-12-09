@@ -25,6 +25,8 @@
 | `GET /survey` | 建档问卷 | 否 |
 | `GET /profile` · `PUT /profile` | 企业档案读/写（写=完成建档） | 是 |
 | `POST /quickscan` | 3 问首判；有额度正常计量，无套餐新账号享每日 1 次 `grace:'quickscan'` 保底 | 是 |
+| `GET /business-profile` · `PUT/DELETE /business-profile/items/:key` · `POST /business-profile/items/:key/confirm` · `POST/PUT/DELETE /business-profile/memo/:id[/confirm]` | 运营方案 · 企业资料六块汇总（基本信息/产品与客户/老板与出镜/目标与约束/资料库/军师记事）与逐项填改确认删；不新建资料表，名称/行业/问题写 `Tenant.name`/`Profile.industry`/`Profile.pain`，其余写 `UserFact`（`biz.*`），`BrandKit`/案卷目标/营收段只读带出。确认与删除要带当前 `ref`，对不上 409 `BIZ_PROFILE_ITEM_CHANGED`。契约 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md`，守卫 `test/businessProfile.test.ts` | 是（无套餐可写，过期拦） |
+| `GET/PUT /business-profile/onboarding` · `POST …/onboarding/{skip,confirm-known,market-tip/dismiss}` · `POST …/onboarding/{parse-text,parse-file}` | 可跳过的建档：四题随经营形态出选项、每题可跳可补答、老用户带出七项确认；答案直接写企业资料。识别只回建议不落库，走网关 `structuredMetered(allowAux:false)`，没模型/调用失败 503 `AI_UNAVAILABLE`、两轮格式不对 502，每人每天 10 次，不扣额度；上传的介绍不进资料库 | 是（无套餐可写，过期拦） |
 | `PUT /profile/bazi` · `GET /profile/chart` | 八字采集（→排盘引擎落库；believe=false=不信命理只存偏好；出生地仅作档案记录） · 我的命盘读取 | 是 |
 | `GET /profile/strategic` · `PUT /profile/strategic` | 战略档案（已确认战略事实）读取 · 手动校准（局部更新） | 是 |
 | `GET /decisions` · `POST /decisions` · `POST /decisions/:id/verify` | 决策日志：列表+统计 · 手动记录 · 验证（correct/revise，准确率服务端算） | 是 |
@@ -44,7 +46,7 @@
 | `POST /generate-sync` | 持久生成同步兼容入口：`clientRequestId` 建/附着 GenerationJob，175s 内未终态返回 202 + `generationId`；生产旧客户端缺 key 时服务端补一次性 key，仍走持久链路 | 是 |
 | `POST /generate` | 持久生成 SSE 订阅入口：`clientRequestId` 幂等，同 session 仅一个 active job，断连只断订阅不取消；生产旧客户端无 key 也升级为持久 job，不再走断连退款的内联路径 | 是 |
 | `GET /generations/:id` · `GET /generations/:id/stream` · `POST /generations/:id/cancel` · `POST /generations/:id/next-stage` | 当前用户查权威快照/按 `snapshotVersion` 续流/显式停止；分阶段成果只在用户点击后幂等创建下一阶段，页面退出、切后台、弱网都不调 cancel | 是 |
-| `GET /facts` · `POST /facts/:id/confirm` | 当前用户事实列表；确认/修改/仅本次/拒绝独立动作，不伪造聊天文本。只有 asserted/confirmed 可作硬事实注入 | 是 |
+| `GET /facts` · `POST /facts/:id/confirm` | 当前用户事实列表；确认/修改/仅本次/拒绝独立动作，不伪造聊天文本。只有 asserted/confirmed 可作硬事实注入。**企业资料的 `biz.*` 不出现在列表里，也不能从这里确认**（当作已处理 409），只经 `/business-profile` 管；`biz.*` 进【客户硬事实】由 FeatureFlag `biz-profile-context` 控制，缺省关，开了带叫法前缀，名称/行业/问题三项的来源记录永不注入（`services/userFacts.ts`） | 是 |
 | `POST /sessions/:id/summarize` | 对话汇总 → 版本化报告 + 知识库 | 是 |
 | `POST /sessions/:id/messages/:mid/report` | 按需渲染成果网页版；`htmlUrl` 固定返回自有域名 `/api/r/:id` 供小程序 web-view 打开，`cdnUrl` 仅作 OSS 镜像 | 是 |
 | `GET /casefile` · `POST /casefile/accept` · `POST/PATCH/DELETE /casefile/orders(:id)` · `PUT /casefile/backfill` · `POST /casefile/import` | 战略案卷（执行闭环）：当前案卷 · 认可方案建案卷+拆军令 · 军令增/打卡/删 · 当日回填 upsert · 本地案卷幂等导入 | 是 |

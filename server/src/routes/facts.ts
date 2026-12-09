@@ -9,7 +9,8 @@ export async function factRoutes(app: FastifyInstance) {
   app.get('/facts', async (req): Promise<{ items: UserFactView[] }> => {
     const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
     const rows = await prisma.userFact.findMany({
-      where: { tenantId: user.tenantId, userId: user.id },
+      // 企业资料（biz.*）只经 /business-profile 管，不进小程序的事实列表（契约 §8）。
+      where: { tenantId: user.tenantId, userId: user.id, NOT: { factKey: { startsWith: 'biz.' } } },
       orderBy: { updatedAt: 'desc' },
       take: 200,
     });
