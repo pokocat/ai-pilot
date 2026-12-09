@@ -1,0 +1,288 @@
+# 运营方案 · 第三段军师后端：选题、素材标记、计划页、每周调整、制作回执（接口契约）
+
+> 状态：2026-12-09 照统筹定的方向直接实现（不等确认），对不上的列在第 9 节。
+> 接在第二段 `docs/OPS_PLAN_SEGMENT2_CONTRACT.md` 后面：开通、排任务、今天页的接口和规则不变，这里只写新增和扩展。
+> 依据：声量AI 仓库 `docs/design/studio/ops-plan/` 的 `Today`（3.2）、`Review`（3.3 待确认）、`Plan`（4.1 计划日历）、`Weekly`（4.4 周复盘里的「下周调整」）、`Handoff`（5.1）。制作回执的请求体以声量AI 后端 §14 为准，这里先写军师期望的字段（第 9 节第 1 条）。
+> 开关同第二段：FeatureFlag `ops-plan`，缺省关；关着时用户接口 404、服务间 503。
+
+## 0. 一句话
+
+- **分工**：军师管「哪天做哪条、哪类、什么选题、为什么、要不要你拍」，声量AI 管制作出来的东西和它的状态。连接键是军师的任务 id（`CasefileOrder.id`，下称 `taskId`）。
+- **选题**：一次给一周的任务出选题。条数、日期、类型由代码定，模型只写标题、排期原因、内容要点和拍摄要求。失败不产假选题，任务保持「待出选题」，可以重试。
+- **素材**：每条任务标 `material: 'shoot' | 'ai'`，规则由代码按内容类型定（4.1）。
+- **计划页**：整周期按阶段、按周给全每条任务和状态。
+- **每周调整**：周复盘的数字由代码算，达标与否由代码判；模型只写判断和至多 3 条「下周调整」。用户勾选后，只改下周还没开始制作的任务的选题，条数不变，留调整记录。
+- **制作回执**：声量AI 通知「开始制作 / 做好待确认 / 用户通过 / 退回 / 已发布」，军师更新任务状态。服务间通道、机器令牌、防重做法同第二段。
+
+## 1. 任务上新增的字段
+
+`OpsPlanTask`（第二段第 5 节）扩展如下，新增字段都可能为空：
+
+```ts
+interface OpsPlanTask {
+  // 第二段已有：id, date, contentType, contentLabel, stageIndex, stageName, done
+  week: number;                       // 第几周（第 1 周 = 开始日所在的自然周，周一到周日）
+  topicState: 'pending' | 'ready';    // pending = 待出选题
+  title: string | null;               // 选题（画板标题）
+  why: string | null;                 // 排期原因：为什么这天做这条，依据哪条资料或上周数据
+  points: string[];                   // 内容要点 2–4 条
+  basis: BizDiagnosisBasis | null;    // 依据（同第二段诊断：只指真实记录，指不出的是 general）
+  missing: string[];                  // 出选题时企业资料还缺的必填项叫法（照常出，标明缺什么）
+  material: 'shoot' | 'ai';           // 要不要你实拍素材（4.1）
+  materialLabel: string;              // 「需要你拍摄」/「Agent 制作」
+  shootHint: string | null;           // 拍什么、怎么拍（只有 shoot 才有）
+  format: string;                     // 「30 秒竖屏视频」
+  status: OpsTaskStatus;              // 见第 5 节
+  statusAt: string | null;
+  advisor: 'lead' | 'director';       // 画板任务上的参谋：等你拍 / 制作中 = 编导易谋，其余 = 诸葛
+  swap: { deadline: string; postponeTo: string; pullForward: { taskId: string; title: string | null } } | null;  // 4.3
+  metrics: OpsPostMetrics | null;     // 已回填的这条数据（第 6 节）
+  adjustedBy: { reviewWeek: number; title: string } | null;   // 被哪次周调整改过
+}
+type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned';
+```
+
+状态的中文叫法（随接口下发 `statusLabels`）：
+
+| status | 叫法 |
+|---|---|
+| `scheduled` | 已排期（material=shoot 时显示「待上传素材」） |
+| `making` | Agent 制作中 |
+| `review` | 待确认 |
+| `approved` | 待发布 |
+| `published` | 已发布 |
+| `returned` | 已退回 |
+
+## 2. 选题
+
+### 2.1 接口
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| POST | `/api/ops-plan/grants/:id/topics` | `{ week?: number }`（缺省 = 本周；可以是本周或下一周） | `OpsPlanTopicsResult { week, generated, pending, tasks: OpsPlanTask[] }` |
+
+- 只给这一周里**还没有选题、还没开始制作**的任务出选题。已有选题的不重写（换选题走第 6 节的周调整）。
+- 一次调一次模型（`structuredMetered`，`allowAux:false`），提示词 `server/prompts/ops-plan-topics.md`，不扣对话额度。
+- 没接模型或调用失败回 503 `AI_UNAVAILABLE`；两轮都不合格回 502 `TOPICS_INVALID`。这两种情况**一条都不写**，任务保持 `pending`。模型漏掉的任务也保持 `pending`。
+- 同一份开通每个北京时间自然日最多调 5 次模型（自动和手动共用，失败也算），超过回 429 `TOPICS_DAILY_LIMIT`。这一周没有待出的任务时不调模型、不占次数，返回 `generated: 0`。
+- 已撤销的开通回 409 `OPS_PLAN_REVOKED`。
+
+### 2.2 自动出
+
+定时任务 `ops-plan-topics`（每 2 小时扫一次，挂在 `services/scheduler.ts`，跨实例选主同现有定时任务）：
+
+- 生效中的开通，本周还有 `pending` 的任务就出本周。
+- 每周六、周日北京时间 18:00 以后出下一周。
+- 同一份开通的同一周，每天最多自动试一次（记在 `topicAutoJson`），失败等第二天或用户在网页上重试。
+- 开关关着不跑。
+- 开通落地（第二段）不调模型，第一周的选题由这个定时任务补上，也可以由网页调 2.1 的接口。
+
+### 2.3 给模型看什么
+
+- 企业资料：有值的项（同诊断）；还缺的必填项。资料库、对话：同诊断，id 可以作为依据。
+- 方案：阶段名、这个阶段的指标与达标线。
+- **方法规则**：快照里 `scope` 为 `all`，或等于这一周出现的内容类型的规则，原文拼进去。`comment_reply` 的不拼。
+- 这一周的任务：`taskId`、日期、类型、素材、成片形式。
+- 上一周已回填的数据：每条的标题、类型、播放、完播、同城占比、涨粉。
+- 已用过的标题：最近 60 条，不重复。
+- 这一周有已采纳的调整方向时一并给（第 6 节）。
+
+### 2.4 模型产出与核对
+
+每条任务输出 `{ taskId, title, why, points, shootHint, items, files, sessions }`，服务端核对：
+
+- `taskId` 必须是这次给的。
+- 标题 1–30 字，原因 ≤ 80 字，要点 2–4 条，每条 ≤ 40 字。不合格的那条丢掉，保持 `pending`。
+- 依据同诊断：只留真实的记录，什么都不剩就是 `general`。
+- `shootHint` 只在 material=shoot 时保留。
+
+## 3. （留空：画板 3.3「待确认」是声量AI 的页面，军师只收它的回执，见第 5 节）
+
+## 4. 素材与成片形式（代码定）
+
+### 4.1 要不要你拍
+
+按内容类型定，依据 `Plan` 画板「素材」一栏：
+
+| 类型 | material | 画板原话 |
+|---|---|---|
+| 人设 `persona` | `shoot` | 需要你拍：出镜口播 2 段，Agent 配字幕和空镜 |
+| 干货 `knowledge` | `shoot` | 需要你拍：手部特写 3 段 |
+| 剧情 `story` | `ai` | Agent 用 AI 生成画面，使用企业的固定形象 |
+| 种草 `seeding` | `shoot` | 需要你拍：成品特写和店内环境各 2 段 |
+| 广告 `ad` | `ai` | Agent 用店里已有素材和活动海报剪辑 |
+
+- 排任务时写进任务，之后不变（周调整不改素材）。
+- 具体拍什么由模型写进 `shootHint`。
+- 声量AI 据 `material` 决定是自动制作还是等用户上传素材。
+
+### 4.2 成片形式
+
+按类型取：人设「30 秒竖屏视频」、干货「25 秒竖屏视频」、剧情「15 秒竖屏视频」、种草「30 秒竖屏视频」、广告「20 秒竖屏视频」。都来自 `Plan` 画板；发布到哪些平台由声量AI 定，这里不写。
+
+### 4.3 没传素材就顺延（Today、Plan 两张画板都画了）
+
+- 截止时间：material=shoot 的任务，发布日前一天北京时间 20:00。
+- 到截止时间还没开始制作（status 仍为 `scheduled`）：这条和同一阶段里、日期在它之后、最近的一条「`ai` 素材、还没开始制作」的任务对调日期。画板原话：「这条顺延到 12-10，《闺蜜陪做甲》提前到 12-09」。
+- 找不到可对调的就不动，`swap` 为 `null`。
+- 定时任务 `ops-plan-swap` 每 30 分钟检查一次，只看今天及以后的任务。每条任务只顺延一次（`opsSwappedAt`），对调记在审计日志 `system.opsplan.swap`（改前改后的日期）。
+- 任务视图里的 `swap` 是预告：截止时间、会顺延到哪天、哪条会提前。
+
+## 5. 制作回执（声量AI → 军师）
+
+### 5.1 请求
+
+`POST /api/s2s/ops-plan-receipts`，机器令牌同第二段。字段先按军师期望的写，§14 定稿后对齐：
+
+```ts
+interface OpsPlanReceiptRequest {
+  source: 'studio';
+  receiptId: string;        // 防重键之一（source + receiptId）
+  orderNo: string;          // 哪笔开通
+  taskId: string;           // 军师任务 id
+  event: 'production_started' | 'produced' | 'approved' | 'returned' | 'published';
+  at: string;               // ISO，事件发生时间
+  workId?: string | null;   // 声量AI 作品 id，只留档
+  revisionsLeft?: number | null;
+  channels?: string[] | null;   // published 时发到了哪些平台
+}
+```
+
+### 5.2 状态怎么变
+
+| event | 任务状态 | 其它 |
+|---|---|---|
+| `production_started` | `making` | 记开始制作的时间。从此这条任务不被周调整、顺延改动 |
+| `produced` | `review` | |
+| `approved` | `approved` | |
+| `returned` | `returned` | 清掉选题，回到 `pending`，下一轮出选题时重出；开始制作的时间也清掉；`done` 不动 |
+| `published` | `published` | 同时标 `done=true`、`doneAt=at`：小程序案卷、复盘照常统计 |
+
+- **先后**：按 `at` 判断，比任务当前 `statusAt` 早的回执只存档、不改状态（同一时刻的照常生效）。`returned` 之后可以重新开始制作。
+- **开始制作丢了**：`produced` / `approved` / `published` 到的时候还没记过开始制作，就把这条的 `at` 记成开始制作的时间。
+- 同一条任务的回执在库里串行处理（任务级锁），并发到达时最终状态等于时间最晚的那条。
+- **防重**：`(source, receiptId)` 唯一。同号同内容返回第一次的结果；同号不同内容 409 `OPS_PLAN_RECEIPT_CONFLICT`。
+- **找不到对象**：`taskId` 不属于这个 `orderNo` 的开通，或开通不存在，回 404 `OPS_PLAN_TASK_NOT_FOUND`。
+- **已撤销**：已撤销的开通照收，已发布、已做完的状态照样记。
+- 返回 200 `{ status: 'recorded', taskStatus }`；只存档没改状态时 `taskStatus` 是任务现在的状态，另带 `stale: true`。
+
+## 6. 周复盘与下周调整（画板 Weekly 的「下周调整」部分）
+
+### 6.1 回填
+
+`PUT /api/ops-plan/grants/:id/weeks/:week/backfill`
+
+```ts
+interface OpsWeekBackfillRequest {
+  followers?: number | null;          // 周末的粉丝总数
+  posts: { taskId: string; plays?: number; completionRate?: number; localShare?: number;
+           followersGained?: number; engagementRate?: number; profileVisits?: number; consults?: number }[];
+}
+type OpsPostMetrics = Omit<OpsWeekBackfillRequest['posts'][number], 'taskId'>;
+```
+
+- 比例按百分数填，0–100。只能回填这一周里的本人任务。
+- 重复提交整条覆盖。
+- 咨询、线索、成交另外照旧用小程序和网页现有的每日回填 `PUT /api/casefile/backfill`，周汇总从那里取。
+
+### 6.2 复盘数字（代码算）
+
+`GET /api/ops-plan/grants/:id/weeks/:week/review` → `OpsWeekReviewView`
+
+- **发布**：已发布 / 本周计划条数。
+- **播放**：已回填各条的播放合计。
+- **完播率、同城占比、互动率**：按播放加权平均，取整到个位。
+- **涨粉**：各条涨粉合计；粉丝总数取最近一次回填的 `followers`。
+- **咨询 / 线索 / 成交**：本周每日回填的合计。
+- **对照**：这周所在阶段的每个指标 `{ key, label, value, threshold, state: 'met' | 'unmet' | 'nodata' }`。
+  - 达标线只有「不低于」：`value >= threshold` 算达标。
+  - `plays` 按每条平均比，`followers` 按总数比，其余比例按加权平均比。
+  - 没有回填数据的是 `nodata`，不算未达标。
+- **已达标 N 项**：只数 `met`。
+
+### 6.3 生成判断与调整
+
+`POST /api/ops-plan/grants/:id/weeks/:week/review` → 同上，带 `judgments` 与 `adjustments`。
+
+- 一次模型调用，提示词 `server/prompts/ops-plan-weekly.md`。给模型看：上面的数字和对照、每条的标题类型和数据、下周的任务、方法规则。
+- `judgments`：三句，`{ kind: 'effective' | 'improve' | 'hold', text }`，对应画板「有效 / 待改进 / 暂缓」。
+- `adjustments`：至多 3 条，`{ id, contentType, title, desc, taskIds }`。
+  - 画板上的调整都是「这一类内容的选题方向或写法怎么改」，所以只有一种：改下周某类内容的选题方向。不调配比、不改日期、不延长阶段（画板没画）。
+  - `taskIds` 由服务端按 `contentType` 从下周还没开始制作的任务里补全。
+  - 模型给的类型下周没有可改的任务，这条丢掉。
+- 失败回 503 `AI_UNAVAILABLE` / 502 `REVIEW_INVALID`，不写任何东西。同一周的生成和采纳共用每个自然日 5 次，超过回 429 `REVIEW_DAILY_LIMIT`。
+- 重新生成时，已采纳过的调整保留（记录要对得上），新的调整只补没采纳过的类型。
+- 只能复盘已经结束的周、或本周（周六以后），否则 409 `OPS_WEEK_NOT_ENDED`。
+
+### 6.4 采纳
+
+`POST /api/ops-plan/grants/:id/weeks/:week/review/apply`，`{ adjustmentIds: string[] }` → `OpsWeekReviewView`
+
+- 只改下一周里、这些调整涉及、还没开始制作（`scheduled` 或 `returned`）的任务。
+- 按调整方向**重出这些任务的选题**（一次模型调用，同第 2 节的提示词，带上调整方向）。
+- 条数、日期、类型、素材都不变。
+- 模型失败就整批不改，回 503 / 502，可以重试。
+- 调整记录存在复盘上：`applied: [{ adjustmentId, taskId, before: { title }, after: { title }, at }]`。任务上标 `adjustedBy`。
+- 已采纳过的调整再次提交会忽略（幂等，不调模型）。没复盘过回 409 `OPS_WEEK_NOT_REVIEWED`，id 不对回 404 `OPS_ADJUSTMENT_NOT_FOUND`。
+- 模型一条都没写好按失败算，回 502 `TOPICS_INVALID`。下周这一类已经没有可改的任务时，这条调整也记为已采纳，不改任何任务。
+- 每次采纳另记审计日志 `user.opsplan.adjust`。
+
+```ts
+interface OpsWeekReviewView {
+  week: number; startDate: string; endDate: string; stageIndex: number; stageName: string;
+  summary: { planned: number; published: number; plays: number; completionRate: number | null; localShare: number | null;
+             engagementRate: number | null; followersGained: number; followers: number | null;
+             leads: number; consults: number; deals: number };
+  targets: { key: string; label: string; value: number | null; threshold: number | null; state: 'met' | 'unmet' | 'nodata' }[];
+  metCount: number;
+  posts: { taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null; status: OpsTaskStatus; metrics: OpsPostMetrics | null }[];
+  judgments: { kind: 'effective' | 'improve' | 'hold'; text: string }[] | null;   // 没生成过为 null
+  adjustments: { id: string; contentType: OpsContentType; title: string; desc: string; taskIds: string[]; applied: boolean }[] | null;
+  applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string }[];
+  generatedAt: string | null;
+  canGenerate: boolean;
+}
+```
+
+## 7. 计划页（4.1）
+
+`GET /api/ops-plan/grants/:id/schedule`，第二段已有，返回加全：
+
+```ts
+interface OpsPlanScheduleView {
+  grant: OpsPlanGrantSummary; today: string;
+  stages: (OpsPlanStageView & { tasks: OpsPlanTask[] })[];
+  weeks: { week: number; startDate: string; endDate: string; stageIndex: number; taskCount: number; published: number; topicPending: number; reviewed: boolean }[];
+  contentTypes: { key: OpsContentType; label: string }[];
+  statusLabels: Record<OpsTaskStatus, string>;
+}
+```
+
+- 今天页 `GET /api/ops-plan/current` 的 `todayTasks`、`week[].tasks` 同样换成扩展后的 `OpsPlanTask`，并多给 `statusLabels`。
+- 计划页的「更换内容」「修改日期」两个按钮这一段不做（第 9 节）。
+
+## 8. 数据库（纯加法）
+
+| 表 | 改动 |
+|---|---|
+| `casefile_order` | 加 `opsTopicJson Json?`（title / why / points / shootHint / basis / missing）、`opsMaterial String?`、`opsStatus String?`、`opsStatusAt DateTime?`、`opsStartedAt DateTime?`、`opsMetricsJson Json?`、`opsAdjustJson Json?`、`opsSwappedAt DateTime?` |
+| 新表 `ops_plan_receipt` | `id, source, receiptId, grantId?, taskId, event, at, payloadJson, requestHash, applied Boolean, createdAt`；`@@unique([source, receiptId])` |
+| 新表 `ops_plan_week_review` | `id, grantId, week, startDate, endDate, followers Int?, judgmentsJson?, adjustmentsJson?, appliedJson, generatedAt?, genCount, genDate, createdAt, updatedAt`；`@@unique([grantId, week])` |
+| `ops_plan_grant` | 加 `topicGenDate String?`、`topicGenCount Int @default(0)`（选题每日次数）、`topicAutoJson Json?`（定时自动出选题试过哪几周） |
+
+## 9. 对不上、没画、我定的
+
+1. **制作回执的字段**是军师期望的写法，等声量AI §14 定稿后对齐。另外声量AI 之前说「开始制作」要军师回传，第三段统筹定的分工是制作在声量AI，所以改成声量AI 发 `production_started` 给军师。
+2. **素材按类型定**，照 `Plan` 画板。同一类内容在不同生意里可能不一样（工厂的干货不一定要拍手部），这一段不按行业细分。
+3. **成片形式按类型给固定时长**，平台不写（画板里写了平台，但发布渠道是声量AI 的设置）。
+4. **任务上的参谋**按状态给（等你拍、制作中是易谋，其余是诸葛），画板只画了几种。
+5. **周调整只改选题方向**（画板三条都是这种）。画板周复盘写了「同城占比未达 60%，诸葛会建议定位期延长 1 周」，没画怎么执行，这一段不做。
+6. **已开始制作的任务不动**（统筹定的）。画板写的是「已制作的内容将重新进入待确认」，和统筹的方向不一致，照统筹。
+7. **顺延**只在同一阶段里对调，找不到就不动。画板只画了能对调的情况。
+8. **回填**：画板说「周日回填」，没画回填表单的字段，我按周复盘表格的列（播放、完播、同城占比、涨粉）加上画板指标 key 里的互动率、主页访问、咨询来定。
+9. **计划页的「更换内容」「修改日期」「交给 Agent 制作」**：前两个是改计划，这一段不做；「交给 Agent 制作」是声量AI 的动作，结果用回执回来。
+10. **选题自动出的时间**（周末 18:00 后出下周）是我定的，画板没画。
+13. **调整的任务是「下一周」**，按自然周算：复盘第 N 周，改的是第 N+1 周的任务。用户晚了一周才复盘，改的可能是已经过去的那周里还没开始制作的任务，这一段不拦。
+14. **企业资料只按开通的用户读**，自动出选题时也一样；资料缺得多时照常出，任务上 `missing` 列出缺什么，前端照画板提示补资料。
+11. **画板 3.2 的「需要你填写」任务**（问某条视频带来了几个咨询）：这一段不排这种任务，咨询走第 6.1 节的回填。
+12. **「放进计划」「交给易谋」**（Handoff 画板「单独使用功能时」）这一段不做。

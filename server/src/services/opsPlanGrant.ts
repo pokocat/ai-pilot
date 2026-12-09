@@ -16,15 +16,17 @@ import type {
   OpsPlanTask,
   OpsPlanTodayView,
   OpsPlanVersionSnapshot,
+  OpsPostMetrics,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { lockIdentityUid } from './identityState.js';
 import { isFeatureEnabled } from './featureFlag.js';
 import { PlanGrantError } from './externalPlanGrant.js';
-import { addDays, planSchedule, stageRanges } from './opsSchedule.js';
+import { addDays, findSwap, mondayOf, planSchedule, stageRanges, weekOf, weekRange, type SwapCandidate } from './opsSchedule.js';
 import {
-  OPS_CASEFILE_SOURCE, OPS_CONTENT_KEYS, OPS_CONTENT_TYPES, OPS_ORDER_FROM, opsContentLabel, opsOrderTag, opsOrderText,
+  OPS_CASEFILE_SOURCE, OPS_CONTENT_KEYS, OPS_CONTENT_TYPES, OPS_FORMAT_BY_TYPE, OPS_MATERIAL_BY_TYPE, OPS_MATERIAL_LABEL,
+  OPS_ORDER_FROM, OPS_SHOOT_DEADLINE_HOUR, OPS_STATUS_LABELS, opsContentLabel, opsOrderTag, opsOrderText, type OpsTaskStatusKey,
 } from '../data/opsPlan.js';
 import { BUSINESS_FORMS } from '../data/businessProfile.js';
 
@@ -123,7 +125,7 @@ export function opsGrantView(row: OpsPlanGrant): OpsPlanGrantView {
 
 // —— 落地：排任务 ——
 
-function snapshotOf(row: OpsPlanGrant): OpsPlanVersionSnapshot {
+export function snapshotOf(row: OpsPlanGrant): OpsPlanVersionSnapshot {
   return row.snapshotJson as unknown as OpsPlanVersionSnapshot;
 }
 
@@ -142,6 +144,7 @@ async function applyInTx(tx: Prisma.TransactionClient, grant: OpsPlanGrant, user
       text: opsOrderText(snapshot.stages[t.stageIndex].name, t.contentType),
       fromAgent: OPS_ORDER_FROM, tag: opsOrderTag(t.contentType), actionType: 'none',
       opsGrantId: grant.id, contentType: t.contentType, stageIndex: t.stageIndex,
+      opsMaterial: OPS_MATERIAL_BY_TYPE[t.contentType], opsStatus: 'scheduled',
     })),
   });
   await tx.auditLog.create({
@@ -283,7 +286,7 @@ export async function claimPendingOpsGrants(uid: string): Promise<number> {
 
 // —— 用户端读（今天页、计划页） ——
 
-function summaryOf(row: OpsPlanGrant): OpsPlanGrantSummary {
+export function summaryOf(row: OpsPlanGrant): OpsPlanGrantSummary {
   const snapshot = snapshotOf(row);
   const startDate = dateKey(row.startAt!);
   const total = snapshot.stages.reduce((a, s) => a + s.days, 0);
@@ -295,7 +298,7 @@ function summaryOf(row: OpsPlanGrant): OpsPlanGrantSummary {
   };
 }
 
-function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsPlanStageView[] {
+export function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsPlanStageView[] {
   const snapshot = snapshotOf(row);
   const ranges = stageRanges(snapshot, dateKey(row.startAt!));
   return snapshot.stages.map((s, i) => ({
@@ -304,15 +307,79 @@ function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsPlanStag
   }));
 }
 
-type OrderRow = { id: string; date: string; contentType: string | null; stageIndex: number | null; done: boolean };
-function taskOf(o: OrderRow, stages: OpsPlanStageView[]): OpsPlanTask {
-  const type = (o.contentType ?? 'persona') as OpsContentType;
-  const idx = o.stageIndex ?? 0;
-  return { id: o.id, date: o.date, contentType: type, contentLabel: opsContentLabel(type), stageIndex: idx, stageName: stages[idx]?.name ?? '', done: o.done };
+export const ORDER_SELECT = {
+  id: true, date: true, contentType: true, stageIndex: true, done: true,
+  opsTopicJson: true, opsMaterial: true, opsStatus: true, opsStatusAt: true, opsStartedAt: true,
+  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true,
+} as const;
+export type OrderRow = Prisma.CasefileOrderGetPayload<{ select: typeof ORDER_SELECT }>;
+
+export interface StoredTopic {
+  title: string; why: string; points: string[]; shootHint: string | null;
+  basis: OpsPlanTask['basis']; missing: string[];
 }
 
-const ORDER_SELECT = { id: true, date: true, contentType: true, stageIndex: true, done: true } as const;
+export const statusOf = (o: Pick<OrderRow, 'opsStatus'>): OpsTaskStatusKey => (o.opsStatus as OpsTaskStatusKey | null) ?? 'scheduled';
+/** 还没开始制作：可以出 / 改选题、可以顺延。 */
+export const isOpen = (o: Pick<OrderRow, 'opsStatus' | 'opsStartedAt'>) => !o.opsStartedAt && ['scheduled', 'returned'].includes(statusOf(o));
+const materialOf = (o: Pick<OrderRow, 'opsMaterial' | 'contentType'>): 'shoot' | 'ai' =>
+  (o.opsMaterial as 'shoot' | 'ai' | null) ?? OPS_MATERIAL_BY_TYPE[(o.contentType ?? 'persona') as OpsContentType] ?? 'ai';
+
+/** 截止时间：发布日前一天北京时间 20:00（ISO，带 +08:00）。 */
+export function shootDeadline(date: string): string {
+  return `${addDays(date, -1)}T${String(OPS_SHOOT_DEADLINE_HOUR).padStart(2, '0')}:00:00+08:00`;
+}
+
+export function swapCandidates(rows: OrderRow[]): SwapCandidate[] {
+  return rows.map((o) => ({ id: o.id, date: o.date, stageIndex: o.stageIndex ?? 0, material: materialOf(o), open: isOpen(o), swapped: !!o.opsSwappedAt }));
+}
+
+export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate: string; all: SwapCandidate[]; titles: Map<string, string | null> }): OpsPlanTask {
+  const type = (o.contentType ?? 'persona') as OpsContentType;
+  const idx = o.stageIndex ?? 0;
+  const topic = (o.opsTopicJson as StoredTopic | null) ?? null;
+  const material = materialOf(o);
+  const status = statusOf(o);
+  const swapWith = findSwap(ctx.all.find((c) => c.id === o.id)!, ctx.all);
+  const adjust = o.opsAdjustJson as { reviewWeek: number; title: string } | null;
+  return {
+    id: o.id, date: o.date, contentType: type, contentLabel: opsContentLabel(type), stageIndex: idx, stageName: stages[idx]?.name ?? '', done: o.done,
+    week: weekOf(ctx.startDate, o.date),
+    topicState: topic ? 'ready' : 'pending',
+    title: topic?.title ?? null, why: topic?.why ?? null, points: topic?.points ?? [], basis: topic?.basis ?? null, missing: topic?.missing ?? [],
+    material, materialLabel: OPS_MATERIAL_LABEL[material], shootHint: material === 'shoot' ? topic?.shootHint ?? null : null,
+    format: OPS_FORMAT_BY_TYPE[type],
+    status, statusAt: o.opsStatusAt?.toISOString() ?? null,
+    advisor: status === 'making' || (material === 'shoot' && (status === 'scheduled' || status === 'returned')) ? 'director' : 'lead',
+    swap: swapWith ? { deadline: shootDeadline(o.date), postponeTo: swapWith.date, pullForward: { taskId: swapWith.id, title: ctx.titles.get(swapWith.id) ?? null } } : null,
+    metrics: (o.opsMetricsJson as OpsPostMetrics | null) ?? null,
+    adjustedBy: adjust ? { reviewWeek: adjust.reviewWeek, title: adjust.title } : null,
+  };
+}
+
+/** 一份开通的全部任务 → 视图（今天页、计划页、周复盘共用）。 */
+export async function grantTasks(row: OpsPlanGrant): Promise<{ stages: OpsPlanStageView[]; tasks: OpsPlanTask[]; rows: OrderRow[] }> {
+  const rows = await prisma.casefileOrder.findMany({ where: { opsGrantId: row.id }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: ORDER_SELECT });
+  const counts = new Map<number, number>();
+  rows.forEach((o) => counts.set(o.stageIndex ?? 0, (counts.get(o.stageIndex ?? 0) ?? 0) + 1));
+  const stages = stageViews(row, counts);
+  const ctx = {
+    startDate: dateKey(row.startAt!),
+    all: swapCandidates(rows),
+    titles: new Map(rows.map((o) => [o.id, (o.opsTopicJson as StoredTopic | null)?.title ?? null])),
+  };
+  return { stages, rows, tasks: rows.map((o) => taskOf(o, stages, ctx)) };
+}
+
 const CONTENT_TYPES = () => OPS_CONTENT_TYPES.map((t) => ({ ...t }));
+const STATUS_LABELS = () => ({ ...OPS_STATUS_LABELS });
+
+/** 本人的一份开通（生效中或已撤销）。 */
+export async function userGrant(user: { id: string; tenantId: string }, grantId: string): Promise<OpsPlanGrant> {
+  const row = await prisma.opsPlanGrant.findFirst({ where: { id: grantId, userId: user.id, tenantId: user.tenantId, status: { in: ['active', 'revoked'] } } });
+  if (!row) throw new OpsPlanError('没有这份开通', 404, 'OPS_PLAN_GRANT_NOT_FOUND');
+  return row;
+}
 
 export async function listUserOpsGrants(user: { id: string; tenantId: string }): Promise<OpsPlanGrantSummary[]> {
   const rows = await prisma.opsPlanGrant.findMany({
@@ -320,11 +387,6 @@ export async function listUserOpsGrants(user: { id: string; tenantId: string }):
     orderBy: [{ appliedAt: 'desc' }, { createdAt: 'desc' }],
   });
   return rows.map(summaryOf);
-}
-
-async function stageCounts(grantId: string): Promise<Map<number, number>> {
-  const g = await prisma.casefileOrder.groupBy({ by: ['stageIndex'], where: { opsGrantId: grantId }, _count: { _all: true } });
-  return new Map(g.map((x) => [x.stageIndex ?? 0, x._count._all]));
 }
 
 export async function opsTodayView(user: { id: string; tenantId: string }, extra: { missing: OpsPlanTodayView['missing']; needsBusiness: boolean }): Promise<OpsPlanTodayView | { grant: null }> {
@@ -335,43 +397,53 @@ export async function opsTodayView(user: { id: string; tenantId: string }, extra
   if (!row) return { grant: null };
   const today = dateKey(now());
   const grant = summaryOf(row);
-  const stages = stageViews(row, await stageCounts(row.id));
+  const { stages, tasks } = await grantTasks(row);
   const dayIndex = today < grant.startDate ? 0 : Math.round((Date.parse(today) - Date.parse(grant.startDate)) / 86_400_000) + 1;
   const stageIdx = stages.findIndex((s) => s.startDate <= today && today <= s.endDate);
   const nextStage = stages.find((s) => s.startDate > today) ?? null;
   // 今天所在的周一到周日。
-  const dow = (new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7;
-  const monday = addDays(today, -dow);
+  const monday = mondayOf(today);
   const sunday = addDays(monday, 6);
-  const [weekRows, doneCount] = await Promise.all([
-    prisma.casefileOrder.findMany({ where: { opsGrantId: row.id, date: { gte: monday, lte: sunday } }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: ORDER_SELECT }),
-    prisma.casefileOrder.count({ where: { opsGrantId: row.id, done: true } }),
-  ]);
-  const tasks = weekRows.map((o) => taskOf(o, stages));
+  const weekTasks = tasks.filter((t) => t.date >= monday && t.date <= sunday);
   return {
     grant, today, dayIndex,
     stage: stageIdx >= 0 ? stages[stageIdx] : null,
     nextStage,
-    todayTasks: tasks.filter((t) => t.date === today),
-    week: Array.from({ length: 7 }, (_, i) => addDays(monday, i)).map((date) => ({ date, tasks: tasks.filter((t) => t.date === date) })),
-    doneCount,
+    todayTasks: weekTasks.filter((t) => t.date === today),
+    week: Array.from({ length: 7 }, (_, i) => addDays(monday, i)).map((date) => ({ date, tasks: weekTasks.filter((t) => t.date === date) })),
+    doneCount: tasks.filter((t) => t.done).length,
     missing: extra.missing,
     needsBusiness: extra.needsBusiness,
     contentTypes: CONTENT_TYPES(),
+    statusLabels: STATUS_LABELS(),
   };
 }
 
 export async function opsScheduleView(user: { id: string; tenantId: string }, grantId: string): Promise<OpsPlanScheduleView> {
-  const row = await prisma.opsPlanGrant.findFirst({ where: { id: grantId, userId: user.id, tenantId: user.tenantId, status: { in: ['active', 'revoked'] } } });
-  if (!row) throw new OpsPlanError('没有这份开通', 404, 'OPS_PLAN_GRANT_NOT_FOUND');
-  const orders = await prisma.casefileOrder.findMany({ where: { opsGrantId: row.id }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: ORDER_SELECT });
-  const counts = new Map<number, number>();
-  orders.forEach((o) => counts.set(o.stageIndex ?? 0, (counts.get(o.stageIndex ?? 0) ?? 0) + 1));
-  const stages = stageViews(row, counts);
-  const tasks = orders.map((o) => taskOf(o, stages));
+  const row = await userGrant(user, grantId);
+  const { stages, tasks } = await grantTasks(row);
+  const startDate = dateKey(row.startAt!);
+  const reviewed = new Set((await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id, generatedAt: { not: null } }, select: { week: true } })).map((r) => r.week));
+  const lastWeek = tasks.length ? Math.max(...tasks.map((t) => t.week)) : 0;
+  const lastStageEnd = stages.length ? stages[stages.length - 1].endDate : startDate;
+  const weekCount = Math.max(lastWeek, weekOf(startDate, lastStageEnd));
+  const weeks = Array.from({ length: weekCount }, (_, i) => i + 1).map((week) => {
+    const r = weekRange(startDate, week);
+    const ts = tasks.filter((t) => t.week === week);
+    const mid = r.startDate < startDate ? startDate : r.startDate;
+    const stageIndex = Math.max(0, stages.findIndex((s) => s.startDate <= mid && mid <= s.endDate));
+    return {
+      week, ...r, stageIndex, taskCount: ts.length,
+      published: ts.filter((t) => t.status === 'published').length,
+      topicPending: ts.filter((t) => t.topicState === 'pending').length,
+      reviewed: reviewed.has(week),
+    };
+  });
   return {
-    grant: summaryOf(row),
+    grant: summaryOf(row), today: dateKey(now()),
     stages: stages.map((s) => ({ ...s, tasks: tasks.filter((t) => t.stageIndex === s.index) })),
+    weeks,
     contentTypes: CONTENT_TYPES(),
+    statusLabels: STATUS_LABELS(),
   };
 }

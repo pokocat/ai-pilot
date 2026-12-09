@@ -1,5 +1,5 @@
 // 运营方案第二段：诊断、方案排序、开通通知（服务间）、今天页 / 计划页读。
-// 契约 docs/OPS_PLAN_SEGMENT2_CONTRACT.md。全部在 FeatureFlag `ops-plan` 后面（缺省关）：
+// 契约 docs/OPS_PLAN_SEGMENT2_CONTRACT.md。第三段（选题、周复盘、制作回执）见 docs/OPS_PLAN_SEGMENT3_CONTRACT.md。全部在 FeatureFlag `ops-plan` 后面（缺省关）：
 // 用户接口关着回 404，服务间接口关着回 503（声量AI 照退避重试）。
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { resolveUser } from '../services/context.js';
@@ -13,6 +13,9 @@ import {
   OpsPlanError, opsRevokeSchema, opsScheduleView, opsTodayView, revokeOpsGrant,
 } from '../services/opsPlanGrant.js';
 import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagnosis.js';
+import { generateTopicsForUser } from '../services/opsTopics.js';
+import { applyWeekAdjustments, backfillWeek, generateWeekReview, weekReviewView } from '../services/opsWeekly.js';
+import { receiptSchema, recordReceipt } from '../services/opsTaskEvents.js';
 import type { BizProfileMissingItem } from '../../../shared/contracts';
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -118,6 +121,59 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     try {
       await requireOn(404);
       return await opsScheduleView(await userOf(req), req.params.id);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // —— 第三段：选题、周复盘、制作回执 ——
+
+  app.post<{ Params: { id: string } }>('/ops-plan/grants/:id/topics', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const result = await generateTopicsForUser(user, req.params.id, (req.body as { week?: unknown } | null)?.week);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.topics', payload: { grantId: req.params.id, week: result.week, generated: result.generated } });
+      return result;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/backfill', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await backfillWeek(await userOf(req), req.params.id, req.params.week, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/review', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await weekReviewView(await userOf(req), req.params.id, req.params.week);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/review', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const view = await generateWeekReview(user, req.params.id, req.params.week);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.review', payload: { grantId: req.params.id, week: view.week, metCount: view.metCount, adjustments: view.adjustments?.length ?? 0 } });
+      return view;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/review/apply', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await applyWeekAdjustments(await userOf(req), req.params.id, req.params.week, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post('/s2s/ops-plan-receipts', async (req, reply) => {
+    try {
+      await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
+      await requireOn(503);
+      const parsed = receiptSchema.safeParse(req.body);
+      if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数不合法', code: 'BAD_REQUEST' });
+      return await recordReceipt(parsed.data, req.body);
     } catch (error) { return fail(reply, error); }
   });
 }

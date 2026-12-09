@@ -107,3 +107,35 @@ export function stageRanges(snapshot: Pick<OpsPlanVersionSnapshot, 'stages'>, st
     return r;
   });
 }
+
+// —— 第三段：周、顺延（纯函数） ——
+
+/** 这天所在自然周的周一。 */
+export function mondayOf(date: string): string {
+  const dow = (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7;
+  return addDays(date, -dow);
+}
+
+/** 第几周：第 1 周 = 开始日所在的自然周（周一到周日）。 */
+export function weekOf(startDate: string, date: string): number {
+  return Math.floor((Date.parse(mondayOf(date)) - Date.parse(mondayOf(startDate))) / (7 * 86_400_000)) + 1;
+}
+
+/** 第 n 周的周一、周日。 */
+export function weekRange(startDate: string, week: number): { startDate: string; endDate: string } {
+  const monday = addDays(mondayOf(startDate), (week - 1) * 7);
+  return { startDate: monday, endDate: addDays(monday, 6) };
+}
+
+export interface SwapCandidate { id: string; date: string; stageIndex: number; material: 'shoot' | 'ai'; open: boolean; swapped: boolean }
+
+/**
+ * 没传素材就顺延（契约第三段 §4.3）：shoot 任务和同阶段里、日期在它之后、最近的一条
+ * 「ai 素材、还没开始制作」的任务对调日期。找不到返回 null。每条只顺延一次。
+ */
+export function findSwap(task: SwapCandidate, all: SwapCandidate[]): SwapCandidate | null {
+  if (task.material !== 'shoot' || !task.open || task.swapped) return null;
+  return all
+    .filter((t) => t.id !== task.id && t.stageIndex === task.stageIndex && t.material === 'ai' && t.open && t.date > task.date)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id))[0] ?? null;
+}

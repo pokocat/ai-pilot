@@ -4291,6 +4291,17 @@ export interface OpsPlanGrantSummary {
   contentCount: number;
   revisionsPerItem: number;
 }
+export type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned';
+/** 一条内容的回填数据（比例按百分数，0–100）。 */
+export interface OpsPostMetrics {
+  plays?: number;
+  completionRate?: number;
+  localShare?: number;
+  followersGained?: number;
+  engagementRate?: number;
+  profileVisits?: number;
+  consults?: number;
+}
 export interface OpsPlanTask {
   id: string;
   date: string;
@@ -4299,6 +4310,29 @@ export interface OpsPlanTask {
   stageIndex: number;
   stageName: string;
   done: boolean;
+  // —— 第三段（docs/OPS_PLAN_SEGMENT3_CONTRACT.md §1） ——
+  /** 第 1 周 = 开始日所在的自然周。 */
+  week: number;
+  /** pending = 待出选题。 */
+  topicState: 'pending' | 'ready';
+  title: string | null;
+  /** 排期原因。 */
+  why: string | null;
+  /** 内容要点。 */
+  points: string[];
+  basis: BizDiagnosisBasis | null;
+  /** 出选题时企业资料还缺的必填项叫法。 */
+  missing: string[];
+  material: 'shoot' | 'ai';
+  materialLabel: string;
+  shootHint: string | null;
+  format: string;
+  status: OpsTaskStatus;
+  statusAt: string | null;
+  advisor: 'lead' | 'director';
+  swap: { deadline: string; postponeTo: string; pullForward: { taskId: string; title: string | null } } | null;
+  metrics: OpsPostMetrics | null;
+  adjustedBy: { reviewWeek: number; title: string } | null;
 }
 export interface OpsPlanStageView {
   index: number;
@@ -4324,9 +4358,80 @@ export interface OpsPlanTodayView {
   missing: BizProfileMissingItem[];
   needsBusiness: boolean;
   contentTypes: { key: OpsContentType; label: string }[];
+  statusLabels: Record<OpsTaskStatus, string>;
+}
+export interface OpsPlanWeekSummary {
+  week: number;
+  startDate: string;
+  endDate: string;
+  stageIndex: number;
+  taskCount: number;
+  published: number;
+  topicPending: number;
+  reviewed: boolean;
 }
 export interface OpsPlanScheduleView {
   grant: OpsPlanGrantSummary;
+  today: string;
   stages: (OpsPlanStageView & { tasks: OpsPlanTask[] })[];
+  weeks: OpsPlanWeekSummary[];
   contentTypes: { key: OpsContentType; label: string }[];
+  statusLabels: Record<OpsTaskStatus, string>;
 }
+
+// —— 第三段：选题、周复盘、制作回执 ——
+
+export interface OpsPlanTopicsRequest { week?: number; }
+export interface OpsPlanTopicsResult { week: number; generated: number; pending: number; tasks: OpsPlanTask[]; }
+
+export interface OpsWeekBackfillRequest {
+  /** 周末的粉丝总数。 */
+  followers?: number | null;
+  posts: ({ taskId: string } & OpsPostMetrics)[];
+}
+export type OpsTargetState = 'met' | 'unmet' | 'nodata';
+export interface OpsWeekAdjustment {
+  id: string;
+  contentType: OpsContentType;
+  title: string;
+  desc: string;
+  taskIds: string[];
+  applied: boolean;
+}
+export interface OpsWeekReviewView {
+  week: number;
+  startDate: string;
+  endDate: string;
+  stageIndex: number;
+  stageName: string;
+  summary: {
+    planned: number; published: number; plays: number;
+    completionRate: number | null; localShare: number | null; engagementRate: number | null;
+    followersGained: number; followers: number | null;
+    leads: number; consults: number; deals: number;
+  };
+  targets: { key: string; label: string; value: number | null; threshold: number | null; state: OpsTargetState }[];
+  metCount: number;
+  posts: { taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null; status: OpsTaskStatus; metrics: OpsPostMetrics | null }[];
+  /** 没生成过为 null。 */
+  judgments: { kind: 'effective' | 'improve' | 'hold'; text: string }[] | null;
+  adjustments: OpsWeekAdjustment[] | null;
+  applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string }[];
+  generatedAt: string | null;
+  canGenerate: boolean;
+}
+export interface OpsWeekApplyRequest { adjustmentIds: string[]; }
+
+/** 声量AI → 军师 POST /api/s2s/ops-plan-receipts（字段待声量AI §14 定稿对齐）。 */
+export interface OpsPlanReceiptRequest {
+  source: 'studio';
+  receiptId: string;
+  orderNo: string;
+  taskId: string;
+  event: 'production_started' | 'produced' | 'approved' | 'returned' | 'published';
+  at: string;
+  workId?: string | null;
+  revisionsLeft?: number | null;
+  channels?: string[] | null;
+}
+export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskStatus; stale?: boolean; }

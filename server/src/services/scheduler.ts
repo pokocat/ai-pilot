@@ -34,6 +34,8 @@ import {
   setSchedulerMetricsEnabled,
 } from './metrics.js';
 import { shouldRunSchedulerJob, type JobOwner } from '../serviceProfile.js';
+import { scanOpsTopics } from './opsTopics.js';
+import { scanOpsSwaps } from './opsTaskEvents.js';
 
 export interface ScheduledJob {
   name: string;
@@ -413,6 +415,9 @@ registerJob({ name: 'review-gap-reminder', intervalMs: 6 * 3600_000, run: async 
 registerJob({ name: 'daily-review-reminder', intervalMs: 30 * 60_000, run: async () => { await scanDailyReviewReminders(); } });
 registerJob({ name: 'prophecy-due-scan', intervalMs: 6 * 3600_000, run: async () => { await scanDueProphecies(); } });
 // 套餐到期提醒：每 2 小时扫一轮（PLAN_EXPIRY_REMIND_HOUR 之前直接短路），按「用户×到期日×档位」幂等。
+// 运营方案第三段（开关 ops-plan 关着时两个任务都直接返回）：自动出选题、没传素材就顺延。
+registerJob({ name: 'ops-plan-topics', intervalMs: 2 * 3600_000, run: async () => { await scanOpsTopics(); } });
+registerJob({ name: 'ops-plan-swap', intervalMs: 30 * 60_000, run: async () => { await scanOpsSwaps(); } });
 registerJob({ name: 'plan-expiry-reminder', intervalMs: 2 * 3600_000, run: async () => { await scanPlanExpiryReminders(); } });
 registerJob({ name: 'prescription-followup-scan', intervalMs: 6 * 3600_000, run: async () => { await scanPrescriptionFollowup(); } });
 // 数字分身训练是石榴云端异步任务；用户离开小程序后由服务端继续轮询。

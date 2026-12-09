@@ -1,0 +1,336 @@
+// 运营方案 · 周复盘与下周调整（第三段）。契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §6。
+// - 数字和达标与否由代码算（weekSummary / judgeTargets，纯函数）；模型只写三句判断和至多 3 条调整。
+// - 调整只有一种：改下周某类内容的选题方向。采纳时重出这些任务的选题，条数、日期、类型、素材不变；
+//   已开始制作的不动；模型失败整批不改。每次采纳留记录（改前、改后、依据哪条调整）。
+import { randomUUID } from 'node:crypto';
+import { Prisma, type OpsPlanGrant, type OpsPlanWeekReview } from '@prisma/client';
+import { z } from 'zod';
+import type {
+  OpsContentType, OpsPostMetrics, OpsTargetState, OpsWeekAdjustment, OpsWeekReviewView,
+} from '../../../shared/contracts';
+import { prisma } from '../db.js';
+import { now, dateKey } from './clock.js';
+import { structuredMetered } from '../llm/gateway.js';
+import { OPS_CONTENT_KEYS, OPS_METRIC_LABELS, OPS_MODEL_DAILY_LIMIT, opsContentLabel } from '../data/opsPlan.js';
+import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
+import { weekOf, weekRange } from './opsSchedule.js';
+import { draftTopics, loadOpsPrompt, rulesFor, shanghaiClock, writeTopics } from './opsTopics.js';
+
+type Actor = { id: string; tenantId: string };
+
+// —— 回填 ——
+
+const pct = z.number().finite().min(0).max(100).optional();
+const cnt = z.number().int().min(0).max(1_000_000_000).optional();
+export const backfillSchema = z.object({
+  followers: z.number().int().min(0).max(1_000_000_000).nullable().optional(),
+  posts: z.array(z.object({
+    taskId: z.string().min(1).max(64),
+    plays: cnt, completionRate: pct, localShare: pct, followersGained: cnt, engagementRate: pct, profileVisits: cnt, consults: cnt,
+  }).strict()).max(40).default([]),
+});
+
+function parseWeek(raw: string): number {
+  const w = Number(raw);
+  if (!Number.isInteger(w) || w < 1 || w > 200) throw new OpsPlanError('第几周不对', 400, 'BAD_REQUEST');
+  return w;
+}
+
+async function reviewRow(grantId: string, week: number, startDate: string): Promise<OpsPlanWeekReview> {
+  const r = weekRange(startDate, week);
+  await prisma.opsPlanWeekReview.createMany({ data: [{ grantId, week, ...r }], skipDuplicates: true });
+  return (await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId, week } } }))!;
+}
+
+export async function backfillWeek(user: Actor, grantId: string, rawWeek: string, body: unknown): Promise<OpsWeekReviewView> {
+  const row = await userGrant(user, grantId);
+  const week = parseWeek(rawWeek);
+  const parsed = backfillSchema.safeParse(body ?? {});
+  if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
+  const startDate = dateKey(row.startAt!);
+  const r = weekRange(startDate, week);
+  const owned = new Set((await prisma.casefileOrder.findMany({
+    where: { opsGrantId: row.id, userId: user.id, date: { gte: r.startDate, lte: r.endDate } }, select: { id: true },
+  })).map((o) => o.id));
+  const bad = parsed.data.posts.find((p) => !owned.has(p.taskId));
+  if (bad) throw new OpsPlanError('只能回填这一周里你自己的任务', 404, 'OPS_PLAN_TASK_NOT_FOUND');
+  await prisma.$transaction(async (tx) => {
+    for (const { taskId, ...m } of parsed.data.posts) {
+      await tx.casefileOrder.update({ where: { id: taskId }, data: { opsMetricsJson: m as Prisma.InputJsonValue } });
+    }
+    if (parsed.data.followers !== undefined) {
+      await tx.opsPlanWeekReview.upsert({
+        where: { grantId_week: { grantId: row.id, week } },
+        update: { followers: parsed.data.followers },
+        create: { grantId: row.id, week, ...r, followers: parsed.data.followers },
+      });
+    }
+  });
+  return weekReviewView(user, grantId, rawWeek);
+}
+
+// —— 复盘数字（纯函数） ——
+
+export interface PostForSummary { published: boolean; metrics: OpsPostMetrics | null }
+export interface DailyForSummary { leads: number; consults: number; deals: number }
+
+/** 按播放加权平均；有比例但缺播放的，整体退成简单平均。取整到个位。 */
+export function weightedRate(posts: OpsPostMetrics[], key: 'completionRate' | 'localShare' | 'engagementRate'): number | null {
+  const has = posts.filter((p) => typeof p[key] === 'number');
+  if (!has.length) return null;
+  const byPlays = has.every((p) => (p.plays ?? 0) > 0);
+  const total = byPlays ? has.reduce((a, p) => a + p.plays!, 0) : has.length;
+  const sum = has.reduce((a, p) => a + p[key]! * (byPlays ? p.plays! : 1), 0);
+  return Math.round(sum / total);
+}
+
+export function weekSummary(posts: PostForSummary[], daily: DailyForSummary[], followers: number | null): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean } {
+  const ms = posts.map((p) => p.metrics).filter((m): m is OpsPostMetrics => !!m);
+  const withPlays = ms.filter((m) => typeof m.plays === 'number');
+  const plays = withPlays.reduce((a, m) => a + m.plays!, 0);
+  const visits = ms.filter((m) => typeof m.profileVisits === 'number');
+  return {
+    planned: posts.length,
+    published: posts.filter((p) => p.published).length,
+    plays,
+    avgPlays: withPlays.length ? Math.round(plays / withPlays.length) : null,
+    completionRate: weightedRate(ms, 'completionRate'),
+    localShare: weightedRate(ms, 'localShare'),
+    engagementRate: weightedRate(ms, 'engagementRate'),
+    followersGained: ms.reduce((a, m) => a + (m.followersGained ?? 0), 0),
+    followers,
+    profileVisits: visits.length ? visits.reduce((a, m) => a + m.profileVisits!, 0) : null,
+    leads: daily.reduce((a, d) => a + d.leads, 0),
+    consults: daily.reduce((a, d) => a + d.consults, 0),
+    deals: daily.reduce((a, d) => a + d.deals, 0),
+    hasDaily: daily.length > 0,
+  };
+}
+
+/** 阶段指标对照：只有「不低于」；没有数据是 nodata，不算未达标。 */
+export function judgeTargets(metrics: { key: string; threshold: number | null }[], s: ReturnType<typeof weekSummary>): OpsWeekReviewView['targets'] {
+  const valueOf = (key: string): number | null => {
+    switch (key) {
+      case 'plays': return s.avgPlays;
+      case 'completion_rate': return s.completionRate;
+      case 'engagement_rate': return s.engagementRate;
+      case 'local_play_share': return s.localShare;
+      case 'followers': return s.followers;
+      case 'profile_visits': return s.profileVisits;
+      case 'leads': return s.hasDaily ? s.leads : null;
+      case 'consults': return s.hasDaily ? s.consults : null;
+      case 'deals': return s.hasDaily ? s.deals : null;
+      default: return null;
+    }
+  };
+  return metrics.map((m) => {
+    const value = valueOf(m.key);
+    const state: OpsTargetState = value == null || m.threshold == null ? 'nodata' : value >= m.threshold ? 'met' : 'unmet';
+    return { key: m.key, label: OPS_METRIC_LABELS[m.key] ?? m.key, value, threshold: m.threshold, state };
+  });
+}
+
+// —— 视图 ——
+
+type StoredAdjustment = { id: string; contentType: OpsContentType; title: string; desc: string };
+type StoredApplied = OpsWeekReviewView['applied'][number];
+const adjustmentsOf = (r: OpsPlanWeekReview | null) => (r?.adjustmentsJson as StoredAdjustment[] | null) ?? null;
+const appliedOf = (r: OpsPlanWeekReview | null) => ((r?.appliedJson as StoredApplied[] | null) ?? []);
+
+/** 复盘允许的周：已经结束的周，或本周（周六以后）。 */
+export function canReviewWeek(startDate: string, week: number, clock: { date: string; dow: number }): boolean {
+  const r = weekRange(startDate, week);
+  if (r.endDate < clock.date) return true;
+  return r.startDate <= clock.date && clock.dow >= 5;
+}
+
+async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekReview | null): Promise<OpsWeekReviewView> {
+  const startDate = dateKey(row.startAt!);
+  const r = weekRange(startDate, week);
+  const { stages, tasks, rows } = await grantTasks(row);
+  const weekTasks = tasks.filter((t) => t.week === week);
+  const mid = r.startDate < startDate ? startDate : r.startDate;
+  const stageIndex = Math.max(0, stages.findIndex((s) => s.startDate <= mid && mid <= s.endDate));
+  const daily = await prisma.casefileMetric.findMany({
+    where: { userId: row.userId!, tenantId: row.tenantId!, date: { gte: r.startDate, lte: r.endDate } },
+    select: { leads: true, consults: true, deals: true },
+  });
+  const summary = weekSummary(weekTasks.map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, review?.followers ?? null);
+  const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary);
+  const { avgPlays: _a, profileVisits: _p, hasDaily: _h, ...publicSummary } = summary;
+  const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o));
+  const applied = appliedOf(review);
+  const appliedIds = new Set(applied.map((a) => a.adjustmentId));
+  const adj = adjustmentsOf(review);
+  const today = shanghaiClock(now());
+  return {
+    week, ...r, stageIndex, stageName: stages[stageIndex]?.name ?? '',
+    summary: publicSummary,
+    targets, metCount: targets.filter((t) => t.state === 'met').length,
+    posts: weekTasks.map((t) => ({ taskId: t.id, date: t.date, contentType: t.contentType, contentLabel: t.contentLabel, title: t.title, status: t.status, metrics: t.metrics })),
+    judgments: (review?.judgmentsJson as OpsWeekReviewView['judgments']) ?? null,
+    adjustments: adj ? adj.map((a): OpsWeekAdjustment => ({
+      ...a, applied: appliedIds.has(a.id),
+      taskIds: appliedIds.has(a.id) ? applied.filter((x) => x.adjustmentId === a.id && x.taskId).map((x) => x.taskId) : nextOpen.filter((o) => o.contentType === a.contentType).map((o) => o.id),
+    })) : null,
+    applied: applied.filter((x) => x.taskId),
+    generatedAt: review?.generatedAt?.toISOString() ?? null,
+    canGenerate: row.status === 'active' && canReviewWeek(startDate, week, today),
+  };
+}
+
+export async function weekReviewView(user: Actor, grantId: string, rawWeek: string): Promise<OpsWeekReviewView> {
+  const row = await userGrant(user, grantId);
+  const week = parseWeek(rawWeek);
+  const review = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } });
+  return buildView(row, week, review);
+}
+
+// —— 模型 ——
+
+const WeeklySchema = z.object({
+  judgments: z.array(z.object({ kind: z.enum(['effective', 'improve', 'hold']), text: z.string().trim().min(1).max(120) })).min(1).max(3),
+  adjustments: z.array(z.object({
+    contentType: z.string(), title: z.string().trim().min(1).max(40), desc: z.string().trim().min(1).max(100),
+  })).max(3).catch([]),
+});
+type WeeklyRaw = z.infer<typeof WeeklySchema>;
+export type WeeklyModel = (args: { system: string; user: string }) => Promise<{ data: WeeklyRaw | null; attempts: number; live: boolean }>;
+const defaultModel: WeeklyModel = (args) => structuredMetered(WeeklySchema, {
+  system: args.system, user: args.user, maxChars: 10_200, maxTokens: 1500, allowAux: false,
+});
+let weeklyModel: WeeklyModel = defaultModel;
+export function __setOpsWeeklyModelForTest(fn: WeeklyModel | null): void { weeklyModel = fn ?? defaultModel; }
+
+/** 周复盘（生成 + 采纳共用）每天的次数。 */
+async function reserveWeekRun(grantId: string, week: number): Promise<void> {
+  const today = dateKey(now());
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsweek:${grantId}:${week}`}))`;
+    const r = await tx.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId, week } }, select: { genDate: true, genCount: true } });
+    const count = r?.genDate === today ? r.genCount : 0;
+    if (count >= OPS_MODEL_DAILY_LIMIT) throw new OpsPlanError('今天复盘的次数用完了，明天再试', 429, 'REVIEW_DAILY_LIMIT');
+    await tx.opsPlanWeekReview.update({ where: { grantId_week: { grantId, week } }, data: { genDate: today, genCount: count + 1 } });
+  });
+}
+
+function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTypes: Map<OpsContentType, number>, rules: string[]): string {
+  const s = view.summary;
+  const L: string[] = ['【方案】', `${row.planName}｜第 ${view.week} 周（${view.startDate} 至 ${view.endDate}）｜${view.stageName}`];
+  L.push('', '【本周数字】',
+    `发布 ${s.published} / ${s.planned}｜播放 ${s.plays}｜完播率 ${s.completionRate ?? '-'}%｜同城占比 ${s.localShare ?? '-'}%｜互动率 ${s.engagementRate ?? '-'}%｜涨粉 ${s.followersGained}｜粉丝 ${s.followers ?? '-'}｜咨询 ${s.consults}｜线索 ${s.leads}｜成交 ${s.deals}`);
+  L.push('', '【阶段指标】');
+  if (!view.targets.length) L.push('（没有）');
+  const stateText = { met: '已达标', unmet: '未达标', nodata: '没有数据' } as const;
+  view.targets.forEach((t) => L.push(`- ${t.label}：${t.value ?? '-'}｜达标线 ${t.threshold ?? '-'}｜${stateText[t.state]}`));
+  L.push('', '【本周每条】');
+  view.posts.forEach((p) => {
+    const m = p.metrics ?? {};
+    L.push(`- ${p.contentLabel}｜${p.title ?? '（无标题）'}｜${p.date}｜播放 ${m.plays ?? '-'}｜完播 ${m.completionRate ?? '-'}%｜同城 ${m.localShare ?? '-'}%｜涨粉 ${m.followersGained ?? '-'}｜咨询 ${m.consults ?? '-'}`);
+  });
+  L.push('', '【下周任务】');
+  if (!nextTypes.size) L.push('（没有可以调整的任务）');
+  for (const [t, n] of nextTypes) L.push(`- ${t}（${opsContentLabel(t)}）：${n} 条`);
+  L.push('', '【方法规则】');
+  if (!rules.length) L.push('（没有）');
+  rules.forEach((r) => L.push(`- ${r}`));
+  return L.join('\n').slice(0, 10_000);
+}
+
+export async function generateWeekReview(user: Actor, grantId: string, rawWeek: string): Promise<OpsWeekReviewView> {
+  const row = await userGrant(user, grantId);
+  if (row.status === 'revoked') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
+  const week = parseWeek(rawWeek);
+  const startDate = dateKey(row.startAt!);
+  if (!canReviewWeek(startDate, week, shanghaiClock(now()))) throw new OpsPlanError('这一周还没结束，周六以后可以复盘', 409, 'OPS_WEEK_NOT_ENDED');
+  await reviewRow(row.id, week, startDate);
+  await reserveWeekRun(row.id, week);
+  const view = await buildView(row, week, await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } }));
+  const { rows } = await grantTasks(row);
+  const nextTypes = new Map<OpsContentType, number>();
+  rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o))
+    .forEach((o) => { const t = (o.contentType ?? 'persona') as OpsContentType; nextTypes.set(t, (nextTypes.get(t) ?? 0) + 1); });
+  const rules = rulesFor(snapshotOf(row).rules ?? [], [...new Set([...view.posts.map((p) => p.contentType), ...nextTypes.keys()])]);
+  const out = await weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules) });
+  if (!out.live) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
+  if (!out.data) {
+    if (out.attempts <= 1) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
+    throw new OpsPlanError('这次复盘没写好，请再试一次', 502, 'REVIEW_INVALID');
+  }
+  const order = { effective: 0, improve: 1, hold: 2 } as const;
+  const judgments = [...out.data.judgments].sort((a, b) => order[a.kind] - order[b.kind])
+    .filter((j, i, arr) => arr.findIndex((x) => x.kind === j.kind) === i);
+  const seen = new Set<string>();
+  const adjustments: StoredAdjustment[] = out.data.adjustments
+    .filter((a) => (OPS_CONTENT_KEYS as readonly string[]).includes(a.contentType) && nextTypes.has(a.contentType as OpsContentType))
+    .filter((a) => !seen.has(a.contentType) && seen.add(a.contentType))
+    .map((a) => ({ id: randomUUID(), contentType: a.contentType as OpsContentType, title: a.title, desc: a.desc }));
+  // 重新生成时，已采纳过的调整保留（记录要能对上），新的只补没采纳过的类型。
+  const prev = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } });
+  const appliedIds = new Set(appliedOf(prev).map((a) => a.adjustmentId));
+  const kept = (adjustmentsOf(prev) ?? []).filter((a) => appliedIds.has(a.id));
+  const merged = [...kept, ...adjustments.filter((a) => !kept.some((k) => k.contentType === a.contentType))].slice(0, 3);
+  const updated = await prisma.opsPlanWeekReview.update({
+    where: { grantId_week: { grantId: row.id, week } },
+    data: { judgmentsJson: judgments as Prisma.InputJsonValue, adjustmentsJson: merged as unknown as Prisma.InputJsonValue, generatedAt: now() },
+  });
+  return buildView(row, week, updated);
+}
+
+// —— 采纳 ——
+
+export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek: string, body: unknown): Promise<OpsWeekReviewView> {
+  const row = await userGrant(user, grantId);
+  if (row.status === 'revoked') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
+  const week = parseWeek(rawWeek);
+  const parsed = z.object({ adjustmentIds: z.array(z.string().min(1).max(64)).min(1).max(3) }).safeParse(body ?? {});
+  if (!parsed.success) throw new OpsPlanError('请至少选择一条建议', 400, 'BAD_REQUEST');
+  const review = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } });
+  const all = adjustmentsOf(review);
+  if (!review || !all) throw new OpsPlanError('这一周还没有复盘', 409, 'OPS_WEEK_NOT_REVIEWED');
+  const appliedIds = new Set(appliedOf(review).map((a) => a.adjustmentId));
+  const picked = all.filter((a) => parsed.data.adjustmentIds.includes(a.id) && !appliedIds.has(a.id));
+  if (parsed.data.adjustmentIds.some((id) => !all.some((a) => a.id === id))) throw new OpsPlanError('没有这条建议', 404, 'OPS_ADJUSTMENT_NOT_FOUND');
+  if (!picked.length) return buildView(row, week, review);   // 都采纳过：幂等
+
+  const startDate = dateKey(row.startAt!);
+  const { rows } = await grantTasks(row);
+  const targets = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o) && picked.some((a) => a.contentType === o.contentType));
+  const byTask = new Map(targets.map((o) => [o.id, picked.find((a) => a.contentType === o.contentType)!]));
+  const beforeTitle = new Map(targets.map((o) => [o.id, (o.opsTopicJson as StoredTopic | null)?.title ?? null]));
+  let topics = new Map<string, StoredTopic>();
+  if (targets.length) {
+    await reserveWeekRun(row.id, week);
+    ({ topics } = await draftTopics(row, week + 1, { taskIds: targets.map((o) => o.id), overwrite: true, directions: picked, skipReserve: true }));
+    // 一条都没写好按模型失败算：整批不改，可以重试。
+    if (!topics.size) throw new OpsPlanError('这次调整没写好，请再试一次', 502, 'TOPICS_INVALID');
+  }
+  const at = now().toISOString();
+  const updated = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsweek:${row.id}:${week}`}))`;
+    const fresh = await tx.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } });
+    const freshApplied = appliedOf(fresh);
+    const done = new Set(freshApplied.map((a) => a.adjustmentId));
+    const still = picked.filter((a) => !done.has(a.id));
+    if (!still.length) return fresh!;
+    const stillIds = new Set(still.map((a) => a.id));
+    const mine = new Map([...topics].filter(([taskId]) => stillIds.has(byTask.get(taskId)!.id)));
+    const written = await writeTopics(tx, mine, true, (taskId) => ({
+      opsAdjustJson: { reviewWeek: week, adjustmentId: byTask.get(taskId)!.id, title: byTask.get(taskId)!.title },
+    }));
+    const records: StoredApplied[] = written.map((taskId) => ({
+      adjustmentId: byTask.get(taskId)!.id, taskId,
+      before: { title: beforeTitle.get(taskId) ?? null }, after: { title: mine.get(taskId)!.title }, at,
+    }));
+    // 下周这一类已经没有能改的任务：记一条空记录，表示这条建议已经采纳过。
+    for (const a of still) if (!records.some((r) => r.adjustmentId === a.id)) records.push({ adjustmentId: a.id, taskId: '', before: { title: null }, after: { title: null }, at });
+    await tx.auditLog.create({
+      data: { tenantId: row.tenantId!, userId: row.userId!, action: 'user.opsplan.adjust', payloadJson: { grantId: row.id, week, adjustments: still.map((a) => a.id), tasks: written } },
+    });
+    return tx.opsPlanWeekReview.update({
+      where: { grantId_week: { grantId: row.id, week } },
+      data: { appliedJson: [...freshApplied, ...records] as unknown as Prisma.InputJsonValue },
+    });
+  });
+  return buildView(row, week, updated);
+}

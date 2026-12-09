@@ -30,3 +30,40 @@ export const OPS_PREP_DAYS = 2;
 
 /** 诊断结论没有真实依据时的叫法（画板没画，契约第 9 节第 3 条）。前端显示用，服务端只给 kind。 */
 export const OPS_GENERAL_BASIS_LABEL = '按行业一般情况';
+
+// —— 第三段：素材、成片形式、任务状态（docs/OPS_PLAN_SEGMENT3_CONTRACT.md §1、§4） ——
+
+/** 要不要你实拍素材：照 Plan 画板「素材」一栏按类型定。 */
+export const OPS_MATERIAL_BY_TYPE: Record<OpsContentType, 'shoot' | 'ai'> = {
+  persona: 'shoot', knowledge: 'shoot', story: 'ai', seeding: 'shoot', ad: 'ai',
+};
+export const OPS_MATERIAL_LABEL: Record<'shoot' | 'ai', string> = { shoot: '需要你拍摄', ai: 'Agent 制作' };
+
+/** 成片形式：照 Plan 画板，平台由声量AI 定、这里不写。 */
+export const OPS_FORMAT_BY_TYPE: Record<OpsContentType, string> = {
+  persona: '30 秒竖屏视频', knowledge: '25 秒竖屏视频', story: '15 秒竖屏视频', seeding: '30 秒竖屏视频', ad: '20 秒竖屏视频',
+};
+
+export type OpsTaskStatusKey = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned';
+export const OPS_STATUS_LABELS: Record<OpsTaskStatusKey, string> = {
+  scheduled: '已排期', making: 'Agent 制作中', review: '待确认', approved: '待发布', published: '已发布', returned: '已退回',
+};
+
+/** 回执事件 → 任务状态。 */
+export const OPS_RECEIPT_EVENTS = ['production_started', 'produced', 'approved', 'returned', 'published'] as const;
+export type OpsReceiptEvent = typeof OPS_RECEIPT_EVENTS[number];
+export const OPS_STATUS_BY_EVENT: Record<OpsReceiptEvent, OpsTaskStatusKey> = {
+  production_started: 'making', produced: 'review', approved: 'approved', returned: 'returned', published: 'published',
+};
+
+/** 没传素材顺延：截止时间 = 发布日前一天北京时间 20:00。 */
+export const OPS_SHOOT_DEADLINE_HOUR = 20;
+
+/** 周复盘对照用的指标叫法（key 与声量AI §12 一致）。 */
+export const OPS_METRIC_LABELS: Record<string, string> = {
+  plays: '播放', completion_rate: '完播率', engagement_rate: '互动率', followers: '粉丝', local_play_share: '同城播放占比',
+  profile_visits: '主页访问', leads: '线索', consults: '咨询', deals: '成交',
+};
+
+/** 选题、周复盘每份开通每天最多调几次模型。 */
+export const OPS_MODEL_DAILY_LIMIT = 5;

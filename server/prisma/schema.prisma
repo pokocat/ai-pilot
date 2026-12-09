@@ -1165,6 +1165,9 @@ model OpsPlanGrant {
   casefileId       String?
   scheduledCount   Int       @default(0)
   revokeReason     String?
+  topicGenDate     String? // 选题生成的每日次数（北京时间日期 + 次数）
+  topicGenCount    Int       @default(0)
+  topicAutoJson    Json? // 定时自动出选题：{ date, weeks[] }，同一周每天最多自动试一次
   appliedAt        DateTime?
   revokedAt        DateTime?
   createdAt        DateTime  @default(now())
@@ -1174,6 +1177,46 @@ model OpsPlanGrant {
   @@index([identityUid, status])
   @@index([userId, status])
   @@map("ops_plan_grant")
+}
+
+/// 运营方案制作回执（声量AI → 军师，第三段）。防重 (source, receiptId)。
+model OpsPlanReceipt {
+  id          String   @id @default(cuid())
+  source      String
+  receiptId   String
+  grantId     String?
+  taskId      String
+  event       String // production_started | produced | approved | returned | published
+  at          DateTime
+  payloadJson Json
+  requestHash String
+  applied     Boolean  @default(false) // false = 比任务当前状态旧，只存档
+  createdAt   DateTime @default(now())
+
+  @@unique([source, receiptId])
+  @@index([taskId])
+  @@map("ops_plan_receipt")
+}
+
+/// 运营方案周复盘（第三段）：回填的粉丝总数、模型写的判断与下周调整、采纳记录。
+model OpsPlanWeekReview {
+  id              String    @id @default(cuid())
+  grantId         String
+  week            Int
+  startDate       String
+  endDate         String
+  followers       Int?
+  judgmentsJson   Json?
+  adjustmentsJson Json?
+  appliedJson     Json      @default("[]")
+  generatedAt     DateTime?
+  genDate         String?
+  genCount        Int       @default(0)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([grantId, week])
+  @@map("ops_plan_week_review")
 }
 
 model ExternalPlanGrant {
@@ -1909,6 +1952,15 @@ model CasefileOrder {
   opsGrantId  String? // 哪笔开通（OpsPlanGrant.id）
   contentType String? // persona | knowledge | story | seeding | ad
   stageIndex  Int? // 第几个阶段，从 0 起
+  // 运营方案（第三段）：选题、素材、制作状态、回填数据、调整记录。见 docs/OPS_PLAN_SEGMENT3_CONTRACT.md。
+  opsTopicJson   Json? // { title, why, points[], shootHint, basis, missing[] }；空 = 待出选题
+  opsMaterial    String? // shoot | ai（排任务时按类型定，之后不变）
+  opsStatus      String? // scheduled | making | review | approved | published | returned（空 = scheduled）
+  opsStatusAt    DateTime? // 当前状态来自哪次回执的时间（判先后）
+  opsStartedAt   DateTime? // 开始制作：此后不被周调整、顺延改动
+  opsMetricsJson Json? // 这条的回填数据（OpsPostMetrics）
+  opsAdjustJson  Json? // { reviewWeek, adjustmentId, title }：被哪次周调整改过
+  opsSwappedAt   DateTime? // 没传素材顺延过一次
   createdAt   DateTime  @default(now())
 
   casefile Casefile @relation(fields: [casefileId], references: [id], onDelete: Cascade)

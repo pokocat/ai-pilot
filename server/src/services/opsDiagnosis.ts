@@ -142,13 +142,13 @@ function loadPrompt(): string {
 const FILE_LIMIT = 20;
 const SESSION_LIMIT = 10;
 
-interface Evidence {
+export interface Evidence {
   items: Map<string, { label: string; value: string; confirmed: boolean }>;
   files: Map<string, { fileName: string; category: string | null; head: string }>;
   sessions: Map<string, { title: string; agentName: string | null; at: string }>;
 }
 
-async function gatherEvidence(user: Actor, snap: ProfileSnapshot): Promise<Evidence> {
+export async function gatherEvidence(user: Actor, snap: ProfileSnapshot): Promise<Evidence> {
   const items = new Map<string, { label: string; value: string; confirmed: boolean }>();
   for (const def of BIZ_ITEMS) {
     const it = snap.items.get(def.key);
@@ -174,7 +174,7 @@ async function gatherEvidence(user: Actor, snap: ProfileSnapshot): Promise<Evide
   return { items, files, sessions };
 }
 
-function missingOf(snap: ProfileSnapshot): BizProfileMissingItem[] {
+export function missingOf(snap: ProfileSnapshot): BizProfileMissingItem[] {
   return BIZ_MISSING_ORDER.filter((k) => !snap.items.has(k))
     .map((k) => { const d = bizItemDef(k)!; return { key: k, label: d.label, section: d.section, placeholder: d.placeholder ?? '' }; });
 }
