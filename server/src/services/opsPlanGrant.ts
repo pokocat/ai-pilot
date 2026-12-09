@@ -335,7 +335,7 @@ export function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsP
 export const ORDER_SELECT = {
   id: true, date: true, contentType: true, stageIndex: true, done: true,
   opsTopicJson: true, opsMaterial: true, opsStatus: true, opsStatusAt: true, opsStartedAt: true,
-  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true, opsCommentJson: true,
+  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true, opsCommentJson: true, opsPublishTime: true,
 } as const;
 export type OrderRow = Prisma.CasefileOrderGetPayload<{ select: typeof ORDER_SELECT }>;
 
@@ -378,7 +378,7 @@ export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate
     materialHint: material === 'shoot' ? topic?.shootHint ?? null : OPS_AI_MATERIAL_HINT[type] ?? null,
     script: topic?.script ?? null,
     format: opsFormatText(type), form: OPS_FORM, durationSec: OPS_DURATION_BY_TYPE[type],
-    publishAt: `${o.date}T${String(OPS_PUBLISH_HOUR).padStart(2, '0')}:00:00+08:00`,
+    publishAt: `${o.date}T${o.opsPublishTime ?? `${String(OPS_PUBLISH_HOUR).padStart(2, '0')}:00`}:00+08:00`,
     channels: null,
     status, statusAt: o.opsStatusAt?.toISOString() ?? null,
     statusLabel: material === 'shoot' && OPS_OPEN_STATUSES.includes(status) ? OPS_AWAITING_MATERIAL_LABEL : OPS_STATUS_LABELS[status],
@@ -408,6 +408,34 @@ const CONTENT_TYPES = () => OPS_CONTENT_TYPES.map((t) => ({ ...t }));
 const STATUS_LABELS = () => ({ ...OPS_STATUS_LABELS });
 
 /** 本人的一份开通（生效中或已撤销）。 */
+const publishTimeSchema = z.object({ publishAt: z.string().datetime({ offset: true }) }).strict();
+
+/**
+ * 确认成片页「提醒时间 · 修改」（画板 3.6）：只改这一条当天几点发布，日期不动（统筹 2026-12-09 定）。
+ * 换日期会牵动周归属、顺延和周复盘，一律拒。改完前端照常重新登记到声量AI，军师不另发通知。
+ */
+export async function setTaskPublishTime(user: { id: string; tenantId: string }, grantId: string, taskId: string, body: unknown): Promise<OpsPlanTask> {
+  const row = await userGrant(user, grantId);
+  if (row.status !== 'active') throw new OpsPlanError('这份方案已撤销', 409, 'OPS_PLAN_REVOKED');
+  const parsed = publishTimeSchema.safeParse(body ?? {});
+  if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
+  const at = new Date(parsed.data.publishAt);
+  const bj = new Date(at.getTime() + 8 * 3_600_000).toISOString();
+  const date = bj.slice(0, 10);
+  const time = bj.slice(11, 16);
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opstask:${taskId}`}))`;
+    const task = await tx.casefileOrder.findFirst({ where: { id: taskId, opsGrantId: row.id, userId: user.id }, select: { id: true, date: true, opsStatus: true } });
+    if (!task) throw new OpsPlanError('没有这条任务', 404, 'OPS_PLAN_TASK_NOT_FOUND');
+    if (date !== task.date) throw new OpsPlanError('只能改当天的时间，日期不能换', 409, 'OPS_TASK_DATE_FIXED');
+    if (statusOf(task) === 'published') throw new OpsPlanError('这条已经发布了', 409, 'OPS_TASK_PUBLISHED');
+    if (new Date(`${date}T${time}:00+08:00`).getTime() < now().getTime()) throw new OpsPlanError('这个时间已经过了', 409, 'OPS_PUBLISH_TIME_PAST');
+    await tx.casefileOrder.update({ where: { id: task.id }, data: { opsPublishTime: time } });
+  });
+  const { tasks } = await grantTasks(row);
+  return tasks.find((t) => t.id === taskId)!;
+}
+
 export async function userGrant(user: { id: string; tenantId: string }, grantId: string): Promise<OpsPlanGrant> {
   const row = await prisma.opsPlanGrant.findFirst({ where: { id: grantId, userId: user.id, tenantId: user.tenantId, status: { in: ['active', 'revoked'] } } });
   if (!row) throw new OpsPlanError('没有这份开通', 404, 'OPS_PLAN_GRANT_NOT_FOUND');

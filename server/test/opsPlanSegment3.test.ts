@@ -193,6 +193,35 @@ describe('第三段规则（纯函数）', () => {
 });
 
 describe('选题与计划页', () => {
+  test('改当天发布时间：只改几点，换日期、已发布、已过的时间都拒；计划页跟着变', async () => {
+    const { token, uid } = await newUser();
+    const g = await openGrant(uid, new Date());
+    const rows = await rowsOf(g.grantId);
+    const today = dateKey();
+    const [t, t2] = rows.filter((o) => o.date > today);
+    const url = (id: string) => `/api/ops-plan/grants/${g.grantId}/tasks/${id}/publish-time`;
+    const taskIn = async (id: string) => (await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token })).body.stages.flatMap((x: any) => x.tasks).find((x: any) => x.id === id);
+    assert.equal((await taskIn(t.id)).publishAt, `${t.date}T19:00:00+08:00`);
+    const ok = await api('PUT', url(t.id), { token, body: { publishAt: `${t.date}T08:30:00+08:00` } });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.publishAt, `${t.date}T08:30:00+08:00`);
+    assert.equal((await taskIn(t.id)).publishAt, `${t.date}T08:30:00+08:00`);
+    // 别的时区写法按北京时间取；秒丢掉。
+    const utc = new Date(`${t.date}T13:15:42+08:00`).toISOString();
+    assert.equal((await api('PUT', url(t.id), { token, body: { publishAt: utc } })).body.publishAt, `${t.date}T13:15:00+08:00`);
+    // 换日期：拒。
+    const moved = await api('PUT', url(t.id), { token, body: { publishAt: `${t2.date === t.date ? '2099-01-01' : t2.date}T08:30:00+08:00` } });
+    assert.equal(moved.status, 409);
+    assert.equal(moved.body.code, 'OPS_TASK_DATE_FIXED');
+    assert.equal((await api('PUT', url(t.id), { token, body: { publishAt: '08:30' } })).status, 400);
+    assert.equal((await api('PUT', url('nope'), { token, body: { publishAt: `${t.date}T08:30:00+08:00` } })).status, 404);
+    await prisma.casefileOrder.update({ where: { id: t2.id }, data: { opsStatus: 'published' } });
+    assert.equal((await api('PUT', url(t2.id), { token, body: { publishAt: `${t2.date}T08:30:00+08:00` } })).body.code, 'OPS_TASK_PUBLISHED');
+    // 已经过了的时间：拒。
+    const past = rows.find((o) => o.date <= today);
+    if (past) assert.equal((await api('PUT', url(past.id), { token, body: { publishAt: `${past.date}T00:00:00+08:00` } })).body.code, 'OPS_PUBLISH_TIME_PAST');
+  });
+
   test('开通时按类型标素材；计划页按周给全', async () => {
     const { token, uid } = await newUser();
     const g = await openGrant(uid, new Date());

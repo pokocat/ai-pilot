@@ -4345,7 +4345,7 @@ export interface OpsPlanTask {
   format: string;
   form: string;
   durationSec: number;
-  /** 计划发布时间（北京时间，默认 19:00）。 */
+  /** 计划发布时间（北京时间）：任务日期 + 当天几点，默认 19:00，可用 PUT …/tasks/:taskId/publish-time 在当天内改。 */
   publishAt: string;
   /** 军师不定发布平台，恒为 null，用声量AI 的账号设置。 */
   channels: string[] | null;

@@ -37,7 +37,7 @@ interface OpsPlanTask {
   format: string;                     // 「30 秒竖屏视频」
   form: string;                       // 「竖屏视频」
   durationSec: number;                // 30
-  publishAt: string;                  // 计划发布时间：任务日期 19:00（北京时间，ISO 带 +08:00）
+  publishAt: string;                  // 计划发布时间：任务日期 + 当天几点（默认 19:00，可在当天内改，1.1；北京时间，ISO 带 +08:00）
   channels: null;                     // 军师不定发布平台，用声量AI 的账号设置
   status: OpsTaskStatus;              // 见第 5 节
   statusAt: string | null;
@@ -64,6 +64,16 @@ type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published
 | `published` | 已发布 | 是 |
 | `returned` | 已退回（清掉选题，同一个任务重出；`statusLabel` 同 scheduled 的规则） | 否 |
 | `failed` | 制作失败 | 是（不改选题、不顺延，等声量AI 重做时再发开始制作） |
+
+### 1.1 改当天发布时间（画板 3.6「提醒时间 · 修改」，2026-12-09 统筹定）
+
+`PUT /api/ops-plan/grants/:id/tasks/:taskId/publish-time`，body `{ publishAt }`（ISO 带时区，按北京时间取日期和时分，秒丢掉）→ 改后的这条任务（同计划页里的 `OpsPlanTask`）。
+
+- 只改当天几点，日期不能换：换日期会牵动周归属、顺延和周复盘，一律 409 `OPS_TASK_DATE_FIXED`。
+- 已发布 409 `OPS_TASK_PUBLISHED`；时间已经过了 409 `OPS_PUBLISH_TIME_PAST`；方案已撤销 409 `OPS_PLAN_REVOKED`；不是这份开通的任务 404 `OPS_PLAN_TASK_NOT_FOUND`；参数不对 400。
+- 制作中、待确认、待发布都能改。改完军师不另发通知，前端照常把这条重新登记到声量AI（声量AI 对已做好的内容只跟发布时间和平台）。
+- 没传素材顺延到别的日期时，改过的时间跟着这条走。
+- 存在 `casefile_order.opsPublishTime`（`HH:MM`，null = 默认 19:00）。守卫 `test/opsPlanSegment3.test.ts`。
 
 ## 2. 选题
 

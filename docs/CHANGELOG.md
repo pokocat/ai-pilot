@@ -6,6 +6,11 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案：改当天发布时间；参谋权限开通后归军师 · 影响面：新接口 `PUT /api/ops-plan/grants/:id/tasks/:taskId/publish-time`；`casefile_order` 加 `opsPublishTime`（纯加法，`db push`）；任务 `publishAt` 不再恒为 19:00
+
+- 统筹定：确认成片页「提醒时间 · 修改」只改这条当天几点，日期不动；换日期 409 `OPS_TASK_DATE_FIXED`，已发布、时间已过、方案已撤销都拒。改完前端照常重新登记到声量AI，军师不另发通知。第三段契约 §1.1；守卫 `test/opsPlanSegment3.test.ts`。
+- 统筹定：开通后参谋权限归军师参谋团页管，声量AI 的改设置只改提醒时间、显示权限读 `GET …/team`；军师的接收逻辑不变（只清掉和上一版不同的权限），写进第五段契约 §3.1。
+
 ### 2026-12-09 · 运营方案：接收声量AI「改设置」通知 · 影响面：新接口 `POST /api/s2s/ops-plan-openings/settings`；`ops_plan_grant` 加 `settingsRevision`、`settingsAt`（纯加法，`db push`）
 
 - 统筹定方案 A：用户开通后在声量AI 改提醒时间和四个权限，声量AI 发整份设置带版本号；军师只收比已存大的版本，回 `applied` / `stale` / `revoked`（都是 200），对不上的开通 409、没有的 404。不追溯，之后的动作和下一次周复盘按新的走。

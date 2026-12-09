@@ -2098,6 +2098,7 @@ model CasefileOrder {
   opsAdjustJson  Json? // { reviewWeek, adjustmentId, title }：被哪次周调整改过
   opsSwappedAt   DateTime? // 没传素材顺延过一次
   opsProductionJson Json? // 声量AI 最近一次回执：{ workId, revisionsLeft, channels }
+  opsPublishTime    String? // 当天几点发布（北京时间 HH:MM）；null = 默认 19:00。只能在同一天内改，日期不动
   opsCommentJson Json? // 第四段补：这条的点评 { text, by, hash, at }，hash 是依据的数字，数字变了就过期
   createdAt   DateTime  @default(now())
 

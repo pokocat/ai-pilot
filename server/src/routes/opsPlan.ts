@@ -10,7 +10,7 @@ import { BIZ_MISSING_ORDER, bizItemDef } from '../data/businessProfile.js';
 import { authorizePlanGrantCaller, PlanGrantError } from '../services/externalPlanGrant.js';
 import {
   createOrReplayOpsGrant, findOpsGrant, listUserOpsGrants, opsGrantRequestSchema, opsGrantView, opsPlanEnabled,
-  OpsPlanError, opsRevokeSchema, opsScheduleView, opsSettingsSchema, opsTodayView, revokeOpsGrant, userGrant,
+  OpsPlanError, opsRevokeSchema, opsScheduleView, opsSettingsSchema, setTaskPublishTime, opsTodayView, revokeOpsGrant, userGrant,
 } from '../services/opsPlanGrant.js';
 import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagnosis.js';
 import { generateTopicsForUser } from '../services/opsTopics.js';
@@ -199,6 +199,17 @@ export async function opsPlanRoutes(app: FastifyInstance) {
   });
 
   // —— 第四段：回填、截图识别、数据页 ——
+
+  // 确认成片页「提醒时间 · 修改」：只改当天几点，换日期 409（第三段契约 §1.1）。
+  app.put<{ Params: { id: string; taskId: string } }>('/ops-plan/grants/:id/tasks/:taskId/publish-time', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const task = await setTaskPublishTime(user, req.params.id, req.params.taskId, req.body);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.publish_time', payload: { grantId: req.params.id, taskId: req.params.taskId, publishAt: task.publishAt } });
+      return task;
+    } catch (error) { return fail(reply, error); }
+  });
 
   app.get<{ Params: { id: string; taskId: string } }>('/ops-plan/grants/:id/tasks/:taskId/metrics', async (req, reply) => {
     try {
