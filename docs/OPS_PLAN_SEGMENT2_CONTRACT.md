@@ -2,14 +2,14 @@
 
 > 状态：2026-12-09 照统筹定的方向直接实现（不等确认），对不上的地方列在第 9 节，统筹事后看。
 > 接在第一段 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md` 后面：企业资料、建档的接口和规则不变，这里只写新增的。
-> 依据：声量AI 仓库 `docs/design/studio/ops-plan/` 的 `Onboard`（1.2 诊断中）、`Diagnose`（1.3）、`Market`（2.1）、`MarketSkip`（2.1b）、`Kickoff`（3.1）；声量AI `docs/ops-plan-system-design.md` 第 12 节（方案版本的字段）。开通通知的请求体以声量AI 后端第 13 节为准，这里先按第 12.3 节的字段名写，第 13 节出来后对齐（第 9 节第 1 条）。
+> 依据：声量AI 仓库 `docs/design/studio/ops-plan/` 的 `Onboard`（1.2 诊断中）、`Diagnose`（1.3）、`Market`（2.1）、`MarketSkip`（2.1b）、`Kickoff`（3.1）；声量AI `docs/ops-plan-system-design.md` 第 12 节（方案版本的字段）与 §13.3（开通 / 撤销接口，已对齐）。
 > 错误格式沿用全站 `{ "error": "中文说明", "code": "机器码" }`。
 
 ## 0. 一句话
 
 - 诊断：`POST /api/business-profile/diagnosis` 按企业资料出一份诊断：主要问题、三条发现、第一步、参谋团各自的结论、推荐的方案和理由。每条结论带依据，依据只指向真实存在的企业资料项、资料库文件、对话；指不出的标「按行业一般情况」。每人每天一次。
 - 推荐：方案目录由网页随请求带上摘要（id、名称、类型、周期、经营形态、行业），军师只用来排序和写理由。
-- 开通通知：`POST /api/s2s/ops-plan-grants`（声量AI 后端调，机器令牌同代售套餐），按 `source + grantNo` 防重；用户还没进过军师就挂起，进来时领取。撤销：`POST /api/s2s/ops-plan-grants/revoke`。
+- 开通通知：`POST /api/s2s/ops-plan-openings`（声量AI 后端调，机器令牌同代售套餐，字段照声量AI §13.3），按 `source + orderNo` 防重；用户还没进过军师就挂起，进来时领取。撤销：`POST /api/s2s/ops-plan-openings/revoke`。
 - 排任务：开通落地时，代码按方案版本快照把每天做哪类内容排进现有的 `Casefile` / `CasefileOrder`，总条数等于方案条数。不用模型。
 - 开关：FeatureFlag 行 `ops-plan`，缺省关；关着时新接口都不可用，小程序现有接口返回逐字不变。
 
@@ -19,7 +19,7 @@
 |---|---|---|
 | `/api/business-profile/diagnosis`、`/api/business-profile/plan-rank` | 用户令牌（同第一段：`x-user-id` 或账号中心 Bearer） | 404 `OPS_PLAN_DISABLED` |
 | `/api/ops-plan/*`（今天页、计划页读） | 同上，只读 | 404 `OPS_PLAN_DISABLED` |
-| `/api/s2s/ops-plan-grants*` | 账号中心机器令牌，和代售套餐**同一个客户端、同一个 aud、同一个 scope**（`aistar-junshi-grant` / `junshi-plan-grant` / `junshi:plan.grant`），也受 `JUNSHI_PLAN_GRANT_ENABLED` 管 | 503 `OPS_PLAN_DISABLED`（声量AI 照退避重试，开关打开后补上） |
+| `/api/s2s/ops-plan-openings*` | 账号中心机器令牌，和代售套餐**同一个客户端、同一个 aud、同一个 scope**（`aistar-junshi-grant` / `junshi-plan-grant` / `junshi:plan.grant`），也受 `JUNSHI_PLAN_GRANT_ENABLED` 管 | 503 `OPS_PLAN_DISABLED`（声量AI 照退避重试，开关打开后补上） |
 
 - 开关是 FeatureFlag 行 `ops-plan`（行不存在 = 关），运营后台「功能开关」可改。
 - 诊断、排序在 `/api/business-profile/` 下，套餐闸已对无套餐用户放行（第一段）；过期用户写照常 403 `PLAN_EXPIRED`。`/api/ops-plan/*` 只有 GET，不受套餐闸。
@@ -80,61 +80,58 @@ interface OpsPlanSummary { id: string; name: string; kind: 'official' | 'creator
 
 ## 3. 开通通知（声量AI → 军师）
 
-### 3.1 请求
+字段、路径、返回照声量AI `docs/ops-plan-system-design.md` §13.3（2026-12-09 对齐）。
 
-`POST /api/s2s/ops-plan-grants`，机器令牌见第 1 节。字段名先按声量AI 第 12.3 节写，第 13 节定稿后对齐：
+### 3.1 开通
+
+`POST /api/s2s/ops-plan-openings`，机器令牌见第 1 节（scope 沿用 `junshi:plan.grant`，不另开）。
 
 ```ts
 interface OpsPlanGrantRequest {
   source: 'studio';
-  grantNo: string;            // 开通编号，1–64 位字母数字或 _ . : -
+  orderNo: string;            // 防重键之一，1–64 位字母数字或 _ . : -
+  openingId: string;          // 声量AI 开通记录 id，只留档
   identityUid: string;        // 主站（账号中心）uid
-  planId: string;             // 如 official-90d
-  planVersion: number;        // 开通时锁定的版本号
-  startAt: string;            // ISO；排任务从它的北京时间日期算第 1 天
-  endAt: string;              // ISO；到期
-  contentCount: number;       // 含内容条数（1–2000）
-  revisionsPerItem: number;   // 每条修改次数
-  snapshot: OpsPlanVersionSnapshot;
-}
-interface OpsPlanVersionSnapshot {   // = 声量AI OpsPlanContent 去掉价格、介绍、案例
-  name: string;
-  cycleDays: number | null;
-  businessForms: BusinessFormKey[];
-  industries: string[];
-  stages: { name: string; days: number; mix: Record<OpsContentType, number>; adCapPercent: number | null;
-            metrics: { key: string; threshold: number | null }[] }[];
-  rules: { text: string; scope: string; source: string }[];
+  planId: string; planKind: 'official' | 'creator';
+  versionId: string; versionNumber: number; planName: string;
+  startsAt: string;           // ISO；排任务从它的北京时间日期算第 1 天
+  expiresAt: string;          // ISO；到期
+  quota: { contentCount: number; revisionsPerItem: number };
+  settings?: { reminderTime?: string; permissions?: Record<string, 'auto' | 'confirm' | 'off'> };  // 原样存，第三段用
+  amount?: number;            // 实付（分），只留档
+  content: OpsPlanContent;    // 这个版本的完整内容；军师存阶段 / 配比 / 指标 / 规则，价格、介绍、案例不存
 }
 ```
 
-- 校验：阶段 1–12 个，每个天数 1–999；`mix` 五个 key 齐、各 ≥ 0、合计 > 0（不强求 100，按比例算）；`contentCount` 1–2000；`endAt` 晚于 `startAt`。不合格 400 `BAD_REQUEST`，什么都不写。
-- 防重：`(source, grantNo)` 唯一。请求体（规范化后的 JSON）算哈希：同编号同内容返回第一次的结果、不重复排任务；同编号不同内容 409 `GRANT_ORDER_CONFLICT`。
-- 返回：200 已落到用户身上并排好任务；202 用户还没有军师账号，已挂起；都带 `OpsPlanGrantView`。
-- 用户还没进过军师：照代售套餐，存 `pending`，返回 202；他第一次带账号中心令牌进军师（`attachIdentityUser`）或网页拉 `/api/studio-web/status` 时领取，领取时排任务。注销了的军师账号 422 `USER_DELETED`；账号中心停用的 uid 422 `IDENTITY_ACCOUNT_DISABLED`。
+- 校验：阶段 1–12 个，每个天数 1–999；`mix` 五个 key 齐、各 ≥ 0、合计 > 0；条数 1–2000；`expiresAt` 晚于 `startsAt`。不合格 400 `BAD_REQUEST`，什么都不写。
+- 防重：`(source, orderNo)` 唯一。对**原始请求体**（键排序后）算哈希：同单号同内容返回第一次的结果、不重复排任务，`replay: true`；同单号不同内容（介绍改了也算）409 `OPS_PLAN_ORDER_CONFLICT`。
+- 同一 uid 已有在用的方案（生效中或挂起，且没到期）时，另一个订单号 409 `OPS_PLAN_ALREADY_ACTIVE`。续费、换方案第三段再定。
+- 返回 `OpsPlanGrantView`，其中 `status`：200 `applied`（已落到用户身上并排好任务）；202 `pending`（用户还没有军师账号，已挂起）；200 `revoked`（这笔先被撤销过，见 3.2）。
+- 用户还没进过军师：照代售套餐，存挂起，他第一次带账号中心令牌进军师（`attachIdentityUser`）或网页拉 `/api/studio-web/status` 时领取，领取时排任务。注销了的军师账号 422 `USER_DELETED`；账号中心停用的 uid 422 `IDENTITY_ACCOUNT_DISABLED`。
 - 落地时**不改军师套餐**：运营方案和军师套餐是两件事（第 9 节第 7 条）。
 
 ### 3.2 撤销
 
-`POST /api/s2s/ops-plan-grants/revoke`，`{ source, grantNo, reason? }`，同一机器令牌。
+`POST /api/s2s/ops-plan-openings/revoke`，`{ source, orderNo, openingId?, identityUid?, reason?, revokedAt? }`，同一机器令牌，返回 200 `status:'revoked'`。
 
-- 已落地的：状态改 `revoked`，**删掉这笔开通排的、还没做完、日期晚于今天（北京时间）的任务**；今天及以前的、已经做完的都不动。以后不再为它排任何任务。
-- 挂起的：改 `revoked`，领取时跳过，永远不排。
-- 撤销先于开通到达（编号没见过）：记一条只有编号的 `revoked` 占位；之后开通通知到了，补上内容、状态保持 `revoked`、不排任务，返回 200 带 `status:'revoked'`。
+- 已落地的：**删掉这笔开通排的、还没做完、日期晚于今天（北京时间）的任务**；今天及以前的、已经做完的都不动。以后不再为它排任何任务。
+- 挂起的：改为撤销，领取时跳过，永远不排。
+- 撤销先于开通到达（单号没见过）：记一条撤销占位；之后开通通知到了，补上内容、状态保持撤销、不排任务，返回 200 `status:'revoked'`。
 - 重复撤销返回同一结果。
 
 ### 3.3 查询（对账）
 
-`GET /api/s2s/ops-plan-grants/:source/:grantNo` → `OpsPlanGrantView`，没有 404 `GRANT_NOT_FOUND`。
+`GET /api/s2s/ops-plan-openings/:source/:orderNo` → `OpsPlanGrantView`，没有 404 `OPS_PLAN_NOT_FOUND`。
 
 ```ts
 interface OpsPlanGrantView {
-  grantId: string; source: 'studio'; grantNo: string; identityUid: string;
-  planId: string; planVersion: number; planName: string;
-  status: 'pending' | 'active' | 'revoked';
-  startAt: string; endAt: string; contentCount: number;
-  scheduledCount: number;      // 排进去的任务条数（= contentCount；撤销后是删剩的）
+  grantId: string; source: 'studio'; orderNo: string; openingId: string; identityUid: string;
+  planId: string; versionId: string; planVersion: number; planName: string;
+  status: 'applied' | 'pending' | 'revoked';
+  startAt: string | null; endAt: string | null; contentCount: number;
+  scheduledCount: number;      // 排进去的任务条数（= 方案条数；撤销后是删剩的）
   createdAt: string; appliedAt: string | null; revokedAt: string | null;
+  replay?: boolean;            // 只在开通接口的返回里
 }
 ```
 
@@ -229,7 +226,7 @@ interface OpsPlanRankResult { ranking: OpsPlanRankItem[]; recommendedPlanId: str
 
 | 表 | 改动 |
 |---|---|
-| 新表 `ops_plan_grant` | `id`、`source`、`grantNo`、`identityUid`、`planId`、`planVersion`、`planName`、`startAt`、`endAt`、`contentCount`、`revisionsPerItem`、`snapshotJson`、`requestHash`、`status`（pending / active / revoked）、`userId?`、`tenantId?`、`casefileId?`、`scheduledCount`、`revokeReason?`、`appliedAt?`、`revokedAt?`、`createdAt`、`updatedAt`；`@@unique([source, grantNo])`、`@@index([identityUid, status])`、`@@index([userId, status])` |
+| 新表 `ops_plan_grant` | `id`、`source`、`orderNo`、`openingId`、`identityUid`、`planId`、`planKind`、`versionId`、`planVersion`、`amount?`、`settingsJson?`、`planName`、`startAt`、`endAt`、`contentCount`、`revisionsPerItem`、`snapshotJson`、`requestHash`、`status`（pending / active / revoked）、`userId?`、`tenantId?`、`casefileId?`、`scheduledCount`、`revokeReason?`、`appliedAt?`、`revokedAt?`、`createdAt`、`updatedAt`；`@@unique([source, orderNo])`、`@@index([identityUid, status])`、`@@index([userId, status])` |
 | `casefile_order` | 加 `opsGrantId String?`、`contentType String?`、`stageIndex Int?`，`@@index([opsGrantId])` |
 | `user_journey` | 加 `opsDiagnosisJson Json?` |
 
@@ -244,14 +241,15 @@ interface OpsPlanRankResult { ranking: OpsPlanRankItem[]; recommendedPlanId: str
 | `AI_UNAVAILABLE` | 503 | 没接模型或调用失败 |
 | `DIAGNOSIS_INVALID` | 502 | 模型两轮都没给出合格结果 |
 | `BAD_REQUEST` | 400 | 开通通知 / 撤销字段不合法 |
-| `GRANT_ORDER_CONFLICT` | 409 | 同一开通编号内容不同 |
-| `GRANT_NOT_FOUND` | 404 | 查询没有这笔 |
+| `OPS_PLAN_ORDER_CONFLICT` | 409 | 同一订单号内容不同 |
+| `OPS_PLAN_ALREADY_ACTIVE` | 409 | 这个 uid 已有在用的方案 |
+| `OPS_PLAN_NOT_FOUND` | 404 | 对账查询没有这笔 |
 | `USER_DELETED` / `IDENTITY_ACCOUNT_DISABLED` | 422 | 同代售套餐 |
 | `OPS_PLAN_GRANT_NOT_FOUND` | 404 | 用户读别人的或不存在的开通 |
 
 ## 9. 画板对不上、没画、我定的（统筹事后看）
 
-1. **开通通知的字段名先按声量AI 第 12.3 节写**：第 13 节还没出来。等声量AI 后端会话发来后逐个对齐 key，改动只在 `services/opsPlanGrant.ts` 的请求校验里。
+1. **开通通知照声量AI §13.3**：路径、字段、返回码都用他们的；军师加的只有对账查询接口和撤销先到时开通回 200 `revoked`。`settings`（提醒时间、四个权限开关）原样存在开通记录里，第二段不用。
 2. **方案目录由网页带**（统筹给的第二种做法）：军师调声量AI 没有合适的服务间通道（第 2.5 节）。价格、条数不信客户端，诊断结果里不出现价格。
 3. **「按行业一般情况」是我拟的叫法**：画板每条发现都有「依据企业资料」，没画没依据的情况。前端照 `basis.kind='general'` 显示这几个字。
 4. **爆款雷达的依据做不了**：画板第三条发现「在爆款雷达搜索『滨江 美甲』」和「查看来源」靠声量AI 的爆款雷达，军师拿不到。第二段的依据只有企业资料、资料库、对话三类；雷达等声量AI 有服务间接口再加一类 `radar`。

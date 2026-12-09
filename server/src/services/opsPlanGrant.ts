@@ -1,5 +1,5 @@
 // 运营方案开通（声量AI 付款成功 → 服务间通知军师），第二段。做法照代售套餐 services/externalPlanGrant.ts：
-// 同一机器令牌；(source, grantNo) 防重，同编号不同内容 409；用户还没进过军师就挂起，第一次进来时领取。
+// 同一机器令牌；(source, orderNo) 防重，同编号不同内容 409；用户还没进过军师就挂起，第一次进来时领取。
 // 落地 = 把开通时锁定的方案版本快照按代码规则排成每天的任务，写进现有案卷（Casefile / CasefileOrder）。
 // 撤销（退款）：不再排、删掉没做完的未来任务，今天及以前的、做完的不动。
 // 不改军师套餐：运营方案和军师套餐是两件事。契约 docs/OPS_PLAN_SEGMENT2_CONTRACT.md §3–§5。
@@ -60,23 +60,38 @@ const snapshotSchema = z.object({
   rules: z.array(z.object({ text: z.string().max(200), scope: z.string().max(32), source: z.string().max(40) })).max(50).default([]),
 });
 
+const idStr = z.string().trim().regex(/^[A-Za-z0-9_.:-]{1,64}$/, '只能是 1-64 位字母、数字或 _ . : -');
+const PERMISSION = z.enum(['auto', 'confirm', 'off']);
+
+/** 声量AI ops-plan-system-design.md §13.3 的开通请求体。content 里价格、介绍、案例照收不存。 */
 export const opsGrantRequestSchema = z.object({
   source: z.enum(OPS_GRANT_SOURCES),
-  grantNo: z.string().trim().regex(/^[A-Za-z0-9_.:-]{1,64}$/, 'grantNo 只能是 1-64 位字母、数字或 _ . : -'),
+  orderNo: idStr,
+  openingId: z.string().trim().max(64).default(''),
   identityUid: z.string().trim().min(1).max(128),
   planId: z.string().trim().min(1).max(64),
-  planVersion: num.int().min(1).max(100_000),
-  startAt: z.string().datetime({ offset: true }),
-  endAt: z.string().datetime({ offset: true }),
-  contentCount: num.int().min(1).max(2000),
-  revisionsPerItem: num.int().min(0).max(99),
-  snapshot: snapshotSchema,
-}).refine((r) => new Date(r.endAt) > new Date(r.startAt), 'endAt 要晚于 startAt');
+  planKind: z.enum(['official', 'creator']).optional(),
+  versionId: z.string().trim().max(64).default(''),
+  versionNumber: num.int().min(1).max(100_000),
+  planName: z.string().trim().min(1).max(60),
+  startsAt: z.string().datetime({ offset: true }),
+  expiresAt: z.string().datetime({ offset: true }),
+  quota: z.object({ contentCount: num.int().min(1).max(2000), revisionsPerItem: num.int().min(0).max(99) }),
+  settings: z.object({
+    reminderTime: z.string().regex(/^\d{2}:\d{2}$/).nullish(),
+    permissions: z.record(z.string().max(40), PERMISSION).default({}),
+  }).nullish(),
+  amount: num.int().min(0).nullish(),
+  content: snapshotSchema,
+}).refine((r) => new Date(r.expiresAt) > new Date(r.startsAt), 'expiresAt 要晚于 startsAt');
 
 export const opsRevokeSchema = z.object({
   source: z.enum(OPS_GRANT_SOURCES),
-  grantNo: z.string().trim().regex(/^[A-Za-z0-9_.:-]{1,64}$/),
+  orderNo: idStr,
+  openingId: z.string().trim().max(64).nullish(),
+  identityUid: z.string().trim().max(128).nullish(),
   reason: z.string().trim().max(200).nullish(),
+  revokedAt: z.string().datetime({ offset: true }).nullish(),
 });
 
 type GrantInput = z.infer<typeof opsGrantRequestSchema>;
@@ -87,17 +102,19 @@ function canonical(v: unknown): unknown {
   if (v && typeof v === 'object') return Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, canonical((v as Record<string, unknown>)[k])]));
   return v;
 }
-export function opsGrantHash(input: GrantInput): string {
-  return createHash('sha256').update(JSON.stringify(canonical(input))).digest('hex');
+/** 对原始请求体算（不是解析后的）：声量AI 重发同一份请求体，介绍、案例改了也算内容不同。 */
+export function opsGrantHash(rawBody: unknown): string {
+  return createHash('sha256').update(JSON.stringify(canonical(rawBody))).digest('hex');
 }
 
 // —— 视图 ——
 
 export function opsGrantView(row: OpsPlanGrant): OpsPlanGrantView {
   return {
-    grantId: row.id, source: row.source as 'studio', grantNo: row.grantNo, identityUid: row.identityUid,
+    grantId: row.id, source: row.source as 'studio', orderNo: row.orderNo, identityUid: row.identityUid,
     planId: row.planId, planVersion: row.planVersion, planName: row.planName,
-    status: row.status as OpsPlanGrantView['status'],
+    status: row.status === 'active' ? 'applied' : row.status as OpsPlanGrantView['status'],
+    openingId: row.openingId, versionId: row.versionId,
     startAt: row.startAt?.toISOString() ?? null, endAt: row.endAt?.toISOString() ?? null,
     contentCount: row.contentCount, scheduledCount: row.scheduledCount,
     createdAt: row.createdAt.toISOString(), appliedAt: row.appliedAt?.toISOString() ?? null, revokedAt: row.revokedAt?.toISOString() ?? null,
@@ -130,7 +147,7 @@ async function applyInTx(tx: Prisma.TransactionClient, grant: OpsPlanGrant, user
   await tx.auditLog.create({
     data: {
       tenantId: user.tenantId, userId: user.id, action: 'external.opsplan.grant',
-      payloadJson: { source: grant.source, grantNo: grant.grantNo, grantId: grant.id, planId: grant.planId, planVersion: grant.planVersion, scheduled: tasks.length },
+      payloadJson: { source: grant.source, orderNo: grant.orderNo, grantId: grant.id, planId: grant.planId, planVersion: grant.planVersion, scheduled: tasks.length },
     },
   });
   return tx.opsPlanGrant.update({
@@ -143,30 +160,33 @@ async function liveUserByUid(tx: Prisma.TransactionClient, uid: string) {
   return tx.user.findUnique({ where: { identityUid: uid }, select: { id: true, tenantId: true, deletedAt: true } });
 }
 
-const lockGrant = (tx: Prisma.TransactionClient, source: string, grantNo: string) =>
-  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsgrant:${source}:${grantNo}`}))`;
+const lockGrant = (tx: Prisma.TransactionClient, source: string, orderNo: string) =>
+  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsgrant:${source}:${orderNo}`}))`;
 
 function isUniqueConflict(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 }
 
 /** 开通（或重放）。row.status：active 200 / pending 202 / revoked 200（撤销先到）。 */
-export async function createOrReplayOpsGrant(input: GrantInput): Promise<{ row: OpsPlanGrant; replay: boolean }> {
-  const requestHash = opsGrantHash(input);
+export async function createOrReplayOpsGrant(input: GrantInput, rawBody: unknown): Promise<{ row: OpsPlanGrant; replay: boolean }> {
+  const requestHash = opsGrantHash(rawBody);
   const fields = {
-    identityUid: input.identityUid, planId: input.planId, planVersion: input.planVersion, planName: input.snapshot.name,
-    startAt: new Date(input.startAt), endAt: new Date(input.endAt), contentCount: input.contentCount,
-    revisionsPerItem: input.revisionsPerItem, snapshotJson: input.snapshot as unknown as Prisma.InputJsonValue, requestHash,
+    identityUid: input.identityUid, openingId: input.openingId, planId: input.planId, planKind: input.planKind ?? '',
+    versionId: input.versionId, planVersion: input.versionNumber, planName: input.planName,
+    startAt: new Date(input.startsAt), endAt: new Date(input.expiresAt), contentCount: input.quota.contentCount,
+    revisionsPerItem: input.quota.revisionsPerItem, snapshotJson: input.content as unknown as Prisma.InputJsonValue,
+    settingsJson: (input.settings ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
+    amount: input.amount ?? null, requestHash,
   };
   const run = () => prisma.$transaction(async (tx) => {
-    await lockGrant(tx, input.source, input.grantNo);
-    const existing = await tx.opsPlanGrant.findUnique({ where: { source_grantNo: { source: input.source, grantNo: input.grantNo } } });
+    await lockGrant(tx, input.source, input.orderNo);
+    const existing = await tx.opsPlanGrant.findUnique({ where: { source_orderNo: { source: input.source, orderNo: input.orderNo } } });
     // 撤销先到留下的占位：补上内容，保持撤销，不排任务。
     if (existing && !existing.requestHash) {
       return { row: await tx.opsPlanGrant.update({ where: { id: existing.id }, data: fields }), replay: true };
     }
     if (existing && existing.requestHash !== requestHash) {
-      throw new PlanGrantError('同一开通编号已用不同内容通知过', 409, 'GRANT_ORDER_CONFLICT');
+      throw new PlanGrantError('同一订单号已用不同内容通知过', 409, 'OPS_PLAN_ORDER_CONFLICT');
     }
     await lockIdentityUid(tx, input.identityUid);
     const subject = await tx.identitySubject.findUnique({ where: { uid: input.identityUid } });
@@ -178,7 +198,13 @@ export async function createOrReplayOpsGrant(input: GrantInput): Promise<{ row: 
     }
     const user = await liveUserByUid(tx, input.identityUid);
     if (user?.deletedAt) throw new PlanGrantError('该用户已注销军师账号', 422, 'USER_DELETED');
-    const row = await tx.opsPlanGrant.create({ data: { source: input.source, grantNo: input.grantNo, status: 'pending', ...fields } });
+    // 同一 uid 只能有一份在用的方案（生效中或挂起，且没到期）：续费 / 换方案第三段再定。
+    const busy = await tx.opsPlanGrant.findFirst({
+      where: { identityUid: input.identityUid, status: { in: ['active', 'pending'] }, endAt: { gt: now() } },
+      select: { orderNo: true },
+    });
+    if (busy) throw new PlanGrantError(`这个账号已有在用的运营方案（订单 ${busy.orderNo}）`, 409, 'OPS_PLAN_ALREADY_ACTIVE');
+    const row = await tx.opsPlanGrant.create({ data: { source: input.source, orderNo: input.orderNo, status: 'pending', ...fields } });
     return { row: user ? await applyInTx(tx, row, user) : row, replay: false };
   });
   try {
@@ -192,12 +218,12 @@ export async function createOrReplayOpsGrant(input: GrantInput): Promise<{ row: 
 /** 撤销（退款）。没见过的编号记占位；重复撤销原样返回。 */
 export async function revokeOpsGrant(input: z.infer<typeof opsRevokeSchema>): Promise<OpsPlanGrant> {
   const run = () => prisma.$transaction(async (tx) => {
-    await lockGrant(tx, input.source, input.grantNo);
-    const existing = await tx.opsPlanGrant.findUnique({ where: { source_grantNo: { source: input.source, grantNo: input.grantNo } } });
+    await lockGrant(tx, input.source, input.orderNo);
+    const existing = await tx.opsPlanGrant.findUnique({ where: { source_orderNo: { source: input.source, orderNo: input.orderNo } } });
     const at = now();
     if (!existing) {
       return tx.opsPlanGrant.create({
-        data: { source: input.source, grantNo: input.grantNo, identityUid: '', status: 'revoked', revokedAt: at, revokeReason: input.reason ?? null },
+        data: { source: input.source, orderNo: input.orderNo, openingId: input.openingId ?? '', identityUid: input.identityUid ?? '', status: 'revoked', revokedAt: at, revokeReason: input.reason ?? null },
       });
     }
     if (existing.status === 'revoked') return existing;
@@ -210,7 +236,7 @@ export async function revokeOpsGrant(input: z.infer<typeof opsRevokeSchema>): Pr
         await tx.auditLog.create({
           data: {
             tenantId: existing.tenantId, userId: existing.userId, action: 'external.opsplan.revoke',
-            payloadJson: { source: existing.source, grantNo: existing.grantNo, grantId: existing.id, kept: remaining, reason: input.reason ?? null },
+            payloadJson: { source: existing.source, orderNo: existing.orderNo, grantId: existing.id, kept: remaining, reason: input.reason ?? null },
           },
         });
       }
@@ -228,8 +254,8 @@ export async function revokeOpsGrant(input: z.infer<typeof opsRevokeSchema>): Pr
   }
 }
 
-export async function findOpsGrant(source: string, grantNo: string) {
-  return prisma.opsPlanGrant.findUnique({ where: { source_grantNo: { source, grantNo } } });
+export async function findOpsGrant(source: string, orderNo: string) {
+  return prisma.opsPlanGrant.findUnique({ where: { source_orderNo: { source, orderNo } } });
 }
 
 export async function hasPendingOpsGrant(uid: string): Promise<boolean> {
@@ -238,11 +264,11 @@ export async function hasPendingOpsGrant(uid: string): Promise<boolean> {
 
 /** 领取挂在 uid 上的开通（首登建档 / 网页拉状态时）。返回本次落地的笔数。调用方吞错。 */
 export async function claimPendingOpsGrants(uid: string): Promise<number> {
-  const pending = await prisma.opsPlanGrant.findMany({ where: { identityUid: uid, status: 'pending' }, orderBy: { createdAt: 'asc' }, select: { id: true, source: true, grantNo: true } });
+  const pending = await prisma.opsPlanGrant.findMany({ where: { identityUid: uid, status: 'pending' }, orderBy: { createdAt: 'asc' }, select: { id: true, source: true, orderNo: true } });
   let applied = 0;
   for (const p of pending) {
     const row = await prisma.$transaction(async (tx) => {
-      await lockGrant(tx, p.source, p.grantNo);
+      await lockGrant(tx, p.source, p.orderNo);
       await lockIdentityUid(tx, uid);
       const grant = await tx.opsPlanGrant.findUnique({ where: { id: p.id } });
       if (!grant || grant.status !== 'pending') return null;

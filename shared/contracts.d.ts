@@ -4227,27 +4227,45 @@ export interface OpsPlanVersionSnapshot {
   }[];
   rules: { text: string; scope: string; source: string }[];
 }
-/** 声量AI → 军师 POST /api/s2s/ops-plan-grants。 */
+/** 声量AI → 军师 POST /api/s2s/ops-plan-openings（声量AI ops-plan-system-design.md §13.3）。 */
 export interface OpsPlanGrantRequest {
   source: 'studio';
-  grantNo: string;
+  /** 防重键之一（source + orderNo）。 */
+  orderNo: string;
+  openingId: string;
   identityUid: string;
   planId: string;
-  planVersion: number;
-  startAt: string;
-  endAt: string;
-  contentCount: number;
-  revisionsPerItem: number;
-  snapshot: OpsPlanVersionSnapshot;
+  planKind: 'official' | 'creator';
+  versionId: string;
+  versionNumber: number;
+  planName: string;
+  startsAt: string;
+  expiresAt: string;
+  quota: { contentCount: number; revisionsPerItem: number };
+  settings?: { reminderTime?: string | null; permissions?: Record<string, 'auto' | 'confirm' | 'off'> } | null;
+  /** 实付（分），只留档。 */
+  amount?: number | null;
+  /** 这个版本的完整内容（声量AI OpsPlanContent）；军师只存阶段、规则等，价格、介绍、案例不存。 */
+  content: OpsPlanVersionSnapshot & { priceCents?: number; contentCount?: number; revisionsPerItem?: number; intro?: string; cases?: unknown[] };
 }
-export interface OpsPlanGrantRevokeRequest { source: 'studio'; grantNo: string; reason?: string | null; }
-export type OpsPlanGrantStatus = 'pending' | 'active' | 'revoked';
+export interface OpsPlanGrantRevokeRequest {
+  source: 'studio';
+  orderNo: string;
+  openingId?: string | null;
+  identityUid?: string | null;
+  reason?: string | null;
+  revokedAt?: string | null;
+}
+/** applied = 已落到用户身上并排好任务。 */
+export type OpsPlanGrantStatus = 'applied' | 'pending' | 'revoked';
 export interface OpsPlanGrantView {
   grantId: string;
   source: 'studio';
-  grantNo: string;
+  orderNo: string;
+  openingId: string;
   identityUid: string;
   planId: string;
+  versionId: string;
   planVersion: number;
   planName: string;
   status: OpsPlanGrantStatus;
@@ -4258,6 +4276,8 @@ export interface OpsPlanGrantView {
   createdAt: string;
   appliedAt: string | null;
   revokedAt: string | null;
+  /** 只在开通接口的返回里：这次是重放。 */
+  replay?: boolean;
 }
 
 export interface OpsPlanGrantSummary {

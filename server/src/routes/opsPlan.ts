@@ -31,19 +31,19 @@ const userOf = (req: FastifyRequest) => resolveUser(req.headers['x-user-id'] as 
 export async function opsPlanRoutes(app: FastifyInstance) {
   // —— 服务间：声量AI 开通 / 撤销 / 对账 ——
 
-  app.post('/s2s/ops-plan-grants', async (req, reply) => {
+  app.post('/s2s/ops-plan-openings', async (req, reply) => {
     try {
       await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
       await requireOn(503);
       const parsed = opsGrantRequestSchema.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数不合法', code: 'BAD_REQUEST' });
-      const { row, replay } = await createOrReplayOpsGrant(parsed.data);
+      const { row, replay } = await createOrReplayOpsGrant(parsed.data, req.body);
       const view = { ...opsGrantView(row), replay };
       return row.status === 'pending' ? reply.code(202).send(view) : view;
     } catch (error) { return fail(reply, error); }
   });
 
-  app.post('/s2s/ops-plan-grants/revoke', async (req, reply) => {
+  app.post('/s2s/ops-plan-openings/revoke', async (req, reply) => {
     try {
       await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
       await requireOn(503);
@@ -53,12 +53,12 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     } catch (error) { return fail(reply, error); }
   });
 
-  app.get<{ Params: { source: string; grantNo: string } }>('/s2s/ops-plan-grants/:source/:grantNo', async (req, reply) => {
+  app.get<{ Params: { source: string; orderNo: string } }>('/s2s/ops-plan-openings/:source/:orderNo', async (req, reply) => {
     try {
       await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
       await requireOn(503);
-      const row = await findOpsGrant(req.params.source, req.params.grantNo);
-      if (!row) return reply.code(404).send({ error: '没有这笔开通', code: 'GRANT_NOT_FOUND' });
+      const row = await findOpsGrant(req.params.source, req.params.orderNo);
+      if (!row) return reply.code(404).send({ error: '没有这笔开通', code: 'OPS_PLAN_NOT_FOUND' });
       return opsGrantView(row);
     } catch (error) { return fail(reply, error); }
   });

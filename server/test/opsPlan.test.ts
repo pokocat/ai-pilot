@@ -67,12 +67,20 @@ let seq = 0;
 function grantBody(over: Record<string, unknown> = {}) {
   const start = new Date();
   return {
-    source: 'studio', grantNo: `OG${Date.now()}${++seq}`, identityUid: `uid-${seq}-${Date.now()}`, planId: 'official-90d', planVersion: 3,
-    startAt: start.toISOString(), endAt: new Date(start.getTime() + 90 * 86_400_000).toISOString(),
-    contentCount: 78, revisionsPerItem: 2, snapshot: OFFICIAL_90, ...over,
+    source: 'studio', orderNo: `ro-${Date.now()}${++seq}`, openingId: `opo_${seq}`, identityUid: `uid-${seq}-${Date.now()}`,
+    planId: 'official-90d', planKind: 'official', versionId: `opv_${seq}`, versionNumber: 3, planName: '官方 90 天增长方案',
+    ...window90(start),
+    quota: { contentCount: 78, revisionsPerItem: 2 },
+    settings: { reminderTime: '08:30', permissions: { produce_scripts: 'auto', reply_comments: 'auto', suggest_campaigns: 'auto', adjust_plan: 'confirm' } },
+    amount: 299900,
+    content: { ...OFFICIAL_90, priceCents: 299900, contentCount: 78, revisionsPerItem: 2, intro: '三个阶段', cases: [] },
+    ...over,
   };
 }
-const postGrant = (body: unknown) => call('POST', '/api/s2s/ops-plan-grants', { bearer: machineToken(), body });
+function window90(start: Date) {
+  return { startsAt: start.toISOString(), expiresAt: new Date(start.getTime() + 90 * 86_400_000).toISOString() };
+}
+const postGrant = (body: unknown) => call('POST', '/api/s2s/ops-plan-openings', { bearer: machineToken(), body });
 
 before(async () => {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -185,25 +193,36 @@ describe('开通通知', () => {
     const body = grantBody({ identityUid: uid });
     const a = await postGrant(body);
     assert.equal(a.status, 200, JSON.stringify(a.body));
-    assert.equal(a.body.status, 'active');
+    assert.equal(a.body.status, 'applied');
     assert.equal(a.body.scheduledCount, 78);
     // 字段顺序不同、内容相同：照样认作同一笔。
     const reordered = Object.fromEntries(Object.entries(body).reverse());
     const b = await postGrant(reordered);
     assert.equal(b.status, 200);
+    assert.equal(b.body.status, 'applied');
     assert.equal(b.body.replay, true);
     assert.equal(b.body.grantId, a.body.grantId);
     assert.equal(await prisma.casefileOrder.count({ where: { userId: user.id } }), 78);
-    // 同编号不同内容 → 409，不多排。
-    const c = await postGrant({ ...body, contentCount: 26 });
-    assert.equal(c.status, 409);
-    assert.equal(c.body.code, 'GRANT_ORDER_CONFLICT');
+    // 同单号不同内容（条数、介绍都算）→ 409，不多排。
+    for (const changed of [{ ...body, quota: { contentCount: 26, revisionsPerItem: 2 } }, { ...body, content: { ...body.content, intro: '改了' } }]) {
+      const c = await postGrant(changed);
+      assert.equal(c.status, 409);
+      assert.equal(c.body.code, 'OPS_PLAN_ORDER_CONFLICT');
+    }
+    // 同一 uid 已有在用的方案，另一笔订单 → 409 OPS_PLAN_ALREADY_ACTIVE。
+    const other = await postGrant(grantBody({ identityUid: uid }));
+    assert.equal(other.status, 409);
+    assert.equal(other.body.code, 'OPS_PLAN_ALREADY_ACTIVE');
+    assert.equal(await prisma.casefileOrder.count({ where: { userId: user.id } }), 78);
     // 并发两次同一通知：仍只排一次。
-    const body2 = grantBody({ identityUid: uid });
+    const uid2 = `uid-dup2-${Date.now()}`;
+    const user2 = await linkedUser(uid2);
+    const body2 = grantBody({ identityUid: uid2 });
     const both = await Promise.all([postGrant(body2), postGrant(body2)]);
     assert.deepEqual(both.map((x) => x.status).sort(), [200, 200]);
-    assert.equal(await prisma.casefileOrder.count({ where: { userId: user.id } }), 156);
-    // 案卷：用户没有进行中的案卷 → 按方案建一份，来源标「运营方案」；第二笔挂同一份。
+    assert.equal(await prisma.casefileOrder.count({ where: { userId: user2.id } }), 78);
+    assert.equal((await prisma.opsPlanGrant.findFirstOrThrow({ where: { orderNo: body.orderNo } })).settingsJson !== null, true);
+    // 案卷：用户没有进行中的案卷 → 按方案建一份，来源标「运营方案」。
     const cfs = await prisma.casefile.findMany({ where: { userId: user.id } });
     assert.equal(cfs.length, 1);
     assert.equal(cfs[0].sourceAgent, '运营方案');
@@ -219,12 +238,12 @@ describe('开通通知', () => {
     assert.equal(r.status, 202, JSON.stringify(r.body));
     assert.equal(r.body.status, 'pending');
     const user = await linkedUser(uid);
-    const row = await prisma.opsPlanGrant.findFirstOrThrow({ where: { grantNo: r.body.grantNo } });
-    assert.equal(row.status, 'active');
+    const row = await prisma.opsPlanGrant.findFirstOrThrow({ where: { orderNo: r.body.orderNo } });
+    assert.equal(row.status, 'active'); // 库内状态；接口回 applied
     assert.equal(row.userId, user.id);
     assert.equal(await prisma.casefileOrder.count({ where: { opsGrantId: row.id } }), 78);
-    const again = await postGrant(grantBody({ identityUid: uid, grantNo: r.body.grantNo }));
-    // 同编号内容不同（startAt 变了）→ 冲突，不会重排。
+    const again = await postGrant(grantBody({ identityUid: uid, orderNo: r.body.orderNo }));
+    // 同单号内容不同（startsAt 变了）→ 冲突，不会重排。
     assert.equal(again.status, 409);
   });
 
@@ -233,7 +252,7 @@ describe('开通通知', () => {
     const user = await linkedUser(uid);
     // 开始于 20 天前：前面若干条已经过去。
     const start = new Date(Date.now() - 20 * 86_400_000);
-    const body = grantBody({ identityUid: uid, startAt: start.toISOString(), endAt: new Date(start.getTime() + 90 * 86_400_000).toISOString() });
+    const body = grantBody({ identityUid: uid, ...window90(start) });
     const a = await postGrant(body);
     assert.equal(a.status, 200);
     const today = dateKey();
@@ -242,7 +261,7 @@ describe('开通通知', () => {
     const future = all.filter((o) => o.date > today);
     assert.ok(past.length > 0 && future.length > 0);
     await prisma.casefileOrder.update({ where: { id: future[0].id }, data: { done: true } });
-    const rv = await call('POST', '/api/s2s/ops-plan-grants/revoke', { bearer: machineToken(), body: { source: 'studio', grantNo: body.grantNo, reason: '退款' } });
+    const rv = await call('POST', '/api/s2s/ops-plan-openings/revoke', { bearer: machineToken(), body: { source: 'studio', orderNo: body.orderNo, reason: '退款' } });
     assert.equal(rv.status, 200, JSON.stringify(rv.body));
     assert.equal(rv.body.status, 'revoked');
     const left = await prisma.casefileOrder.findMany({ where: { opsGrantId: a.body.grantId } });
@@ -252,7 +271,7 @@ describe('开通通知', () => {
     const replay = await postGrant(body);
     assert.equal(replay.status, 200);
     assert.equal(replay.body.status, 'revoked');
-    const rv2 = await call('POST', '/api/s2s/ops-plan-grants/revoke', { bearer: machineToken(), body: { source: 'studio', grantNo: body.grantNo } });
+    const rv2 = await call('POST', '/api/s2s/ops-plan-openings/revoke', { bearer: machineToken(), body: { source: 'studio', orderNo: body.orderNo } });
     assert.equal(rv2.body.status, 'revoked');
     assert.equal(await prisma.casefileOrder.count({ where: { opsGrantId: a.body.grantId } }), left.length);
     // 今天页不再有生效中的开通。
@@ -265,7 +284,7 @@ describe('开通通知', () => {
   test('撤销先到、挂起单被撤销：之后都不排任务', async () => {
     const uid = `uid-early-${Date.now()}`;
     const body = grantBody({ identityUid: uid });
-    const rv = await call('POST', '/api/s2s/ops-plan-grants/revoke', { bearer: machineToken(), body: { source: 'studio', grantNo: body.grantNo } });
+    const rv = await call('POST', '/api/s2s/ops-plan-openings/revoke', { bearer: machineToken(), body: { source: 'studio', orderNo: body.orderNo } });
     assert.equal(rv.status, 200);
     const g = await postGrant(body);
     assert.equal(g.status, 200);
@@ -273,7 +292,7 @@ describe('开通通知', () => {
     // 挂起 → 撤销 → 用户进来：不领取。
     const body2 = grantBody({ identityUid: uid });
     assert.equal((await postGrant(body2)).status, 202);
-    await call('POST', '/api/s2s/ops-plan-grants/revoke', { bearer: machineToken(), body: { source: 'studio', grantNo: body2.grantNo } });
+    await call('POST', '/api/s2s/ops-plan-openings/revoke', { bearer: machineToken(), body: { source: 'studio', orderNo: body2.orderNo } });
     const user = await linkedUser(uid);
     assert.equal(await prisma.casefileOrder.count({ where: { userId: user.id } }), 0);
   });
@@ -282,7 +301,7 @@ describe('开通通知', () => {
     const uid = `uid-view-${Date.now()}`;
     await linkedUser(uid);
     const start = new Date(Date.now() - 2 * 86_400_000);
-    const a = await postGrant(grantBody({ identityUid: uid, startAt: start.toISOString(), endAt: new Date(start.getTime() + 90 * 86_400_000).toISOString() }));
+    const a = await postGrant(grantBody({ identityUid: uid, ...window90(start) }));
     const cur = await call('GET', '/api/ops-plan/current', { bearer: userToken(uid) });
     assert.equal(cur.status, 200, JSON.stringify(cur.body));
     assert.equal(cur.body.grant.id, a.body.grantId);

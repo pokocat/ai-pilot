@@ -1139,15 +1139,20 @@ model PlanEntitlement {
 /// 用户还没有军师账号时先存 `pending`，在他第一次带账号中心令牌进军师建档/绑定时领取（claimPendingStudioGrants）。
 /// 不是运营目录：属于交易流水，进 resetBusinessData。退款暂不自动回收（status 不会变成 refunded），走线下。
 /// 运营方案开通（声量AI 付款成功后服务间通知，2026-12-09 第二段）。锁定开通时的方案版本快照，
-/// 声量AI 之后出新版不影响。防重 (source, grantNo)。见 docs/OPS_PLAN_SEGMENT2_CONTRACT.md §3。
+/// 声量AI 之后出新版不影响。防重 (source, orderNo)。见 docs/OPS_PLAN_SEGMENT2_CONTRACT.md §3。
 model OpsPlanGrant {
   id               String    @id @default(cuid())
   source           String // studio
-  grantNo          String
+  orderNo          String // 声量AI 订单号（防重键之一）
+  openingId        String    @default("") // 声量AI 开通记录 id
   identityUid      String
   planId           String    @default("")
-  planVersion      Int       @default(0)
+  planKind         String    @default("") // official | creator
+  versionId        String    @default("")
+  planVersion      Int       @default(0) // versionNumber
   planName         String    @default("")
+  amount           Int? // 实付（分），只留档
+  settingsJson     Json? // 提醒时间与四个权限开关（开通时的选择）
   startAt          DateTime?
   endAt            DateTime?
   contentCount     Int       @default(0)
@@ -1165,7 +1170,7 @@ model OpsPlanGrant {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  @@unique([source, grantNo])
+  @@unique([source, orderNo])
   @@index([identityUid, status])
   @@index([userId, status])
   @@map("ops_plan_grant")
