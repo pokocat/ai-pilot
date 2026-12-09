@@ -153,6 +153,34 @@ interface OpsTeamView {
 - `upcoming` 由计划推出来：要实拍的任务「素材上传后 · 易谋 · 交给 Agent 剪辑」、纯 AI 任务「前一天 20:00 · 易谋 · 交给 Agent 制作」、下一个提醒时间「诸葛 · 在微信发送当天安排」、本周六 20:00「诸葛 · 提醒你回填本周数据」、「回填后 · 诸葛 · 生成第 N 周复盘」。
 - 「发布由你操作。超出方案额度、要花积分的制作，始终需要你确认」是固定文字，前端照画板写。
 
+### 3.1 声量AI 改设置（SETTINGS，2026-12-09 统筹定方案 A）
+
+用户开通后在声量AI 改「每日提醒时间」和四个权限，声量AI 发整份设置过来。设置的真值在声量AI 开通记录上，带版本号 `settingsRevision`：开通通知里的 `settings` 是第 0 版（开通请求体不变），每改一次 +1。
+
+`POST /api/s2s/ops-plan-openings/settings`，机器令牌与 scope 同开通通知（`X-Request-Id` 照发，军师按版本号判重）：
+
+```json
+{ "source": "studio", "orderNo": "…", "openingId": "…", "identityUid": "…",
+  "settings": { "reminderTime": "21:00", "permissions": { "produce_scripts": "auto", "reply_comments": "confirm", "suggest_campaigns": "auto", "adjust_plan": "confirm" } },
+  "settingsRevision": 1, "updatedAt": "2026-12-09T13:00:00.000Z" }
+```
+
+| 情况 | 回 |
+|---|---|
+| 版本号比已存的大，收下（整份覆盖） | 200 `{ "status": "applied", "settingsRevision": 1 }` |
+| 同一版重发、内容一样 | 200 `applied`（幂等） |
+| 已有更新的一版（或同一版内容不同） | 200 `{ "status": "stale", "settingsRevision": <已存> }`，不改 |
+| 开通已撤销 | 200 `{ "status": "revoked" }` |
+| 没有这笔开通 | 404 `OPS_PLAN_NOT_FOUND` |
+| `openingId` / `identityUid` 和这笔开通对不上 | 409 `OPS_PLAN_ORDER_CONFLICT` |
+| 参数不合法（版本号 < 1、权限值不是 auto / confirm / off、时间不是 HH:MM） | 400 `BAD_REQUEST` |
+| 开关关着 | 503 `OPS_PLAN_DISABLED` |
+
+- 声量AI 把 `applied` / `stale` / `revoked` 都当送达；5xx / 连不上重试，4xx 当被拒等人工。开通还没送达前不发设置。
+- 生效：不追溯，已经提出、等你点的动作照旧；之后的动作（含下一次周复盘、回填后自动采纳）按新的走；`upcoming` 里的下一个提醒时间用新的。
+- 四个权限在军师参谋团页也能改（上面的 `PUT …/team/advisors/:key`），两边**哪边最后改的算哪边**：这一版里声量AI 改动了的权限（和上一版不同的），清掉军师页上对应权限项的改动；没动的权限，军师页的改动保留。军师页的改动不回传声量AI。
+- 存在 `ops_plan_grant.settingsJson`（整份）、`settingsRevision`、`settingsAt`。守卫 `test/opsPlanSegment5.test.ts`。
+
 ## 4. 记账与存储
 
 | 表 | 字段 |
@@ -160,7 +188,7 @@ interface OpsTeamView {
 | `ops_advisor_setting`（新） | `grantId, advisorKey, cadence, grantsJson`（只存改过的权限项）；`(grantId, advisorKey)` 唯一 |
 | `ops_upcoming_pause`（新） | `grantId, itemKey, createdAt`；`(grantId, itemKey)` 唯一，有行 = 暂停 |
 | `session` 加 | `opsGrantId`（有值 = 参谋团对话，一份开通一个） |
-| `ops_plan_grant` 加 | `chatDate, chatCount`（每天条数，真建了一轮才记） |
+| `ops_plan_grant` 加 | `chatDate, chatCount`（每天条数，真建了一轮才记）；`settingsRevision, settingsAt`（声量AI 改设置的版本号与收下时间，3.1） |
 | `generation_job.requestJson` | 加 `ops: { grantId, to, advisor, handoff }`（建单时冻结；用户消息的 `to` 从这里读） |
 | `message.contentJson`（回答） | 加 `ops: { advisor, to, handoff, relay, quote, tool, action }`（即 `ChatReply.ops`） |
 

@@ -19,6 +19,7 @@ import {
 } from '../src/services/opsChat.js';
 import { tickGenerationWorker } from '../src/services/generationWorker.js';
 import { confirmedOpsBiz } from '../src/services/opsBiz.js';
+import { advisorSettings, permOf } from '../src/services/opsTeam.js';
 import { bizMetricBlock } from '../src/services/bizMetric.js';
 import type { ChatReply } from '../../shared/contracts';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
@@ -372,6 +373,51 @@ describe('动作：按权限直接做 / 先问你', () => {
     void m3;
     const view = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat`, { token: ctx.token })).body;
     assert.equal(view.advisors.find((a: any) => a.key === 'bian').pending, 1);
+  });
+
+  test('声量AI 改设置（SETTINGS）：只收更大的版本号；同版重发算 applied；改到的权限盖掉军师页的改动；撤销后 revoked', async () => {
+    const ctx = await setup({ produce_scripts: 'auto', adjust_plan: 'confirm' });
+    const row = () => prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: ctx.g.grantId } });
+    const g0 = await row();
+    const S = '/api/s2s/ops-plan-openings/settings';
+    const body = (rev: number, permissions: Record<string, string>, reminderTime = '21:00') => ({
+      source: 'studio', orderNo: g0.orderNo, openingId: g0.openingId, identityUid: g0.identityUid,
+      settings: { reminderTime, permissions }, settingsRevision: rev, updatedAt: new Date().toISOString(),
+    });
+    // 军师参谋团页先把易谋的「写脚本」改成先问你、诸葛的「调整计划」改成直接做。
+    for (const [k, grants] of [['bian', { produce_scripts: 'confirm' }], ['jun', { adjust_plan: 'auto' }]] as const) {
+      assert.equal((await api('PUT', `/api/ops-plan/grants/${ctx.g.grantId}/team/advisors/${k}`, { token: ctx.token, body: { grants } })).status, 200);
+    }
+    // 声量AI 第 2 版先到：只改了 adjust_plan → 诸葛按声量AI 的，易谋保留军师页的改动。
+    const v2 = { produce_scripts: 'auto', reply_comments: 'auto', suggest_campaigns: 'auto', adjust_plan: 'confirm' };
+    let r = await s2s(S, body(2, { ...v2 }));
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(r.body, { status: 'applied', settingsRevision: 2 });
+    let st = await advisorSettings(await row());
+    assert.equal(permOf(st, 'jun', 'adjust_plan'), 'auto', 'adjust_plan 没变（confirm → confirm），军师页的改动保留');
+    assert.equal(permOf(st, 'bian', 'produce_scripts'), 'confirm');
+    // 同一版重发、内容一样：applied；第 1 版晚到：stale，不改。
+    assert.equal((await s2s(S, body(2, { ...v2 }))).body.status, 'applied');
+    assert.equal((await s2s(S, body(1, { ...v2, adjust_plan: 'auto' }))).body.status, 'stale');
+    assert.equal((await s2s(S, body(2, { ...v2, adjust_plan: 'auto' }))).body.status, 'stale');
+    // 第 3 版改了 produce_scripts：盖掉军师页的「先问你」。
+    r = await s2s(S, body(3, { ...v2, produce_scripts: 'confirm', adjust_plan: 'auto' }, '07:30'));
+    assert.equal(r.body.status, 'applied');
+    st = await advisorSettings(await row());
+    assert.equal(permOf(st, 'bian', 'produce_scripts'), 'confirm');
+    assert.equal(permOf(st, 'jun', 'adjust_plan'), 'auto');
+    const g3 = await row();
+    assert.equal(g3.settingsRevision, 3);
+    assert.equal((g3.settingsJson as any).reminderTime, '07:30');
+    const over = await prisma.opsAdvisorSetting.findMany({ where: { grantId: ctx.g.grantId } });
+    assert.ok(over.every((o) => !('produce_scripts' in ((o.grantsJson as object) ?? {})) && !('adjust_plan' in ((o.grantsJson as object) ?? {}))), JSON.stringify(over));
+    // 对不上的开通、没有的开通、坏参数。
+    assert.equal((await s2s(S, { ...body(4, v2), identityUid: 'someone-else' })).status, 409);
+    assert.equal((await s2s(S, { ...body(4, v2), orderNo: 'ro-none' })).status, 404);
+    assert.equal((await s2s(S, { ...body(4, v2), settingsRevision: 0 })).status, 400);
+    // 撤销后：revoked。
+    await s2s('/api/s2s/ops-plan-openings/revoke', { source: 'studio', orderNo: g0.orderNo });
+    assert.deepEqual((await s2s(S, body(5, v2))).body, { status: 'revoked', settingsRevision: 3 });
   });
 
   test('权限改成直接做：服务端直接换；记企业资料恒为直接做、记成待确认', async () => {

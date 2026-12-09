@@ -9,7 +9,7 @@ import { featureFlagPayload } from './featureFlag.js';
 import {
   OPS_ADVISORS, OPS_CADENCES, OPS_CORE_ADVISORS, OPS_PLUS_ADVISORS, isCoreAdvisor, type OpsCadence,
 } from '../data/opsAdvisors.js';
-import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
+import { OpsPlanError, grantTasks, lockOpsGrant, opsSettingsSchema, userGrant } from './opsPlanGrant.js';
 import { addDays, mondayOf, weekOf } from './opsSchedule.js';
 
 type Actor = { id: string; tenantId: string };
@@ -41,6 +41,50 @@ export async function advisorSettings(row: OpsPlanGrant): Promise<AdvisorSetting
 }
 
 export const permOf = (s: AdvisorSettings, advisor: string, key: string): Mode => s.get(advisor)?.grants[key] ?? 'confirm';
+
+// —— 声量AI 改设置通知（SETTINGS） ——
+
+const canon = (v: unknown): string => JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x)
+  ? Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : x));
+
+/**
+ * 收下声量AI 的整份设置（第五段契约 §3.1）。只收版本号比已存的大的；同一版重发且内容一样算 applied（幂等），其余旧版 stale；撤销了 revoked。
+ * 四个权限在军师参谋团页也能改：哪边最后改的算哪边——这次声量AI 改动了的权限，清掉军师页上对应的改动，没动的保留。
+ * 不追溯：已经提出、等确认的动作不改；之后的动作（含下一次周复盘）按新的走。
+ */
+export async function applyOpsSettings(input: z.infer<typeof opsSettingsSchema>): Promise<{ status: 'applied' | 'stale' | 'revoked'; settingsRevision: number }> {
+  return prisma.$transaction(async (tx) => {
+    await lockOpsGrant(tx, input.source, input.orderNo);
+    const row = await tx.opsPlanGrant.findUnique({ where: { source_orderNo: { source: input.source, orderNo: input.orderNo } } });
+    if (!row) throw new OpsPlanError('没有这笔开通', 404, 'OPS_PLAN_NOT_FOUND');
+    if (row.status === 'revoked') return { status: 'revoked' as const, settingsRevision: row.settingsRevision };
+    if ((input.openingId && row.openingId && input.openingId !== row.openingId) || (input.identityUid && input.identityUid !== row.identityUid)) {
+      throw new OpsPlanError('开通编号或用户和这笔开通对不上', 409, 'OPS_PLAN_ORDER_CONFLICT');
+    }
+    const next = { reminderTime: input.settings.reminderTime ?? null, permissions: input.settings.permissions };
+    if (input.settingsRevision <= row.settingsRevision) {
+      const same = input.settingsRevision === row.settingsRevision && canon(next) === canon(row.settingsJson);
+      return { status: same ? 'applied' as const : 'stale' as const, settingsRevision: row.settingsRevision };
+    }
+    const prev = ((row.settingsJson as { permissions?: Record<string, string> } | null)?.permissions) ?? {};
+    const changed = new Set(Object.keys({ ...prev, ...next.permissions }).filter((k) => prev[k] !== next.permissions[k]));
+    for (const k of OPS_CORE_ADVISORS) {
+      const keys = (OPS_ADVISORS[k].grants ?? []).filter((g) => g.openingKey && changed.has(g.openingKey)).map((g) => g.key);
+      if (!keys.length) continue;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsadvisor:${row.id}:${k}`}))`;
+      const cur = await tx.opsAdvisorSetting.findUnique({ where: { grantId_advisorKey: { grantId: row.id, advisorKey: k } } });
+      const over = { ...((cur?.grantsJson as Record<string, Mode> | null) ?? {}) };
+      if (!cur || !keys.some((g) => g in over)) continue;
+      for (const g of keys) delete over[g];
+      await tx.opsAdvisorSetting.update({ where: { id: cur.id }, data: { grantsJson: over as Prisma.InputJsonValue } });
+    }
+    await tx.opsPlanGrant.update({
+      where: { id: row.id },
+      data: { settingsJson: next as Prisma.InputJsonValue, settingsRevision: input.settingsRevision, settingsAt: now() },
+    });
+    return { status: 'applied' as const, settingsRevision: input.settingsRevision };
+  });
+}
 
 // —— 专项参谋（按次，扣费在声量AI；默认关） ——
 

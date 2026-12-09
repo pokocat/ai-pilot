@@ -97,6 +97,22 @@ export const opsRevokeSchema = z.object({
   revokedAt: z.string().datetime({ offset: true }).nullish(),
 });
 
+/** 声量AI 改设置通知（SETTINGS，统筹定的方案 A）：settings 是改完后的整份；版本号开通时为 0。 */
+export const opsSettingsSchema = z.object({
+  source: z.enum(OPS_GRANT_SOURCES),
+  orderNo: idStr,
+  openingId: z.string().trim().max(64).nullish(),
+  identityUid: z.string().trim().max(128).nullish(),
+  settings: z.object({
+    reminderTime: z.string().regex(/^\d{2}:\d{2}$/).nullish(),
+    permissions: z.record(z.string().max(40), PERMISSION).default({}),
+  }),
+  settingsRevision: num.int().min(1).max(1_000_000),
+  updatedAt: z.string().datetime({ offset: true }).nullish(),
+});
+
+export const lockOpsGrant = (tx: Prisma.TransactionClient, source: string, orderNo: string) => lockGrant(tx, source, orderNo);
+
 type GrantInput = z.infer<typeof opsGrantRequestSchema>;
 
 /** 键排好序再哈希：同一份内容不论字段顺序都得同一个值。 */

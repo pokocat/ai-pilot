@@ -1154,7 +1154,9 @@ model OpsPlanGrant {
   planVersion      Int       @default(0) // versionNumber
   planName         String    @default("")
   amount           Int? // 实付（分），只留档
-  settingsJson     Json? // 提醒时间与四个权限开关（开通时的选择）
+  settingsJson     Json? // 提醒时间与四个权限开关：开通时是第 0 版，声量AI 改设置通知（SETTINGS）整份覆盖
+  settingsRevision Int       @default(0) // 声量AI 的设置版本号，只收比它大的
+  settingsAt       DateTime? // 最近一次收下设置通知的时间
   startAt          DateTime?
   endAt            DateTime?
   contentCount     Int       @default(0)

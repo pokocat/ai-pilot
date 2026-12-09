@@ -10,7 +10,7 @@ import { BIZ_MISSING_ORDER, bizItemDef } from '../data/businessProfile.js';
 import { authorizePlanGrantCaller, PlanGrantError } from '../services/externalPlanGrant.js';
 import {
   createOrReplayOpsGrant, findOpsGrant, listUserOpsGrants, opsGrantRequestSchema, opsGrantView, opsPlanEnabled,
-  OpsPlanError, opsRevokeSchema, opsScheduleView, opsTodayView, revokeOpsGrant, userGrant,
+  OpsPlanError, opsRevokeSchema, opsScheduleView, opsSettingsSchema, opsTodayView, revokeOpsGrant, userGrant,
 } from '../services/opsPlanGrant.js';
 import { diagnosisState, rankForUser, runDiagnosis } from '../services/opsDiagnosis.js';
 import { generateTopicsForUser } from '../services/opsTopics.js';
@@ -23,7 +23,7 @@ import { generateComments } from '../services/opsComments.js';
 import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.js';
 import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
 import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
-import { opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
+import { applyOpsSettings, opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
 import { enqueueDurableGeneration } from '../services/generationRequest.js';
 import { GenerationJobError } from '../services/generationJobs.js';
 import { pipeGenerationSSE, setupGenerationSSE } from './generations.js';
@@ -96,6 +96,17 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const parsed = opsRevokeSchema.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数不合法', code: 'BAD_REQUEST' });
       return opsGrantView(await revokeOpsGrant(parsed.data));
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // 声量AI 改设置（SETTINGS，第五段契约 §3.1）：整份覆盖、只收更大的版本号；applied / stale / revoked 都是 200。
+  app.post('/s2s/ops-plan-openings/settings', async (req, reply) => {
+    try {
+      await authorizePlanGrantCaller(req.headers as Record<string, unknown>);
+      await requireOn(503);
+      const parsed = opsSettingsSchema.safeParse(req.body);
+      if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数不合法', code: 'BAD_REQUEST' });
+      return await applyOpsSettings(parsed.data);
     } catch (error) { return fail(reply, error); }
   });
 
