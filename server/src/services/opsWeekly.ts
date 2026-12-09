@@ -148,7 +148,8 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
   const startDate = dateKey(row.startAt!);
   const r = weekRange(startDate, week);
   const { stages, tasks, rows } = await grantTasks(row);
-  const weekTasks = tasks.filter((t) => t.week === week);
+  // 被退回的那条由补进来的接替，不算条数。
+  const weekTasks = tasks.filter((t) => t.week === week && t.status !== 'rejected');
   const mid = r.startDate < startDate ? startDate : r.startDate;
   const stageIndex = Math.max(0, stages.findIndex((s) => s.startDate <= mid && mid <= s.endDate));
   const daily = await prisma.casefileMetric.findMany({

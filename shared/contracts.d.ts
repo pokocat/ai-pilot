@@ -4291,8 +4291,8 @@ export interface OpsPlanGrantSummary {
   contentCount: number;
   revisionsPerItem: number;
 }
-/** 任务状态，由声量AI 制作回执推动（声量AI ops-plan-system-design.md §14.4）。 */
-export type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned' | 'failed';
+/** 与声量AI ops-plan-system-design.md §14 的制作状态同一组取值。 */
+export type OpsTaskStatus = 'scheduled' | 'awaiting_material' | 'producing' | 'pending_review' | 'revising' | 'approved' | 'published' | 'rejected' | 'failed';
 /** 易谋写的脚本：按镜头。shoot = 这一镜要老板自己拍。 */
 export interface OpsTaskScript { shots: { visual: string; line: string; seconds: number; shoot: boolean }[]; }
 /** 一条内容的回填数据（比例按百分数，0–100）。 */
@@ -4343,15 +4343,15 @@ export interface OpsPlanTask {
   /** 军师不定发布平台，恒为 null，用声量AI 的账号设置。 */
   channels: string[] | null;
   status: OpsTaskStatus;
-  /** 显示用：需要拍、还没开始制作时是「待上传素材」，其余同 statusLabels。 */
-  statusLabel: string;
   statusAt: string | null;
   advisor: 'lead' | 'director';
   swap: { deadline: string; postponeTo: string; pullForward: { taskId: string; title: string | null } } | null;
   metrics: OpsPostMetrics | null;
   adjustedBy: { reviewWeek: number; title: string } | null;
-  /** 声量AI 最近一次制作回执带来的。 */
-  production: { workId: string | null; revisionsLeft: number | null; channels: string[] | null } | null;
+  /** 声量AI 最近一次制作回执。 */
+  production: { productionId: string; seq: number; revisionsUsed: number | null; revisionsPerItem: number | null; publishedUrl: string | null } | null;
+  /** 这条是替哪条被退回的任务补进来的。 */
+  replacesTaskId: string | null;
 }
 export interface OpsPlanStageView {
   index: number;
@@ -4441,18 +4441,20 @@ export interface OpsWeekReviewView {
 }
 export interface OpsWeekApplyRequest { adjustmentIds: string[]; }
 
-/** 声量AI → 军师 POST /api/s2s/ops-plan-receipts（声量AI ops-plan-system-design.md §14.4）。 */
-export interface OpsPlanReceiptRequest {
+/** 声量AI → 军师 POST /api/s2s/ops-plan-productions（声量AI ops-plan-system-design.md §14）。 */
+export interface OpsPlanProductionRequest {
   source: 'studio';
-  /** 防重键之一（source + receiptId），声量AI 写成「制作记录 id:序号」。 */
-  receiptId: string;
   orderNo: string;
+  openingId: string;
+  identityUid: string;
   taskId: string;
-  event: 'production_started' | 'produced' | 'approved' | 'returned' | 'published' | 'production_failed';
+  productionId: string;
+  /** 同一个 productionId 递增；只认最大的那条。 */
+  seq: number;
+  status: OpsTaskStatus;
+  revisionsUsed?: number | null;
+  revisionsPerItem?: number | null;
+  publishedUrl?: string | null;
   at: string;
-  workId?: string | null;
-  revisionsLeft?: number | null;
-  /** 只在 published 时带。 */
-  channels?: string[] | null;
 }
-export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskStatus; stale?: boolean; }
+export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskStatus; stale?: boolean; replacementTaskId?: string | null; }
