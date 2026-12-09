@@ -1,111 +1,79 @@
 // 运营方案 · 任务状态（第三段）：声量AI 的制作回执、没传素材就顺延。
-// 契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §4.3、§5；回执照声量AI ops-plan-system-design.md §14。
-// - 同一个 productionId 只认 seq 最大的那条；(source, productionId, seq) 重放回同一结果，同号不同内容 409。
-// - 任务换了一次新的制作（productionId 不同）：按 at 判断谁新。
-// - 开始制作以后（状态不在 scheduled / awaiting_material），任务不再被周调整、顺延改动（opsStartedAt）。
-// - rejected：用户退回，补一条新任务（新 id）进计划；撤销退回时，补进来的那条还没开始制作就删掉。
+// 契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §4.3、§5；回执与声量AI ops-plan-system-design.md §14.4 一致。
+// - 防重 (source, receiptId)：同号同内容返回第一次的结果，同号不同内容 409。
+// - 先后按回执的 at 判断：比任务当前状态旧的只存档、不改状态；撤销（待发布→待确认、已发布→待发布）是更晚的回执，照改。
+// - 开始制作以后，任务不再被周调整、顺延改动（opsStartedAt）；退回清掉选题，同一个任务重出。
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import type { OpsPlanReceiptResult } from '../../../shared/contracts';
 import { prisma } from '../db.js';
-import { now, dateKey } from './clock.js';
+import { now } from './clock.js';
 import { isFeatureEnabled } from './featureFlag.js';
-import { OPS_OPEN_STATUSES, OPS_SHOOT_DEADLINE_HOUR, OPS_TASK_STATUSES, type OpsTaskStatusKey } from '../data/opsPlan.js';
+import { OPS_OPEN_STATUSES, OPS_RECEIPT_EVENTS, OPS_SHOOT_DEADLINE_HOUR, OPS_STATUS_BY_EVENT } from '../data/opsPlan.js';
 import { OPS_GRANT_SOURCES, OpsPlanError, ORDER_SELECT, opsGrantHash, statusOf, swapCandidates } from './opsPlanGrant.js';
 import { addDays, findSwap } from './opsSchedule.js';
 import { shanghaiClock } from './opsTopics.js';
 
 const idStr = z.string().trim().regex(/^[A-Za-z0-9_.:-]{1,64}$/, '只能是 1-64 位字母、数字或 _ . : -');
 
-export const productionSchema = z.object({
+export const receiptSchema = z.object({
   source: z.enum(OPS_GRANT_SOURCES),
+  receiptId: idStr,
   orderNo: idStr,
-  openingId: idStr,
-  identityUid: z.string().trim().min(1).max(128),
   taskId: z.string().trim().min(1).max(64),
-  productionId: idStr,
-  seq: z.number().int().min(0).max(2_000_000_000),
-  status: z.enum(OPS_TASK_STATUSES),
-  revisionsUsed: z.number().int().min(0).max(99).nullish(),
-  revisionsPerItem: z.number().int().min(0).max(99).nullish(),
-  publishedUrl: z.string().url().max(500).nullish(),
+  event: z.enum(OPS_RECEIPT_EVENTS),
   at: z.string().datetime({ offset: true }),
+  workId: z.string().max(64).nullish(),
+  revisionsLeft: z.number().int().min(0).max(99).nullish(),
+  channels: z.array(z.string().max(20)).max(10).nullish(),
 });
-export type ProductionInput = z.infer<typeof productionSchema>;
-type ProductionState = { productionId: string; seq: number; revisionsUsed: number | null; revisionsPerItem: number | null; publishedUrl: string | null };
+export type ReceiptInput = z.infer<typeof receiptSchema>;
 
-const isOpenStatus = (s: OpsTaskStatusKey) => OPS_OPEN_STATUSES.includes(s);
-
-export async function recordProduction(input: ProductionInput, rawBody: unknown): Promise<OpsPlanReceiptResult> {
+export async function recordReceipt(input: ReceiptInput, rawBody: unknown): Promise<OpsPlanReceiptResult> {
   const hash = opsGrantHash(rawBody);
   const at = new Date(input.at);
   return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsprod:${input.source}:${input.productionId}`}))`;
-    const seen = await tx.opsPlanReceipt.findUnique({ where: { source_productionId_seq: { source: input.source, productionId: input.productionId, seq: input.seq } } });
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsreceipt:${input.source}:${input.receiptId}`}))`;
+    const seen = await tx.opsPlanReceipt.findUnique({ where: { source_receiptId: { source: input.source, receiptId: input.receiptId } } });
     if (seen) {
-      if (seen.requestHash !== hash) throw new OpsPlanError('同一个制作的同一个序号内容不同', 409, 'OPS_PLAN_RECEIPT_CONFLICT');
+      if (seen.requestHash !== hash) throw new OpsPlanError('同一个回执号内容不同', 409, 'OPS_PLAN_RECEIPT_CONFLICT');
       const task = await tx.casefileOrder.findUnique({ where: { id: seen.taskId }, select: { opsStatus: true } });
-      const replacement = await tx.casefileOrder.findFirst({ where: { opsReplacesId: seen.taskId }, select: { id: true } });
-      return { status: 'recorded', taskStatus: task ? statusOf(task) : input.status, ...(seen.applied ? {} : { stale: true }), replacementTaskId: replacement?.id ?? null };
+      return { status: 'recorded', taskStatus: task ? statusOf(task) : OPS_STATUS_BY_EVENT[input.event], ...(seen.applied ? {} : { stale: true }) };
     }
-    const grant = await tx.opsPlanGrant.findUnique({ where: { source_orderNo: { source: input.source, orderNo: input.orderNo } } });
-    if (grant && (grant.identityUid !== input.identityUid || (grant.openingId && grant.openingId !== input.openingId))) {
-      throw new OpsPlanError('这笔开通的用户或开通号对不上', 409, 'OPS_PLAN_RECEIPT_MISMATCH');
-    }
-    const found = grant ? await tx.casefileOrder.findFirst({ where: { id: input.taskId, opsGrantId: grant.id }, select: { id: true } }) : null;
-    if (!grant || !found) throw new OpsPlanError('没有这条任务', 404, 'OPS_PLAN_TASK_NOT_FOUND');
+    const grant = await tx.opsPlanGrant.findUnique({ where: { source_orderNo: { source: input.source, orderNo: input.orderNo } }, select: { id: true } });
+    const task = grant ? await tx.casefileOrder.findFirst({ where: { id: input.taskId, opsGrantId: grant.id }, select: { id: true } }) : null;
+    if (!grant || !task) throw new OpsPlanError('没有这条任务', 404, 'OPS_PLAN_TASK_NOT_FOUND');
     // 同一条任务的回执串行：判先后和写状态之间不被另一条回执插进来。
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opstask:${found.id}`}))`;
-    const cur = (await tx.casefileOrder.findUnique({ where: { id: found.id } }))!;
-    const prod = cur.opsProductionJson as ProductionState | null;
-    const applied = !prod ? true
-      : prod.productionId === input.productionId ? input.seq > prod.seq
-      : !cur.opsStatusAt || at.getTime() >= cur.opsStatusAt.getTime();
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opstask:${task.id}`}))`;
+    const cur = (await tx.casefileOrder.findUnique({ where: { id: task.id }, select: { opsStatus: true, opsStatusAt: true, opsStartedAt: true } }))!;
+    const applied = !cur.opsStatusAt || at.getTime() >= cur.opsStatusAt.getTime();
     const prev = statusOf(cur);
     let taskStatus = prev;
-    let replacementTaskId: string | null = null;
     if (applied) {
-      taskStatus = input.status;
+      taskStatus = OPS_STATUS_BY_EVENT[input.event];
       const data: Prisma.CasefileOrderUpdateInput = {
         opsStatus: taskStatus, opsStatusAt: at,
-        opsProductionJson: { productionId: input.productionId, seq: input.seq, revisionsUsed: input.revisionsUsed ?? null, revisionsPerItem: input.revisionsPerItem ?? null, publishedUrl: input.publishedUrl ?? null },
+        opsProductionJson: { workId: input.workId ?? null, revisionsLeft: input.revisionsLeft ?? null, channels: input.channels ?? null },
       };
-      if (isOpenStatus(taskStatus)) data.opsStartedAt = null;
-      else if (!cur.opsStartedAt) data.opsStartedAt = at;
+      if (OPS_OPEN_STATUSES.includes(taskStatus)) {
+        // 退回：清掉选题，同一个任务重出，之后可以重新开始制作。
+        data.opsTopicJson = Prisma.DbNull;
+        data.opsStartedAt = null;
+      } else if (!cur.opsStartedAt) {
+        // 「开始制作」那条丢了也算开始：后面的状态都说明已经在做。
+        data.opsStartedAt = at;
+      }
       if (taskStatus === 'published') { data.done = true; data.doneAt = at; }
       else if (prev === 'published') { data.done = false; data.doneAt = null; }   // 撤销「已发布」
-      await tx.casefileOrder.update({ where: { id: cur.id }, data });
-
-      const existing = await tx.casefileOrder.findFirst({ where: { opsReplacesId: cur.id }, select: ORDER_SELECT });
-      if (taskStatus === 'rejected' && !existing) {
-        // 退回：补一条同类型、同阶段、同素材的新任务，选题等下一轮重出。日期不早于今天。
-        const today = dateKey(now());
-        const created = await tx.casefileOrder.create({
-          data: {
-            tenantId: cur.tenantId, userId: cur.userId, casefileId: cur.casefileId, date: cur.date < today ? today : cur.date,
-            text: cur.text, fromAgent: cur.fromAgent, tag: cur.tag, actionType: cur.actionType,
-            opsGrantId: cur.opsGrantId, contentType: cur.contentType, stageIndex: cur.stageIndex,
-            opsMaterial: cur.opsMaterial, opsStatus: 'scheduled', opsReplacesId: cur.id,
-          },
-          select: { id: true },
-        });
-        replacementTaskId = created.id;
-      } else if (prev === 'rejected' && taskStatus !== 'rejected' && existing) {
-        // 撤销退回：补进来的那条还没开始制作就删掉；已经在做的留着。
-        if (!existing.opsStartedAt && isOpenStatus(statusOf(existing)) && !existing.opsProductionJson) {
-          await tx.casefileOrder.delete({ where: { id: existing.id } });
-        } else replacementTaskId = existing.id;
-      } else replacementTaskId = existing?.id ?? null;
-    } else {
-      replacementTaskId = (await tx.casefileOrder.findFirst({ where: { opsReplacesId: cur.id }, select: { id: true } }))?.id ?? null;
+      await tx.casefileOrder.update({ where: { id: task.id }, data });
     }
     await tx.opsPlanReceipt.create({
       data: {
-        source: input.source, productionId: input.productionId, seq: input.seq, grantId: grant.id, taskId: cur.id, status: input.status, at,
+        source: input.source, receiptId: input.receiptId, grantId: grant.id, taskId: task.id, event: input.event, at,
         payloadJson: input as unknown as Prisma.InputJsonValue, requestHash: hash, applied,
       },
     });
-    return { status: 'recorded', taskStatus, ...(applied ? {} : { stale: true }), replacementTaskId };
+    return { status: 'recorded', taskStatus, ...(applied ? {} : { stale: true }) };
   });
 }
 
