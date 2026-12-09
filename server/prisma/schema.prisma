@@ -1170,6 +1170,8 @@ model OpsPlanGrant {
   topicAutoJson    Json? // 定时自动出选题：{ date, weeks[] }，同一周每天最多自动试一次
   recognizeDate    String? // 截图识别：北京时间日期
   recognizeCount   Int      @default(0) // 当天已识别次数（每天 20 次）
+  commentDate      String? // 每条点评：北京时间日期
+  commentCount     Int      @default(0) // 当天已生成点评的次数（每天 5 次）
   appliedAt        DateTime?
   revokedAt        DateTime?
   createdAt        DateTime  @default(now())
@@ -1200,13 +1202,16 @@ model OpsPlanReceipt {
   @@map("ops_plan_receipt")
 }
 
-/// 运营方案每条内容的数据（第四段）：每条内容、每个平台，每次填写追加一条，最新一条是当前值。
+/// 运营方案内容数据（第四段）：每次填写追加一条，最新一条是当前值。
+/// scope=post：一条内容、一个平台（taskId 必有）；scope=week：一个账号（平台）一整周的总数（画板 MFill，week 必有，taskId 为空）。
 model OpsPostMetric {
   id            String   @id @default(cuid())
   tenantId      String
   userId        String
   grantId       String
-  taskId        String
+  scope         String   @default("post") // post | week
+  taskId        String?
+  week          Int?
   platform      String // douyin | shipinhao | xiaohongshu | kuaishou | other
   metricsJson   Json // OpsPostMetrics（合并上一条之后的完整当前值）
   source        String // manual | screenshot
@@ -1214,8 +1219,27 @@ model OpsPostMetric {
   createdAt     DateTime @default(now())
 
   @@index([taskId, platform, createdAt])
-  @@index([grantId])
+  @@index([grantId, week])
   @@map("ops_post_metric")
+}
+
+/// 运营方案经营数据（第四段补）：营业额、客单价等，按项、按期，每次追加一条，最新一条是当前值。
+/// status=pending 是参谋从对话 / 文件里记下的，用户确认后才算数（画板 4.3「待确认」）。
+model OpsBizMetric {
+  id          String    @id @default(cuid())
+  tenantId    String
+  userId      String
+  key         String // revenue | avg_order_value | new_customer_share | repurchase_rate | payment_cycle
+  period      String // '' = 当前值；'month:2026-11'；'week:<grantId>:3'
+  value       Float
+  status      String // confirmed | pending
+  sourceKind  String // manual | screenshot | chat | document
+  sourceRef   String? // chat：sessionId；document：文件名
+  confirmedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, key, createdAt])
+  @@map("ops_biz_metric")
 }
 
 /// 运营方案截图识别（第四段）：只存读出的结果和原图 key，用户确认后才写进 ops_post_metric。
@@ -1237,6 +1261,7 @@ model OpsMetricRecognition {
 
 /// 运营方案周复盘（第三段）：回填的粉丝总数、模型写的判断与下周调整、采纳记录。
 model OpsPlanWeekReview {
+  funnelJson      Json? // 第四段补：MFill 按周填的线索三步 { leads, consults, deals, at }，有就以它为准，否则按「今天」每天的合计
   id              String    @id @default(cuid())
   grantId         String
   week            Int
@@ -1999,6 +2024,7 @@ model CasefileOrder {
   opsAdjustJson  Json? // { reviewWeek, adjustmentId, title }：被哪次周调整改过
   opsSwappedAt   DateTime? // 没传素材顺延过一次
   opsProductionJson Json? // 声量AI 最近一次回执：{ workId, revisionsLeft, channels }
+  opsCommentJson Json? // 第四段补：这条的点评 { text, by, hash, at }，hash 是依据的数字，数字变了就过期
   createdAt   DateTime  @default(now())
 
   casefile Casefile @relation(fields: [casefileId], references: [id], onDelete: Cascade)

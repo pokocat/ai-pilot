@@ -150,3 +150,36 @@ export const OPS_PEER_MIN_SAMPLE = 10;
 
 /** 选题、周复盘每份开通每天最多调几次模型。 */
 export const OPS_MODEL_DAILY_LIMIT = 5;
+
+// —— 第四段补：经营数据（画板 4.3「经营数据」、MFill「本周营业额」） ——
+
+export interface OpsBizMetricDef {
+  key: string;
+  unit: string;
+  /** 叫法按经营形态；没列的形态用 label。 */
+  label: string;
+  labelsByForm?: Partial<Record<string, string>>;
+  /** 只对这些经营形态出；不写 = 都出。 */
+  forms?: string[];
+  kind: 'money' | 'rate' | 'days';
+}
+/** 画板只画了本地门店（美甲）和工厂（汽配）两套；其余形态的叫法是照取值表补的。 */
+export const OPS_BIZ_METRICS: OpsBizMetricDef[] = [
+  { key: 'revenue', unit: '元', label: '营业额', kind: 'money',
+    labelsByForm: { factory: '出货额', wholesale: '出货额', ecommerce: '销售额', pro_service: '营收', personal_ip: '收入' } },
+  { key: 'avg_order_value', unit: '元', label: '客单价', kind: 'money',
+    labelsByForm: { factory: '平均订单金额', wholesale: '平均订单金额' } },
+  { key: 'new_customer_share', unit: '%', label: '新客占比', kind: 'rate', forms: ['local_store', 'ecommerce', 'personal_ip'] },
+  { key: 'repurchase_rate', unit: '%', label: '复购率', kind: 'rate',
+    labelsByForm: { factory: '返单率', wholesale: '返单率', pro_service: '续约率' } },
+  { key: 'payment_cycle', unit: '天', label: '回款周期', kind: 'days', forms: ['factory', 'wholesale', 'pro_service'] },
+];
+export const opsBizLabel = (d: OpsBizMetricDef, form: string | null) => (form && d.labelsByForm?.[form]) || d.label;
+export const opsBizDefsFor = (form: string | null) => OPS_BIZ_METRICS.filter((d) => !d.forms || (form != null && d.forms.includes(form)));
+
+/** 每条点评：每份开通每天的次数、一次最多几条。 */
+export const OPS_COMMENT_DAILY_LIMIT = 5;
+export const OPS_COMMENT_BATCH = 12;
+
+/** 画板 4.3「诸葛的点评」的署名：方案里的主理参谋。 */
+export const OPS_LEAD_ADVISOR_NAME = '诸葛';

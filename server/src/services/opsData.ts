@@ -11,10 +11,11 @@ import { DATA_SOURCES } from '../data/dataSources.js';
 import { OPS_PEER_MIN_SAMPLE, opsFunnelLabels } from '../data/opsPlan.js';
 import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
 import { addDays, weekOf, weekRange } from './opsSchedule.js';
-import { currentByGrant, fieldsFor, normalizeMetrics, totalOf } from './opsMetrics.js';
-import { judgeTargets, weekSummary, withDerived } from './opsWeekly.js';
+import { accountByGrant, accountTotal, currentByGrant, fieldsFor, mergeWeek, normalizeMetrics, totalOf } from './opsMetrics.js';
+import { judgeTargets, weekFunnelOf, weekSummary, withDerived } from './opsWeekly.js';
+import { bizRows } from './opsBiz.js';
+import { factsFor, freshComment } from './opsComments.js';
 import { confirmedForms, confirmedIndustryKey, profileSnapshot } from './businessProfile.js';
-import { metricTemplate } from './bizMetric.js';
 
 type Actor = { id: string; tenantId: string };
 type Range = OpsDataView['range'];
@@ -80,6 +81,35 @@ function sumDaily(rows: { leads: number; consults: number; deals: number }[]) {
 const BENCH_WINDOW_DAYS = 28;
 const PEER_SCAN_LIMIT = 300;
 
+/**
+ * 对比窗口里的数字（自己和同行同一套口径）：按条回填各算一条；整周都在窗口里、又填了账号整周数的周，
+ * 那一周合成一条（账号整周有的项覆盖按条加起来的，不相加）。
+ */
+async function windowMetrics(grantIds: string[], start: string, end: string): Promise<OpsPostMetrics[]> {
+  if (!grantIds.length) return [];
+  const grants = await prisma.opsPlanGrant.findMany({ where: { id: { in: grantIds } }, select: { id: true, startAt: true } });
+  const orders = await prisma.casefileOrder.findMany({
+    where: { opsGrantId: { in: grantIds }, date: { gte: start, lte: end }, opsMetricsJson: { not: Prisma.DbNull } },
+    select: { opsGrantId: true, date: true, opsMetricsJson: true },
+  });
+  const out: OpsPostMetrics[] = [];
+  for (const g of grants) {
+    if (!g.startAt) continue;
+    const sd = dateKey(g.startAt);
+    const acc = await accountByGrant(g.id);
+    const mine = orders.filter((o) => o.opsGrantId === g.id);
+    const merged = new Set<number>();
+    for (const [w, list] of acc) {
+      const r = weekRange(sd, w);
+      if (r.startDate < start || r.endDate > end) continue;
+      const m = mergeWeek(totalOf(mine.filter((o) => weekOf(sd, o.date) === w).map((o) => withDerived(normalizeMetrics(o.opsMetricsJson as OpsPostMetrics)))), accountTotal(list));
+      if (m) { out.push(m); merged.add(w); }
+    }
+    for (const o of mine) if (!merged.has(weekOf(sd, o.date))) out.push(o.opsMetricsJson as OpsPostMetrics);
+  }
+  return out;
+}
+
 /** 同行：同行业、同经营形态的其他开通方案用户，近 4 周（按任务日期），每人一个值再取中位数。 */
 async function peerValues(selfUserId: string, industry: string | null, form: string | null, start: string, end: string): Promise<{ values: Record<string, number[]> }> {
   const values: Record<string, number[]> = {};
@@ -98,11 +128,7 @@ async function peerValues(selfUserId: string, industry: string | null, form: str
   for (const [userId, u] of byUser) {
     const snap = await profileSnapshot({ id: userId, tenantId: u.tenantId }, []);
     if (confirmedIndustryKey(snap) !== industry || confirmedForms(snap)[0] !== form) continue;
-    const orders = await prisma.casefileOrder.findMany({
-      where: { opsGrantId: { in: u.grantIds }, date: { gte: start, lte: end }, opsMetricsJson: { not: Prisma.DbNull } },
-      select: { opsMetricsJson: true },
-    });
-    const posts = orders.map((o) => o.opsMetricsJson as OpsPostMetrics).filter(Boolean);
+    const posts = await windowMetrics(u.grantIds, start, end);
     const daily = sumDaily(await dailyByRange(userId, u.tenantId, start, end));
     if (!posts.length && daily.leads == null) continue;
     const v = benchValues({ posts, ...daily });
@@ -124,11 +150,8 @@ export async function benchRows(user: Actor, args: { form: string | null; indust
   const start = addDays(end, -(BENCH_WINDOW_DAYS - 1));
   const labels = opsFunnelLabels(args.form);
   const ownGrants = await prisma.opsPlanGrant.findMany({ where: { userId: user.id, tenantId: user.tenantId }, select: { id: true } });
-  const own = await prisma.casefileOrder.findMany({
-    where: { opsGrantId: { in: ownGrants.map((g) => g.id) }, date: { gte: start, lte: end }, opsMetricsJson: { not: Prisma.DbNull } },
-    select: { opsMetricsJson: true },
-  });
-  const you = benchValues({ posts: own.map((o) => o.opsMetricsJson as OpsPostMetrics), ...sumDaily(await dailyByRange(user.id, user.tenantId, start, end)) });
+  const own = await windowMetrics(ownGrants.map((g) => g.id), start, end);
+  const you = benchValues({ posts: own, ...sumDaily(await dailyByRange(user.id, user.tenantId, start, end)) });
   const peers = await peerValues(user.id, args.industryKey, args.form, start, end);
   const peerName = [args.industryLabel, args.formLabel].filter(Boolean).join(' · ');
   const rows: OpsBenchRow[] = [];
@@ -180,7 +203,7 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
   const row = await userGrant(user, grantId);
   const startDate = dateKey(row.startAt!);
   const today = dateKey(now());
-  const { stages, tasks } = await grantTasks(row);
+  const { stages, tasks, rows: orderRows } = await grantTasks(row);
   const lastDate = stages.length ? stages[stages.length - 1].endDate : startDate;
   const totalWeeks = weekOf(startDate, lastDate);
   const week = pickWeek(startDate, totalWeeks, today);
@@ -219,9 +242,16 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
   const extra = fields.find((f) => f.key === 'localShare' || f.key === 'profileVisits');
 
   // 每周数字（趋势、比上周用）
-  const reviews = await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id }, select: { week: true, followers: true, judgmentsJson: true, generatedAt: true } });
+  const reviews = await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id }, select: { week: true, followers: true, judgmentsJson: true, generatedAt: true, funnelJson: true } });
   const followersOf = (w: number) => reviews.find((r) => r.week === w)?.followers ?? null;
-  const weekTotals = (w: number) => rangeTotals(tasks.filter((t) => t.week === w).map((t) => t.metrics));
+  // 两种粒度不相加：一周里账号整周数有的项覆盖按条加起来的（mergeWeek）；跨周再按周合起来。
+  const accounts = await accountByGrant(row.id);
+  const accountOf = (w: number) => accountTotal(accounts.get(w) ?? []);
+  const mergedWeek = (w: number, list: OpsPlanTask[]) => {
+    const m = mergeWeek(totalOf(list.filter((t) => t.metrics).map((t) => withDerived(normalizeMetrics(t.metrics!)))), accountOf(w));
+    return m ? withDerived(m) : null;
+  };
+  const weekTotals = (w: number) => rangeTotals([mergedWeek(w, tasks.filter((t) => t.week === w))]);
   const kpiValue = (key: string, t: ReturnType<typeof rangeTotals>, followers: number | null): number | null => {
     switch (key) {
       case 'plays': return t.plays ?? null;
@@ -238,14 +268,16 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     return null;
   };
   const endWeek = weekOf(startDate, end);
-  const totals = rangeTotals(rangeTasks.map((t) => t.metrics));
+  const rangeWeeks = Array.from({ length: Math.max(0, weekOf(startDate, end) - weekOf(startDate, start) + 1) }, (_, i) => weekOf(startDate, start) + i);
+  const totals = rangeTotals(rangeWeeks.map((w) => mergedWeek(w, rangeTasks.filter((t) => t.week === w))));
   const followers = lastFollowersUpTo(endWeek);
 
   // 本周达标（只有「最近一周」给）
   let targetByKpi = new Map<string, { state: OpsTargetState; threshold: number | null }>();
   if (range === 'week') {
     const daily = await dailyByRange(user.id, user.tenantId, wr.startDate, wr.endDate);
-    const sum = weekSummary(tasks.filter((t) => t.week === week).map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, followersOf(week));
+    const sum = weekSummary(tasks.filter((t) => t.week === week).map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, followersOf(week),
+      { account: accountOf(week), funnel: weekFunnelOf(reviews.find((r) => r.week === week)?.funnelJson) });
     const mid = wr.startDate < startDate ? startDate : wr.startDate;
     const st = stages.find((s) => s.startDate <= mid && mid <= s.endDate);
     const map: Record<string, string> = { completion_rate: 'completionRate', local_play_share: 'localShare', followers: 'followers', profile_visits: 'profileVisits', engagement_rate: 'interactions' };
@@ -259,7 +291,10 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     { key: 'followers', label: '粉丝', unit: '人' },
     ...(extra ? [{ key: extra.key, label: extra.label, unit: extra.unit }] : []),
   ];
-  const postSources = rangeTasks.flatMap((t) => (current.get(t.id) ?? []).map((x) => ({ source: x.source, at: x.at })));
+  const postSources = [
+    ...rangeTasks.flatMap((t) => (current.get(t.id) ?? []).map((x) => ({ source: x.source, at: x.at }))),
+    ...rangeWeeks.flatMap((w) => (accounts.get(w) ?? []).map((x) => ({ source: x.source, at: x.at }))),
+  ];
   const kpis = kpiDefs.map((d): OpsDataView['kpis'][number] => {
     const value = kpiValue(d.key, totals, followers);
     const tgt = targetByKpi.get(d.key);
@@ -279,12 +314,17 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     };
   });
 
+  const facts = factsFor(tasks, stages, form);
+  const storedComment = new Map(orderRows.map((o) => [o.id, o.opsCommentJson]));
   const posts = rangeTasks.map((t) => {
     const list = current.get(t.id) ?? [];
+    const f = facts.get(t.id) ?? null;
+    const comment = freshComment(storedComment.get(t.id) ?? null, f?.hash ?? null);
     return {
       taskId: t.id, date: t.date, contentType: t.contentType, contentLabel: t.contentLabel, title: t.title,
       metrics: t.metrics ? normalizeMetrics(t.metrics) : null, platforms: list.map((x) => x.platform),
       source: sourceOf(list),
+      comment, commentPending: !!f && !comment,
     };
   });
 
@@ -296,29 +336,33 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     const r = weekRange(startDate, w);
     const rows = daily.filter((d) => d.date >= r.startDate && d.date <= r.endDate);
     const s = sumDaily(rows);
-    funnelWeeks.push({ week: w, label: w === weekOf(startDate, today) ? `本周 · ${mmdd(r.startDate)} 起` : `第 ${w} 周 · ${mmdd(r.startDate)} 起`, ...s, filledDays: new Set(rows.map((x) => x.date)).size });
+    // 按周回填（MFill）填了的项以它为准，没填的项用每天的合计。
+    const rv = reviews.find((x) => x.week === w);
+    const wf = weekFunnelOf(rv?.funnelJson);
+    const hasWeek = Object.keys(wf).length > 0;
+    const at = hasWeek ? ((rv!.funnelJson as { at?: string }).at ?? null) : rows.length ? rows.reduce((a, x) => (x.savedAt > a ? x.savedAt : a), rows[0].savedAt).toISOString() : null;
+    funnelWeeks.push({
+      week: w, label: w === weekOf(startDate, today) ? `本周 · ${mmdd(r.startDate)} 起` : `第 ${w} 周 · ${mmdd(r.startDate)} 起`,
+      leads: wf.leads ?? s.leads, consults: wf.consults ?? s.consults, deals: wf.deals ?? s.deals,
+      filledDays: new Set(rows.map((x) => x.date)).size, source: hasWeek ? 'week' : rows.length ? 'daily' : null, at,
+    });
   }
 
-  // 经营数据：现有经营周报（只读）
+  // 经营数据（画板 4.3）：按经营形态的几项，带已确认 / 待确认
   const industryRaw = snap.confirmed.get('industry') ?? null;
-  const template = await metricTemplate(industryRaw);
-  const bizRows = await prisma.bizMetricWeekly.findMany({ where: { userId: user.id }, orderBy: { weekStart: 'desc' }, take: 12 });
-  const business = template.map((t) => {
-    const hit = bizRows.find((b) => typeof (b.metricsJson as Record<string, unknown>)?.[t.metricKey] === 'number');
-    return { key: t.metricKey, label: t.metricName, unit: t.unit, value: hit ? (hit.metricsJson as Record<string, number>)[t.metricKey] : null, weekStart: hit?.weekStart ?? null };
-  });
+  const business = await bizRows(user, form);
 
   const bench = await benchRows(user, { form, industryKey, industryRaw, industryLabel, formLabel });
 
   // 数据来源（六类基础）
   const lastPost = await prisma.opsPostMetric.findFirst({ where: { userId: user.id }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
   const lastDaily = await prisma.casefileMetric.findFirst({ where: { userId: user.id, tenantId: user.tenantId }, orderBy: { savedAt: 'desc' }, select: { savedAt: true } });
-  const lastBiz = bizRows[0] ?? null;
+  const lastBiz = await prisma.opsBizMetric.findFirst({ where: { userId: user.id, tenantId: user.tenantId, status: 'confirmed' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
   const has: Record<string, Date | null> = {
     'content-account': lastPost?.createdAt ?? null,
     funnel: lastDaily?.savedAt ?? null,
-    shop: lastBiz?.updatedAt ?? null,
-    finance: lastBiz?.updatedAt ?? null,
+    shop: lastBiz?.createdAt ?? null,
+    finance: lastBiz?.createdAt ?? null,
   };
   const sources = DATA_SOURCES.filter((d) => d.tier === 'basic').map((d) => ({
     key: d.key, label: d.label, covers: d.scope.join('、'),

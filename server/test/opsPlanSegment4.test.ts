@@ -18,6 +18,8 @@ import { __setOpsWeeklyModelForTest, judgeTargets, weekSummary } from '../src/se
 import { __setOpsRecognizeModelForTest, cleanRecognized, normalizeMetrics, totalOf } from '../src/services/opsMetrics.js';
 import { benchValues, median } from '../src/services/opsData.js';
 import { opsMetricBase, opsMetricLabel } from '../src/data/opsPlan.js';
+import { __setOpsCommentModelForTest, commentFacts, numbersOk } from '../src/services/opsComments.js';
+import { mergeWeek } from '../src/services/opsMetrics.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
@@ -115,6 +117,7 @@ after(async () => {
   __setOpsTopicsModelForTest(null);
   __setOpsWeeklyModelForTest(null);
   __setOpsRecognizeModelForTest(null);
+  __setOpsCommentModelForTest(null);
   await setFeatureFlag('ops-plan', false);
   await closeApp();
 });
@@ -134,6 +137,7 @@ beforeEach(async () => {
   __setOpsTopicsModelForTest(okTopics());
   __setOpsWeeklyModelForTest(null);
   __setOpsRecognizeModelForTest(null);
+  __setOpsCommentModelForTest(null);
 });
 
 
@@ -367,5 +371,170 @@ describe('数据页与行业对比', () => {
     assert.equal(b2.median, 29);
     assert.equal(b2.gap, 8.5);
     assert.ok(b2.basisText.includes('10 个账号'), b2.basisText);
+  });
+});
+
+describe('第四段补：两种粒度、点评核数（纯函数）', () => {
+  test('账号整周有的项覆盖按条加起来的，不相加；按周填的线索覆盖每天的合计', () => {
+    const posts = [{ published: true, metrics: { plays: 1000, completionRate: 30, followersGained: 5 } }, { published: true, metrics: { plays: 3000, completionRate: 40 } }];
+    const base = weekSummary(posts, [{ leads: 4, consults: 2, deals: 0 }], 386);
+    assert.equal(base.plays, 4000);
+    const s = weekSummary(posts, [{ leads: 4, consults: 2, deals: 0 }], 386, { account: { plays: 11080, completionRate: 34 }, funnel: { deals: 1 } });
+    assert.equal(s.plays, 11080, '不是 4000 + 11080');
+    assert.equal(s.avgPlays, 5540);
+    assert.equal(s.completionRate, 34);
+    assert.equal(s.followersGained, 5, '账号整周没填的项用按条的');
+    assert.deepEqual([s.leads, s.consults, s.deals], [4, 2, 1]);
+    const onlyWeek = weekSummary(posts, [], null, { funnel: { leads: 9 } });
+    assert.deepEqual(onlyWeek.known, { leads: true, consults: false, deals: false });
+    assert.deepEqual(mergeWeek({ plays: 4000, interactions: 80 }, { plays: 11080 }), { plays: 11080, interactions: 80 });
+    assert.deepEqual(mergeWeek(null, null), null);
+  });
+  test('点评里的数字必须来自依据；依据变了指纹就变', () => {
+    const t = { id: 't1', contentLabel: '干货', title: '冬天手干怎么护理', date: '2026-12-01' };
+    const stage = { name: '定位期', startDate: '2026-11-01', endDate: '2026-12-31', metrics: [{ key: 'completion_rate', threshold: 30 }] };
+    const f = commentFacts(t, { plays: 1560, completionRate: 37 }, [{ plays: 1000, completionRate: 33 }], stage, 'local_store');
+    assert.ok(f.lines.some((l) => l.includes('完播率比达标线高 7')), f.lines.join('\n'));
+    assert.ok(numbersOk('完播率 37%，比达标线高 7 个点，可以拍成 3 条系列', f.numbers));
+    assert.ok(numbersOk('播放 1,560，开头再短一点', f.numbers));
+    assert.ok(!numbersOk('有 12 人在问短甲', f.numbers));
+    assert.ok(!numbersOk('比上周涨了 45%', f.numbers));
+    assert.notEqual(commentFacts(t, { plays: 1600, completionRate: 37 }, [{ plays: 1000, completionRate: 33 }], stage, 'local_store').hash, f.hash);
+  });
+});
+
+describe('按账号填整周（MFill）', () => {
+  test('表单项、预填每天合计、保存后合计不重复、复盘和数据页用同一个数', async () => {
+    const { token, g, w1 } = await setup();
+    const [a, b] = w1;
+    await prisma.casefileOrder.updateMany({ where: { id: { in: [a.id, b.id] } }, data: { opsStatus: 'published' } });
+    await api('PUT', `/api/ops-plan/grants/${g.grantId}/tasks/${a.id}/metrics`, { token, body: { platform: 'douyin', metrics: { plays: 1000, completionRate: 30, interactions: 70 } } });
+    const cf = await prisma.casefileOrder.findUnique({ where: { id: a.id }, select: { casefileId: true, userId: true, tenantId: true } });
+    await prisma.casefileMetric.createMany({ data: [
+      { tenantId: cf!.tenantId, userId: cf!.userId, casefileId: cf!.casefileId, date: a.date, leads: 6, consults: 4, deals: 0 },
+      { tenantId: cf!.tenantId, userId: cf!.userId, casefileId: cf!.casefileId, date: addDays(a.date, 1), leads: 3, consults: 2, deals: 0 },
+    ] });
+    const url = `/api/ops-plan/grants/${g.grantId}/weeks/1/fill`;
+    let v = await api('GET', url, { token });
+    assert.equal(v.status, 200, JSON.stringify(v.body));
+    assert.deepEqual(v.body.content.fields.map((f: any) => f.key), ['plays', 'completionRate', 'interactions', 'followers', 'localShare']);
+    assert.deepEqual(v.body.funnel.map((f: any) => [f.label, f.value, f.source]), [['咨询', 9, 'daily'], ['到店', 6, 'daily'], ['核销', 0, 'daily']]);
+    assert.equal(v.body.revenue.label, '本周营业额');
+    assert.equal(v.body.revenue.value, null);
+    assert.deepEqual(v.body.content.fromPosts, { plays: 1000, completionRate: 30, interactions: 70 });
+
+    v = await api('PUT', url, { token, body: { platform: 'douyin', content: { plays: 11080, completionRate: 34, interactions: 878, localShare: 52 }, followers: 386, funnel: { deals: 1 }, revenue: 9800 } });
+    assert.equal(v.status, 200, JSON.stringify(v.body));
+    assert.equal(v.body.content.platforms[0].label, '抖音');
+    assert.equal(v.body.content.total.plays, 11080, '账号整周数覆盖按条的，不相加');
+    assert.equal(v.body.content.followers, 386);
+    assert.deepEqual(v.body.funnel.map((f: any) => [f.value, f.source]), [[9, 'daily'], [6, 'daily'], [1, 'week']]);
+    assert.equal(v.body.revenue.value, 9800);
+    assert.equal(v.body.revenue.status, 'confirmed');
+    assert.equal(await prisma.opsPostMetric.count({ where: { grantId: g.grantId, scope: 'week' } }), 1);
+
+    const rv = await api('GET', `/api/ops-plan/grants/${g.grantId}/weeks/1/review`, { token });
+    assert.equal(rv.body.summary.plays, 11080);
+    assert.equal(rv.body.summary.deals, 1);
+    assert.deepEqual(rv.body.missing, [], '填了账号整周数不再逐条追问');
+    assert.equal(rv.body.missingFollowers, false);
+    const d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    const k = Object.fromEntries(d.body.kpis.map((x: any) => [x.key, x]));
+    assert.equal(k.plays.value, 11080);
+    assert.equal(k.localShare.value, 52);
+    assert.equal(d.body.funnel.weeks[0].deals, 1);
+    assert.equal(d.body.funnel.weeks[0].source, 'week');
+    assert.equal(d.body.business.find((x: any) => x.key === 'revenue').periodLabel, '第 1 周');
+
+    // 清空按周填的一项，回到每天的合计。
+    v = await api('PUT', url, { token, body: { funnel: { deals: null } } });
+    assert.deepEqual(v.body.funnel.map((f: any) => f.source), ['daily', 'daily', 'daily']);
+    assert.equal((await api('PUT', url, { token, body: {} })).status, 400);
+    assert.equal((await api('PUT', url, { token, body: { content: { completionRate: 120 } } })).status, 400);
+    assert.equal((await api('PUT', url, { token, body: { content: { plays: 1 }, recognitionId: 'nope' } })).body.code, 'OPS_RECOGNITION_NOT_FOUND');
+    assert.equal((await api('PUT', `/api/ops-plan/grants/${g.grantId}/weeks/3/fill`, { token, body: { followers: 1 } })).body.code, 'OPS_WEEK_NOT_STARTED');
+    const other = await newUser();
+    assert.equal((await api('GET', url, { token: other.token })).status, 404);
+  });
+});
+
+describe('每条点评', () => {
+  test('只给有回填的写；数字对不上的不出；数字改了旧点评不显示；失败与次数', async () => {
+    const { token, g, w1 } = await setup();
+    const [a, b, c] = w1;
+    await prisma.casefileOrder.updateMany({ where: { id: { in: [a.id, b.id, c.id] } }, data: { opsStatus: 'published' } });
+    const put = (id: string, m: Record<string, number>) => api('PUT', `/api/ops-plan/grants/${g.grantId}/tasks/${id}/metrics`, { token, body: { platform: 'douyin', metrics: m } });
+    await put(a.id, { plays: 1000, completionRate: 30 });
+    await put(b.id, { plays: 3000, completionRate: 40 });
+    let d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    const post = (id: string) => d.body.posts.find((p: any) => p.taskId === id);
+    assert.equal(post(a.id).commentPending, true);
+    assert.equal(post(a.id).comment, null);
+
+    let seen = '';
+    __setOpsCommentModelForTest(async ({ user }) => {
+      seen = user;
+      return { live: true, attempts: 1, data: { comments: [{ id: a.id, text: '完播率 30%，刚好压线，开头再短一点' }, { id: b.id, text: '有 12 人私信问价，值得多拍' }] } };
+    });
+    const r = await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: { taskIds: [a.id, b.id, c.id] } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.ok(seen.includes(`id=${a.id}`) && seen.includes('完播率 30%'), seen);
+    assert.deepEqual(r.body.comments.map((x: any) => [x.taskId, x.comment.by]), [[a.id, '诸葛']]);
+    assert.deepEqual(r.body.skipped.map((x: any) => [x.taskId, x.reason]).sort(), [[b.id, 'unchecked'], [c.id, 'no_metrics']].sort());
+    d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    assert.equal(post(a.id).comment.text, '完播率 30%，刚好压线，开头再短一点');
+    assert.equal(post(b.id).comment, null);
+    assert.equal(post(b.id).commentPending, true);
+    // 已是最新的不再写。
+    const again = await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: { taskIds: [a.id] } });
+    assert.deepEqual(again.body.skipped, [{ taskId: a.id, reason: 'fresh' }]);
+    // 数字改了，旧点评不显示。
+    await put(a.id, { plays: 1500 });
+    d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    assert.equal(post(a.id).comment, null);
+    assert.equal(post(a.id).commentPending, true);
+
+    __setOpsCommentModelForTest(async () => ({ live: false, attempts: 0, data: null }));
+    assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: {} })).body.code, 'AI_UNAVAILABLE');
+    __setOpsCommentModelForTest(async () => ({ live: true, attempts: 2, data: null }));
+    assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: {} })).body.code, 'OPS_COMMENT_FAILED');
+    await prisma.opsPlanGrant.update({ where: { id: g.grantId }, data: { commentDate: dateKey(), commentCount: 5 } });
+    assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: {} })).status, 429);
+    assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/comments`, { token, body: { taskIds: ['nope'] } })).status, 404);
+  });
+});
+
+describe('经营数据（已确认 / 待确认）', () => {
+  test('叫法与项目按经营形态；用户填的已确认；对话里记下的待确认，确认要带 ref', async () => {
+    const { token, g, w1 } = await setup();
+    let r = await api('GET', '/api/ops-plan/biz', { token });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(r.body.items.map((x: any) => x.label), ['营业额', '客单价', '新客占比', '复购率']);
+    const f = await newUser();
+    await setProfile(f.token, 'manufacturing', ['factory']);
+    assert.deepEqual((await api('GET', '/api/ops-plan/biz', { token: f.token })).body.items.map((x: any) => x.label), ['出货额', '平均订单金额', '返单率', '回款周期']);
+
+    r = await api('PUT', '/api/ops-plan/biz/revenue', { token, body: { value: 42000, month: '2026-11' } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    let rev = r.body.items.find((x: any) => x.key === 'revenue');
+    assert.deepEqual([rev.value, rev.periodLabel, rev.status, rev.source.kind], [42000, '11 月', 'confirmed', 'manual']);
+
+    assert.equal((await api('PUT', '/api/ops-plan/biz/repurchase_rate', { token, body: { value: 30, origin: 'chat' } })).body.code, 'SESSION_NOT_FOUND');
+    const o = await prisma.casefileOrder.findUnique({ where: { id: w1[0].id }, select: { userId: true, tenantId: true } });
+    const sess = await prisma.session.create({ data: { userId: o!.userId!, tenantId: o!.tenantId!, agentKey: 'general', title: '聊复购' } });
+    r = await api('PUT', '/api/ops-plan/biz/repurchase_rate', { token, body: { value: 30, origin: 'chat', sessionId: sess.id } });
+    let rp = r.body.items.find((x: any) => x.key === 'repurchase_rate');
+    assert.deepEqual([rp.value, rp.status, rp.source.kind, rp.source.ref], [30, 'pending', 'chat', sess.id]);
+    assert.equal((await api('POST', '/api/ops-plan/biz/repurchase_rate/confirm', { token, body: { ref: 'stale' } })).body.code, 'OPS_BIZ_CHANGED');
+    r = await api('POST', '/api/ops-plan/biz/repurchase_rate/confirm', { token, body: { ref: rp.ref } });
+    rp = r.body.items.find((x: any) => x.key === 'repurchase_rate');
+    assert.equal(rp.status, 'confirmed');
+    assert.equal((await api('POST', '/api/ops-plan/biz/repurchase_rate/confirm', { token: f.token, body: { ref: rp.ref } })).body.code, 'OPS_BIZ_CHANGED', '别人的确认不了');
+
+    assert.equal((await api('PUT', '/api/ops-plan/biz/repurchase_rate', { token, body: { value: 120 } })).status, 400);
+    assert.equal((await api('PUT', '/api/ops-plan/biz/profit', { token, body: { value: 1 } })).status, 404);
+    const d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    assert.equal(d.body.business.find((x: any) => x.key === 'revenue').value, 42000);
+    assert.equal(d.body.sources.find((s: any) => s.key === 'finance').state, 'has');
   });
 });

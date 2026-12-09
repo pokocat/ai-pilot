@@ -12,7 +12,7 @@ import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { structuredMetered } from '../llm/gateway.js';
 import { OPS_CONTENT_KEYS, OPS_MODEL_DAILY_LIMIT, OPS_PLATFORMS, opsContentLabel, opsFunnelLabels, opsMetricBase, opsMetricLabel } from '../data/opsPlan.js';
-import { appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
+import { accountByGrant, accountTotal, appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { draftTopics, loadOpsPrompt, rulesFor, shanghaiClock, writeTopics } from './opsTopics.js';
@@ -94,26 +94,67 @@ export function withDerived(m: OpsPostMetrics): OpsPostMetrics {
   return n;
 }
 
-export function weekSummary(posts: PostForSummary[], daily: DailyForSummary[], followers: number | null): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean } {
+export type FunnelKey = 'leads' | 'consults' | 'deals';
+export type WeekFunnel = Partial<Record<FunnelKey, number>>;
+/** 按周回填（MFill）存的线索三步。 */
+export const weekFunnelOf = (j: unknown): WeekFunnel => {
+  const o = (j && typeof j === 'object' ? j : {}) as Record<string, unknown>;
+  const out: WeekFunnel = {};
+  for (const k of ['leads', 'consults', 'deals'] as const) if (typeof o[k] === 'number') out[k] = o[k] as number;
+  return out;
+};
+
+/**
+ * 一周的数字。两种粒度不相加：account（账号整周数，各平台已合计）里有的项覆盖按条加起来的；
+ * funnel（按周填的线索三步）里有的项覆盖「今天」页每天填的合计。
+ */
+export function weekSummary(
+  posts: PostForSummary[], daily: DailyForSummary[], followers: number | null,
+  extra: { account?: OpsPostMetrics | null; funnel?: WeekFunnel | null } = {},
+): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean; known: Record<FunnelKey, boolean> } {
   const ms = posts.map((p) => p.metrics).filter((m): m is OpsPostMetrics => !!m).map(withDerived);
   const withPlays = ms.filter((m) => typeof m.plays === 'number');
-  const plays = withPlays.reduce((a, m) => a + m.plays!, 0);
   const visits = ms.filter((m) => typeof m.profileVisits === 'number');
+  const published = posts.filter((p) => p.published).length;
+  let plays = withPlays.reduce((a, m) => a + m.plays!, 0);
+  let avgPlays = withPlays.length ? Math.round(plays / withPlays.length) : null;
+  let completionRate = weightedRate(ms, 'completionRate');
+  let localShare = weightedRate(ms, 'localShare');
+  let engagementRate = weightedRate(ms, 'engagementRate');
+  let followersGained = ms.reduce((a, m) => a + (m.followersGained ?? 0), 0);
+  let profileVisits = visits.length ? visits.reduce((a, m) => a + m.profileVisits!, 0) : null;
+  const acc = extra.account ? withDerived(extra.account) : null;
+  if (acc) {
+    if (typeof acc.plays === 'number') {
+      plays = acc.plays;
+      const n = published || withPlays.length;
+      avgPlays = n ? Math.round(acc.plays / n) : null;
+    }
+    if (typeof acc.completionRate === 'number') completionRate = acc.completionRate;
+    if (typeof acc.localShare === 'number') localShare = acc.localShare;
+    if (typeof acc.engagementRate === 'number') engagementRate = acc.engagementRate;
+    if (typeof acc.followersGained === 'number') followersGained = acc.followersGained;
+    if (typeof acc.profileVisits === 'number') profileVisits = acc.profileVisits;
+  }
+  const f = extra.funnel ?? {};
+  const pick = (k: FunnelKey) => (typeof f[k] === 'number' ? f[k]! : daily.reduce((a, d) => a + d[k], 0));
+  const known = { leads: daily.length > 0 || f.leads != null, consults: daily.length > 0 || f.consults != null, deals: daily.length > 0 || f.deals != null };
   return {
     planned: posts.length,
-    published: posts.filter((p) => p.published).length,
+    published,
     plays,
-    avgPlays: withPlays.length ? Math.round(plays / withPlays.length) : null,
-    completionRate: weightedRate(ms, 'completionRate'),
-    localShare: weightedRate(ms, 'localShare'),
-    engagementRate: weightedRate(ms, 'engagementRate'),
-    followersGained: ms.reduce((a, m) => a + (m.followersGained ?? 0), 0),
+    avgPlays,
+    completionRate,
+    localShare,
+    engagementRate,
+    followersGained,
     followers,
-    profileVisits: visits.length ? visits.reduce((a, m) => a + m.profileVisits!, 0) : null,
-    leads: daily.reduce((a, d) => a + d.leads, 0),
-    consults: daily.reduce((a, d) => a + d.consults, 0),
-    deals: daily.reduce((a, d) => a + d.deals, 0),
-    hasDaily: daily.length > 0,
+    profileVisits,
+    leads: pick('leads'),
+    consults: pick('consults'),
+    deals: pick('deals'),
+    hasDaily: known.leads || known.consults || known.deals,
+    known,
   };
 }
 
@@ -127,9 +168,9 @@ export function judgeTargets(metrics: { key: string; threshold: number | null }[
       case 'local_play_share': return s.localShare;
       case 'followers': return s.followers;
       case 'profile_visits': return s.profileVisits;
-      case 'leads': return s.hasDaily ? s.leads : null;
-      case 'consults': return s.hasDaily ? s.consults : null;
-      case 'deals': return s.hasDaily ? s.deals : null;
+      case 'leads': return s.known.leads ? s.leads : null;
+      case 'consults': return s.known.consults ? s.consults : null;
+      case 'deals': return s.known.deals ? s.deals : null;
       default: return null;
     }
   };
@@ -167,9 +208,11 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     where: { userId: row.userId!, tenantId: row.tenantId!, date: { gte: r.startDate, lte: r.endDate } },
     select: { leads: true, consults: true, deals: true },
   });
-  const summary = weekSummary(weekTasks.map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, review?.followers ?? null);
+  const account = accountTotal((await accountByGrant(row.id)).get(week) ?? []);
+  const summary = weekSummary(weekTasks.map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, review?.followers ?? null,
+    { account, funnel: weekFunnelOf(review?.funnelJson) });
   const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary, form);
-  const { avgPlays: _a, profileVisits: _p, hasDaily: _h, ...publicSummary } = summary;
+  const { avgPlays: _a, profileVisits: _p, hasDaily: _h, known: _k, ...publicSummary } = summary;
   const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o));
   const applied = appliedOf(review);
   const appliedIds = new Set(applied.map((a) => a.adjustmentId));
@@ -188,7 +231,8 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
     applied: applied.filter((x) => x.taskId),
     generatedAt: review?.generatedAt?.toISOString() ?? null,
     canGenerate: row.status === 'active' && canReviewWeek(startDate, week, today),
-    missing: weekTasks.filter((t) => t.status === 'published' && !(t.metrics && Object.keys(normalizeMetrics(t.metrics)).length))
+    // 填了账号整周数的周，不再逐条追问。
+    missing: account ? [] : weekTasks.filter((t) => t.status === 'published' && !(t.metrics && Object.keys(normalizeMetrics(t.metrics)).length))
       .map((t) => ({ taskId: t.id, title: t.title, date: t.date })),
     missingFollowers: (review?.followers ?? null) == null,
     funnelLabels: opsFunnelLabels(form),

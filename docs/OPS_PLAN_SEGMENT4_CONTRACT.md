@@ -75,6 +75,47 @@ interface OpsTaskMetricsView {
 
 复盘、数据页用的每条数字 = `total`。
 
+### 2.3 按账号填整周（画板 3.7 MFill，2026-12-09 补）
+
+和 2.1 按条回填并存，存进同一张表 `ops_post_metric`，用 `scope` 标粒度：`post`（一条内容、一个平台，`taskId` 必有）、`week`（一个账号一整周，`week` 必有、`taskId` 为空）。
+
+`GET /api/ops-plan/grants/:id/weeks/:week/fill` → `OpsWeekFillView`；`PUT` 同一路径，body `OpsWeekFillWrite`，返回 `OpsWeekFillView`。
+
+```ts
+interface OpsWeekFillView {
+  week: number; startDate: string; endDate: string;
+  formLine: string | null;                 // 「悦己美甲 · 本地门店」
+  content: {
+    fields: { key: string; label: string; unit: string }[];  // 播放、完播率、互动、粉丝，加方案用到的同城占比 / 主页访问 / 互动率
+    platforms: { platform: OpsPlatform; label: string; values: OpsPostMetrics; source: 'manual' | 'screenshot'; at: string }[];
+    followers: number | null;              // 账号粉丝总数（同第三段，记在这一周）
+    fromPosts: OpsPostMetrics | null;      // 这一周按条回填加起来的
+    total: OpsPostMetrics | null;          // 这一周采用的数（规则见下）
+  };
+  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | null; daily: number | null }[];
+  revenue: OpsBizRow;                      // 本周营业额 / 出货额…（叫法按经营形态），选填
+}
+interface OpsWeekFillWrite {
+  platform?: OpsPlatform;                  // content 用；缺省 other（未分平台）
+  content?: { plays?; completionRate?; interactions?; engagementRate?; localShare?; followersGained?; profileVisits? };
+  followers?: number | null;
+  funnel?: { leads?: number | null; consults?: number | null; deals?: number | null };  // null = 不用按周的数，回到每天合计
+  revenue?: number | null;                 // null 不改
+  recognitionId?: string | null;           // 截图识别号（第 3 节），带了来源记成「截图识别」
+}
+```
+
+- 内容数据每次保存追加一条，同平台没传的项沿用上一条；识别出的 `followers` 填进 `followers`。
+- 线索三步：GET 预填「今天」页每天填的合计（`source:'daily'`）；用户改了就存成按周的数（`source:'week'`），以它为准；传 `null` 清掉回到每天合计。
+- 只能填已经开始的周，否则 409 `OPS_WEEK_NOT_STARTED`；什么都没传 400。
+
+**两种粒度不重复计数（数据页、复盘、行业对比同一条规则）**：
+1. 一周之内：账号整周数里有的项，以它为准；没有的项用按条加起来的。两者绝不相加。多个平台的账号整周数先合起来（计数相加、比例按播放加权）。
+2. 线索三步：按周填了的项以它为准，没填的项用「今天」页每天的合计。
+3. 跨周（数据页「本阶段」「全部」）：先按第 1、2 条算出每周的数，再按周合起来。
+4. 行业对比的窗口（近 4 周）：整周都在窗口里、又填了账号整周数的周，那一周按第 1 条合成一个数；其余按条算。线索按「今天」页每天的合计（按周填的线索不进对比，窗口对不齐）。
+5. 复盘：填了账号整周数的周，`missing` 为空，不再逐条追问；「平均每条播放」= 账号整周播放 ÷ 已发布条数。
+
 ## 3. 截图识别
 
 `POST /api/ops-plan/grants/:id/metrics/recognize`（multipart，字段 `file` 一张图，`taskId` 可选）
@@ -121,13 +162,16 @@ interface OpsDataView {
     taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null;
     metrics: OpsPostMetrics | null; platforms: OpsPlatform[];
     source: { kind: 'manual' | 'screenshot' | 'mixed' | 'none'; at: string | null };
+    comment: { text: string; by: string; at: string } | null;   // 4.2；按当前数字写的才有
+    commentPending: boolean;              // 有回填、还没有按当前数字写的点评
   }[];
   funnel: {
     labels: [string, string, string];      // 1.2 的叫法
     form: string | null;                  // 经营形态 key
-    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number }[];
+    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number;
+             source: 'week' | 'daily' | null; at: string | null }[];   // week = MFill 按周填的；daily = 每天的合计
   };
-  business: { key: string; label: string; unit: string; value: number | null; weekStart: string | null }[];  // 现有 /biz-metrics，只读
+  business: OpsBizRow[];                  // 4.1
   bench: OpsBenchRow[];                   // 第 5 节
   sources: { key: string; label: string; covers: string; state: 'has' | 'none'; at: string | null }[];   // 六类基础来源
 }
@@ -135,8 +179,59 @@ interface OpsDataView {
 
 - `kpis` 固定顺序：播放、完播率、互动、粉丝，再加 1.1 规则里多出的那一项（同城占比或主页访问）。
 - 「互动」卡片给次数；没有次数只有互动率时给互动率，`unit` 写 `%`。
-- 线索三步按周取「今天」页每天填的合计（`CasefileMetric`），`filledDays` 是这周填了几天；一天都没填为 `null`，不写 0。
-- 「诸葛的点评」列（每条一句）本段不做，见第 9 节。
+- 线索三步按周取「今天」页每天填的合计（`CasefileMetric`），`filledDays` 是这周填了几天；一天都没填为 `null`，不写 0。按周填了（2.3）的项以按周的为准，`source` 标出来。
+- 卡片和趋势的数按 2.3 的规则合起来，来源里也算上账号整周数。
+
+### 4.1 经营数据（画板 4.3「经营数据」，2026-12-09 补）
+
+```ts
+interface OpsBizRow {
+  key: string;            // revenue | avg_order_value | new_customer_share | repurchase_rate | payment_cycle
+  label: string;          // 按经营形态
+  unit: string;           // 元 / % / 天
+  periodLabel: string | null;   // 「11 月」「第 3 周」；null = 当前值
+  value: number | null;
+  status: 'confirmed' | 'pending' | null;
+  source: { kind: 'manual' | 'screenshot' | 'chat' | 'document' | 'none'; ref: string | null; at: string | null };
+  ref: string | null;     // 确认时带回
+}
+```
+
+| 经营形态 | 出哪几项（叫法） |
+|---|---|
+| 本地门店 | 营业额、客单价、新客占比、复购率 |
+| 工厂与制造、批发贸易 | 出货额、平均订单金额、返单率、回款周期 |
+| 电商 | 销售额、客单价、新客占比、复购率 |
+| 专业服务 | 营收、客单价、续约率、回款周期 |
+| 个人 IP | 收入、客单价、新客占比、复购率 |
+| 没确认形态 | 营业额、客单价、复购率 |
+
+画板只画了本地门店和工厂两套，其余照声量AI 取值表补。
+
+- `GET /api/ops-plan/biz` → `{ items: OpsBizRow[] }`
+- `PUT /api/ops-plan/biz/:key`，body `{ value, month?: 'YYYY-MM', origin?: 'user' | 'chat', sessionId? }` → `{ items }`。用户填的直接是已确认；`origin:'chat'` 必须带本人的 `sessionId`（否则 404 `SESSION_NOT_FOUND`），记成待确认、来源「对话」（画板「诸葛记下 · 12-03 对话」）。第五段参谋在对话里记下的走这里。
+- `POST /api/ops-plan/biz/:key/confirm`，body `{ ref }` → `{ items }`。`ref` 不是这一项当前那条时 409 `OPS_BIZ_CHANGED`（刷新再确认）。
+- 每次写追加一条（`ops_biz_metric`），显示的是这一项最新写的那条。比例 0–100，金额、天数非负；没有这一项 404 `OPS_BIZ_METRIC_NOT_FOUND`。MFill 的「本周营业额」写的是期为这一周的一条。
+- 现有 `/biz-metrics`（经营周报，项目来自运营录入的行业基准表）不动，数据页不再读它（见第 9 节第 3 条）。
+
+### 4.2 每条点评（画板 4.3「诸葛的点评」，2026-12-09 补）
+
+`POST /api/ops-plan/grants/:id/comments`，body `{ taskIds?: string[] }`（不传 = 所有有回填、还没有最新点评的）→ `OpsCommentsResult`
+
+```ts
+interface OpsCommentsResult {
+  comments: { taskId: string; comment: { text: string; by: string; at: string } }[];
+  skipped: { taskId: string; reason: 'no_metrics' | 'fresh' | 'unchecked' }[];
+}
+```
+
+- 署名 `by` 是主理参谋「诸葛」。
+- 给模型的只有这条的回填数字、同一周其他条的平均、所在阶段的达标线和代码算好的差值；模型只写一句话。
+- 点评里出现的数字必须都在给它的数字里（1 到 9 的计数除外），否则这条丢掉，记 `unchecked`，不出假点评；没回填的不出点评（`no_metrics`）。
+- 点评存在任务上，带依据的指纹；回填改了，旧点评不再显示（`comment:null`，`commentPending:true`），要重新生成。
+- 前端在数据页看到 `commentPending` 的条时调一次即可；一次最多 12 条（日期近的先），每份开通每天 5 次，超了 429 `COMMENT_DAILY_LIMIT`。
+- 没接真实模型 503 `AI_UNAVAILABLE`；模型没给出结果 502 `OPS_COMMENT_FAILED`；任务不属于这份开通 404。
+- 提示词 `server/prompts/ops-plan-post-comment.md`。
 
 ## 5. 和行业比
 
@@ -185,7 +280,11 @@ interface OpsWeekReviewView {
 
 | 表 | 字段 |
 |---|---|
-| `ops_post_metric`（新） | `id, tenantId, userId, grantId, taskId, platform, metricsJson, source('manual'\|'screenshot'), recognitionId?, createdAt`；索引 `(taskId, platform, createdAt)` |
+| `ops_post_metric`（新） | `id, tenantId, userId, grantId, scope('post'\|'week'), taskId?, week?, platform, metricsJson, source('manual'\|'screenshot'), recognitionId?, createdAt`；索引 `(taskId, platform, createdAt)`、`(grantId, week)` |
+| `ops_biz_metric`（新） | `id, tenantId, userId, key, period('' \| 'month:YYYY-MM' \| 'week:<grantId>:<n>'), value, status('confirmed'\|'pending'), sourceKind, sourceRef?, confirmedAt?, createdAt` |
+| `ops_plan_week_review` 加 | `funnelJson`（MFill 按周填的线索三步） |
+| `casefile_order` 加 | `opsCommentJson`（每条点评 `{ text, by, hash, at }`） |
+| `ops_plan_grant` 加 | `commentDate, commentCount`（点评每天 5 次） |
 | `ops_metric_recognition`（新） | `id, tenantId, userId, grantId, taskId?, imageKey, platform?, period?, fieldsJson, live Boolean, createdAt` |
 | `ops_plan_grant` 加 | `recognizeDate, recognizeCount`（每天 20 次） |
 | `casefile_order.opsMetricsJson` | 改为缓存：每次写 `ops_post_metric` 后重算成 `total` |
@@ -195,13 +294,13 @@ interface OpsWeekReviewView {
 ## 9. 对不上的地方
 
 1. **每条内容的数据存在军师**（2026-12-09 与声量AI 后端对齐）：只存军师，按 `taskId` 关联声量AI 的制作记录（一对一，回执带 `workId`），发布时间和平台走已有的 `published` 回执。声量AI 不存、不另开读接口，会把他们设计文档 §4.2「内容数据真值在声量AI」改掉。制作记录里用户填的作品链接现在不进回执；画板没用到，军师也不要（回执写法已冻结）。
-2. **回填的粒度**：画板 3.7 `MFill` 是按账号填整周总数；统筹定的是每条内容、每个平台一份。按统筹做：周页的卡片由每条加起来，粉丝总数仍按周填。MFill 的「线索与成交」三项不在回填里写，仍以「今天」页每天填的为准（一份数据只存一处）；MFill 里显示为按天合计、只读。
-3. **经营数据**：画板 4.3 的营业额、客单价等走现有 `/biz-metrics`（可填的项来自运营录入的行业基准表，表空就没有可填的）。画板的「已确认 / 待确认」状态现有接口没有，本段不做。
+2. **回填的粒度**（2026-12-09 统筹补定）：照画板两种都支持，按条（2.1）和按账号整周（2.3，MFill）并存，汇总规则见 2.3。MFill 的线索三步预填「今天」页每天的合计，用户改了以按周的为准。
+3. **经营数据**（2026-12-09 补）：照画板做成按经营形态的几项、带已确认 / 待确认（4.1），存新表 `ops_biz_metric`。现有 `/biz-metrics` 经营周报（项目来自运营录入的行业基准表，进对话上下文）不动，两边的营业额是两份数据；要不要合成一份需要统筹定。
 4. **行业对比的缺口**：
    - 平台内同行：现在开通的用户很少，按 10 人门槛，上线初期几乎都会是「暂无对比」。
    - `IndustryBenchmark`：运营目录，生产库里有哪些行业、哪些指标我没查（不碰生产库），需要运营确认；内容类指标（完播率、互动率、同城占比、每千次播放的线索）它没有，也没有外部来源。
    - 画板「粉丝 1 千以内的账号」这一层分组：样本更少，本段不分。
-5. **「诸葛的点评」**（每条内容一句）和画板 4.3 顶部的「诸葛：…」：顶部取最近一份复盘的第一句判断，不另调模型；每条一句本段不做，要做需要另一次模型调用。
-6. **数据来源分区**：六类基础来源的状态按有没有数据算；「授权接入」两类恒为「待上线」，「上线时通知我」本段不做。
-7. **截图识别只读每条内容或账号的数字**，表格（xlsx）识别本段不做。
+5. **「诸葛的点评」**：每条一句已做（4.2）；画板 4.3 顶部的「诸葛：…」取最近一份复盘的第一句判断，不另调模型。
+6. **数据来源分区**：六类基础来源的状态按有没有数据算；「授权接入」两类画板标了「待上线」，前端照画板放占位，「上线时通知我」只做按钮的样子，不存、不通知。
+7. **表格识别**：画板 4.3 数据来源里「上传截图或表格」**没有标待上线**，「财务经营」还画了「《11 月流水.xlsx》AI 整理中」。本段只做了截图，表格（xlsx）识别没做，已报统筹。
 8. **周复盘「已制作的内容将重新进入待确认」**（画板 4.4）：军师的下周调整只改还没开始制作的任务（统筹第三段定的）。要照画板改已做好的，声量AI 得加「做好的内容因计划调整回到待确认」，回执也要改，需统筹拍板；现在按只改未开始的做，声量AI 不用动。

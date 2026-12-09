@@ -311,7 +311,7 @@ export function stageViews(row: OpsPlanGrant, counts: Map<number, number>): OpsP
 export const ORDER_SELECT = {
   id: true, date: true, contentType: true, stageIndex: true, done: true,
   opsTopicJson: true, opsMaterial: true, opsStatus: true, opsStatusAt: true, opsStartedAt: true,
-  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true,
+  opsMetricsJson: true, opsAdjustJson: true, opsSwappedAt: true, opsProductionJson: true, opsCommentJson: true,
 } as const;
 export type OrderRow = Prisma.CasefileOrderGetPayload<{ select: typeof ORDER_SELECT }>;
 

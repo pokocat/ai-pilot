@@ -92,7 +92,7 @@ type Entry = { platform: string; metricsJson: Prisma.JsonValue; source: string; 
 
 async function currentEntries(db: Tx | typeof prisma, taskId: string): Promise<Map<string, Entry>> {
   const rows = await db.opsPostMetric.findMany({
-    where: { taskId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    where: { taskId, scope: 'post' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { platform: true, metricsJson: true, source: true, createdAt: true },
   });
   const cur = new Map<string, Entry>();
@@ -111,7 +111,7 @@ export async function appendPostMetric(tx: Tx, args: {
   const merged = { ...prev, ...normalizeMetrics(args.metrics) };
   await tx.opsPostMetric.create({
     data: {
-      tenantId: args.user.tenantId, userId: args.user.id, grantId: args.grantId, taskId: args.taskId,
+      tenantId: args.user.tenantId, userId: args.user.id, grantId: args.grantId, scope: 'post', taskId: args.taskId,
       platform: args.platform, metricsJson: merged as Prisma.InputJsonValue, source: args.source,
       recognitionId: args.recognitionId ?? null,
     },
@@ -165,7 +165,7 @@ export async function taskMetricsView(user: Actor, grantId: string, taskId: stri
   const row = await userGrant(user, grantId);
   await ownTask(user, row.id, taskId);
   const rows = await prisma.opsPostMetric.findMany({
-    where: { taskId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    where: { taskId, scope: 'post' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { platform: true, metricsJson: true, source: true, createdAt: true },
   });
   const byPlatform = new Map<string, typeof rows>();
@@ -189,15 +189,16 @@ export async function taskMetricsView(user: Actor, grantId: string, taskId: stri
 /** 数据页用：每条任务各平台的当前值、来源与最近填写时间。 */
 export async function currentByGrant(grantId: string): Promise<Map<string, { platform: OpsPlatform; metrics: OpsPostMetrics; source: OpsMetricSourceKind; at: Date }[]>> {
   const rows = await prisma.opsPostMetric.findMany({
-    where: { grantId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    where: { grantId, scope: 'post' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     select: { taskId: true, platform: true, metricsJson: true, source: true, createdAt: true },
   });
   const out = new Map<string, { platform: OpsPlatform; metrics: OpsPostMetrics; source: OpsMetricSourceKind; at: Date }[]>();
   for (const r of rows) {
+    if (!r.taskId) continue;
     const list = out.get(r.taskId) ?? [];
     if (list.some((x) => x.platform === r.platform)) continue;
     list.push({ platform: r.platform as OpsPlatform, metrics: r.metricsJson as OpsPostMetrics, source: r.source as OpsMetricSourceKind, at: r.createdAt });
-    out.set(r.taskId, list);
+    out.set(r.taskId!, list);
   }
   return out;
 }
@@ -286,4 +287,66 @@ export async function recognizeScreenshot(user: Actor, grantId: string, args: { 
     recognitionId: rec.id, platform, period: out.data!.period ?? null,
     fields: fields.map((f) => (f.key === 'leads' ? { ...f, label: labels[0] } : f)), readCount,
   };
+}
+
+// —— 按账号填整周（画板 MFill） ——
+// 一周的合计规则：账号整周总数里有的项，以它为准；没有的项用每条内容加起来。两种粒度绝不相加。
+// 线索三步：MFill 按周填了就以它为准，否则按「今天」页每天填的合计。粉丝总数照旧记在那一周。
+
+export type AccountEntry = { platform: OpsPlatform; metrics: OpsPostMetrics; source: OpsMetricSourceKind; at: Date };
+/** 账号整周能填的项（不含第一步线索：线索三步按周另填）。 */
+export const WEEK_ACCOUNT_KEYS: OpsPostMetricKey[] = ['plays', 'completionRate', 'interactions', 'engagementRate', 'localShare', 'followersGained', 'profileVisits'];
+
+/** 每周、每个平台的账号整周当前值。 */
+export async function accountByGrant(grantId: string): Promise<Map<number, AccountEntry[]>> {
+  const rows = await prisma.opsPostMetric.findMany({
+    where: { grantId, scope: 'week' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { week: true, platform: true, metricsJson: true, source: true, createdAt: true },
+  });
+  const out = new Map<number, AccountEntry[]>();
+  for (const r of rows) {
+    if (r.week == null) continue;
+    const list = out.get(r.week) ?? [];
+    if (list.some((x) => x.platform === r.platform)) continue;
+    list.push({ platform: r.platform as OpsPlatform, metrics: r.metricsJson as OpsPostMetrics, source: r.source as OpsMetricSourceKind, at: r.createdAt });
+    out.set(r.week, list);
+  }
+  return out;
+}
+
+/** 一周各平台账号整周数合起来（计数相加、比例按播放加权）。 */
+export const accountTotal = (list: AccountEntry[]): OpsPostMetrics | null => totalOf(list.map((x) => x.metrics));
+
+/** 一周的合计：账号整周有的项覆盖每条加起来的，不相加。 */
+export function mergeWeek(postAgg: OpsPostMetrics | null, account: OpsPostMetrics | null): OpsPostMetrics | null {
+  if (!account || !Object.keys(account).length) return postAgg;
+  const out: OpsPostMetrics = { ...(postAgg ?? {}) };
+  for (const k of WEEK_ACCOUNT_KEYS) if (typeof account[k] === 'number') out[k] = account[k];
+  return out;
+}
+
+export async function appendWeekAccount(tx: Tx, args: {
+  user: Actor; grantId: string; week: number; platform: OpsPlatformKey; metrics: OpsPostMetrics; source: OpsMetricSourceKind; recognitionId?: string | null;
+}): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsweekacct:${args.grantId}:${args.week}`}))`;
+  const prev = await tx.opsPostMetric.findFirst({
+    where: { grantId: args.grantId, scope: 'week', week: args.week, platform: args.platform }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { metricsJson: true },
+  });
+  const clean: OpsPostMetrics = {};
+  for (const k of WEEK_ACCOUNT_KEYS) if (typeof args.metrics[k] === 'number') clean[k] = args.metrics[k];
+  await tx.opsPostMetric.create({
+    data: {
+      tenantId: args.user.tenantId, userId: args.user.id, grantId: args.grantId, scope: 'week', week: args.week, taskId: null,
+      platform: args.platform, metricsJson: { ...((prev?.metricsJson as OpsPostMetrics) ?? {}), ...clean } as Prisma.InputJsonValue,
+      source: args.source, recognitionId: args.recognitionId ?? null,
+    },
+  });
+}
+
+/** 识别号必须是本人在这份开通下的。 */
+export async function assertRecognition(user: Actor, grantId: string, recognitionId: string | null | undefined): Promise<void> {
+  if (!recognitionId) return;
+  const rec = await prisma.opsMetricRecognition.findFirst({ where: { id: recognitionId, grantId, userId: user.id }, select: { id: true } });
+  if (!rec) throw new OpsPlanError('没有这次识别', 404, 'OPS_RECOGNITION_NOT_FOUND');
 }

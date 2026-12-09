@@ -6,6 +6,13 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案第四段补：按账号填整周（MFill）、每条点评、经营数据待确认 · 影响面：`/api/ops-plan/grants/:id/weeks/:week/fill`、`/comments`、`/api/ops-plan/biz*`；数据页 `posts/funnel/business` 字段变化；全在开关 `ops-plan` 后
+
+- 照画板 3.7 支持按账号填整周，和按条回填并存，同表 `ops_post_metric` 用 `scope` 标粒度。一周里账号整周数有的项覆盖按条加起来的，两者不相加；数据页、复盘、行业对比同一条规则。线索三步预填「今天」每天的合计，用户改了以按周的为准（`ops_plan_week_review.funnelJson`）。
+- 画板 4.3「诸葛的点评」：模型只写话，依据是这条的回填、同周平均和阶段达标线；点评里有依据之外的数字就丢掉不出；回填改了旧点评不再显示。每天 5 次，提示词 `server/prompts/ops-plan-post-comment.md`。
+- 经营数据照画板按经营形态出几项，带已确认 / 待确认（新表 `ops_biz_metric`）；对话里记下的是待确认，确认要带 ref。数据页不再读 `/biz-metrics`，那个接口本身不动。
+- 测试：`opsPlanSegment4.test.ts` 新增 6 条。点评的真实模型效果未验。
+
 ### 2026-12-09 · 运营方案第四段：回填、截图识别、数据页、行业对比、复盘接回填 · 影响面：`/api/ops-plan/grants/:id/tasks/:taskId/metrics`、`/metrics/recognize`、`/data`；周回填与复盘视图；`structuredMetered` 可带图片；全在开关 `ops-plan` 后，小程序接口不变
 
 - 每条内容、每个平台各一份回填，每次填写追加一条（新表 `ops_post_metric`），没传的项沿用上一条；任务上的 `opsMetricsJson` 改为各平台合计的缓存（计数相加、比例按播放加权）。第三段周回填写进同一张表（不带平台记为「未分平台」），`consults` 照收存成 `leads`。

@@ -18,6 +18,9 @@ import { applyWeekAdjustments, backfillWeek, generateWeekReview, weekReviewView 
 import { receiptSchema, recordReceipt } from '../services/opsTaskEvents.js';
 import { recognizeScreenshot, taskMetricsView, writeTaskMetrics } from '../services/opsMetrics.js';
 import { opsDataView } from '../services/opsData.js';
+import { weekFillView, writeWeekFill } from '../services/opsWeekFill.js';
+import { generateComments } from '../services/opsComments.js';
+import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.js';
 import type { BizProfileMissingItem } from '../../../shared/contracts';
 
 function fail(reply: FastifyReply, error: unknown) {
@@ -184,6 +187,57 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     try {
       await requireOn(404);
       return await opsDataView(await userOf(req), req.params.id, req.query.range);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // —— 第四段补：按账号填整周（MFill）、每条点评、经营数据 ——
+
+  app.get<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/fill', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await weekFillView(await userOf(req), req.params.id, req.params.week);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { id: string; week: string } }>('/ops-plan/grants/:id/weeks/:week/fill', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const view = await writeWeekFill(user, req.params.id, req.params.week, req.body);
+      const b = (req.body ?? {}) as { platform?: string; recognitionId?: string };
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.weekfill', payload: { grantId: req.params.id, week: Number(req.params.week), platform: b.platform ?? null, screenshot: !!b.recognitionId } });
+      return view;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { id: string } }>('/ops-plan/grants/:id/comments', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await generateComments(await userOf(req), req.params.id, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.get('/ops-plan/biz', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return { items: await bizRows(await userOf(req)) };
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.put<{ Params: { key: string } }>('/ops-plan/biz/:key', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const items = await writeBizForUser(user, req.params.key, req.body);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.biz', payload: { key: req.params.key, origin: (req.body as { origin?: string } | null)?.origin ?? 'user' } });
+      return { items };
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post<{ Params: { key: string } }>('/ops-plan/biz/:key/confirm', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return { items: await confirmBizForUser(await userOf(req), req.params.key, req.body) };
     } catch (error) { return fail(reply, error); }
   });
 

@@ -4510,15 +4510,74 @@ export interface OpsDataView {
     taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null;
     metrics: OpsPostMetrics | null; platforms: OpsPlatform[];
     source: OpsDataSourceState;
+    /** 画板 4.3「诸葛的点评」：只在这条有回填、且点评是按当前数字写的时候有；数字改了就过期（null，commentPending=true）。 */
+    comment: OpsPostComment | null;
+    /** 有回填、还没有按当前数字写的点评：前端可调 POST …/comments 生成。 */
+    commentPending: boolean;
   }[];
   funnel: {
     labels: [string, string, string];
     form: string | null;
-    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number }[];
+    /** source：week = 按周回填（MFill）填的，以它为准；daily = 按「今天」页每天填的合计；null = 都没有。 */
+    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number; source: 'week' | 'daily' | null; at: string | null }[];
   };
-  business: { key: string; label: string; unit: string; value: number | null; weekStart: string | null }[];
+  /** 经营数据（画板 4.3）：叫法按经营形态，每项带已确认 / 待确认。 */
+  business: OpsBizRow[];
   bench: OpsBenchRow[];
   sources: { key: string; label: string; covers: string; state: 'has' | 'none'; at: string | null }[];
+}
+
+/** 每条内容的点评：模型只写话，里面的数字都来自这条的回填和阶段达标线。 */
+export interface OpsPostComment { text: string; by: string; at: string }
+/** POST /api/ops-plan/grants/:id/comments 的结果。skipped.reason：no_metrics 没回填 / fresh 已是最新 / unchecked 写出了回填里没有的数字，丢掉不出。 */
+export interface OpsCommentsResult {
+  comments: { taskId: string; comment: OpsPostComment }[];
+  skipped: { taskId: string; reason: 'no_metrics' | 'fresh' | 'unchecked' }[];
+}
+
+/** 经营数据一项（第四段补）。 */
+export interface OpsBizRow {
+  key: string;
+  label: string;          // 按经营形态：营业额 / 出货额 / 销售额…
+  unit: string;
+  periodLabel: string | null; // 「11 月」「第 3 周」；null = 当前值
+  value: number | null;
+  status: 'confirmed' | 'pending' | null; // pending = 参谋从对话 / 文件里记下的，等用户确认
+  source: { kind: 'manual' | 'screenshot' | 'chat' | 'document' | 'none'; ref: string | null; at: string | null };
+  ref: string | null;     // 确认时带回，防止确认到已被改过的值
+}
+/** PUT /api/ops-plan/biz/:key。origin=chat 时必须带本人的 sessionId，记成待确认。 */
+export interface OpsBizWrite { value: number; month?: string | null; origin?: 'user' | 'chat'; sessionId?: string }
+
+/** 画板 3.7 MFill：按账号填整周。GET/PUT /api/ops-plan/grants/:id/weeks/:week/fill。 */
+export interface OpsWeekFillView {
+  week: number;
+  startDate: string;
+  endDate: string;
+  formLine: string | null;
+  content: {
+    /** 播放、完播率、互动、粉丝，加方案用到的同城占比 / 主页访问 / 互动率。粉丝是账号粉丝总数。 */
+    fields: { key: string; label: string; unit: string }[];
+    /** 账号整周数，每个平台一份（当前值）。 */
+    platforms: { platform: OpsPlatform; label: string; values: OpsPostMetrics; source: OpsMetricSourceKind; at: string }[];
+    followers: number | null;
+    /** 这一周按条回填加起来的合计；账号整周没填的项按它算。 */
+    fromPosts: OpsPostMetrics | null;
+    /** 这一周的合计（账号整周有的项覆盖按条加起来的，两种粒度不相加）。 */
+    total: OpsPostMetrics | null;
+  };
+  /** 线索三步：value = 这周采用的数；daily = 「今天」里每天填的合计（预填用）。 */
+  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | null; daily: number | null }[];
+  /** 本周营业额（叫法按经营形态），选填。 */
+  revenue: OpsBizRow;
+}
+export interface OpsWeekFillWrite {
+  platform?: OpsPlatform;                    // content 必带；缺省 other
+  content?: Partial<Record<'plays' | 'completionRate' | 'interactions' | 'engagementRate' | 'localShare' | 'followersGained' | 'profileVisits', number>>;
+  followers?: number | null;
+  funnel?: Partial<Record<'leads' | 'consults' | 'deals', number | null>>; // null = 不用按周的数，回到每天合计
+  revenue?: number | null;                   // null 不改
+  recognitionId?: string | null;
 }
 
 /** 声量AI → 军师 POST /api/s2s/ops-plan-receipts（声量AI ops-plan-system-design.md §14.4）。 */
