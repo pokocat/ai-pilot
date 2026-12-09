@@ -188,21 +188,23 @@ interface OpsSpecialistCard {
   1. `POST /api/ops-plan/grants/:id/specialists/:key/requests`，body `{ text, clientRequestId }` → 在对话里落用户消息，再落一张这位参谋的确认卡（`action.type = 'specialist_run'`，`mode:'confirm'`，`params: { points }`），不调模型。没开放 409 `OPS_SPECIALIST_CLOSED`。
   2. 用户点确认（第 2.4 节的接口）→ 军师向声量AI **冻结**，按这张卡的消息 id 幂等；冻结成功才建生成任务。积分不够等冻结失败，卡片 `state:'failed'`，`result` 写声量AI 给的原因。
   3. 生成 `completed`（不是截断、失败、取消，正文非空）= **成功** → **结算**；其余 → **释放**。由定时任务 `ops-specialist-settle` 收口，失败会重试，声量AI 那边按消息 id 幂等。
-- 和声量AI 的接口（声量AI 后端 2026-12-09 的草案，军师已回复同意，待它确认两点后两边各进契约；鉴权同第三段契约 §6.5 的运营方案服务令牌）：
+- 和声量AI 的接口（声量AI 后端已实现，feat/ops-plan 64c4ff79c，写在它设计文档 §15.4、§16；鉴权同第三段契约 §6.5 的运营方案服务令牌，令牌没配回 503）：
 
 ```
 POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges          { messageId, uid, consultant }   冻结一次的价钱
 POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/commit    成功后结算
 POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release   失败时释放
   → 200 { messageId, status: 'held' | 'committed' | 'released', credits, payer: 'personal' | 'enterprise' }
-  → 402 INSUFFICIENT_CREDITS（积分不够）  503 OPS_PLAN_CONSULT_NOT_OPEN（没配价，不扣）  403 用户所在站点没有军师
-  → 409 OPS_PLAN_CONSULT_CHARGE_ENDED（release 之后再 commit）
+  → 402（积分不够；错误码是平台通用的那个，军师只按状态码判断）  503 OPS_PLAN_CONSULT_NOT_OPEN（价格配置 ops-plan.consult-price 没开，不扣）  403 用户所在站点没有军师
+  → 409 OPS_PLAN_CONSULT_CHARGE_ENDED（release 或冻结被清理之后再 commit）
 ```
 
-  - `messageId` = 这张确认卡的消息 id，冻结、结算、释放都按它幂等；`uid` 是账号中心 uid（`user.identityUid`）；`consultant` 只写进流水说明。
+  - `messageId` = 这张确认卡的消息 id，冻结、结算、释放都按它幂等；`uid` 是账号中心 uid（`user.identityUid`）；`consultant` 传这位参谋的稳定 key（`OpsSpecialistKey`，如 `poster`），声量AI 用它写流水说明、查覆盖价。
   - 付款方：用户有默认企业付款账户用企业积分，否则个人积分，不弹确认（声量AI 判断）。
-  - 声量AI 冻结 30 分钟没结算的自动释放；军师 commit 晚于自动释放收到 409 时当这次没收费，不补扣。
-  - 待声量AI 确认：冻结是先占住余额、commit 才真扣；价格有缺省价、可按参谋覆盖（军师 2026-12-09 已提）。方案内含次数用户没定，不做。
+  - 冻结没人结算时由声量AI 平台通用的冻结清理收掉（默认 180 分钟）；军师之后再 commit 收到 409 `OPS_PLAN_CONSULT_CHARGE_ENDED`，当这次没收到钱，不补扣。
+  - 结算过的没有退款接口（这一期走声量AI 平台后台的积分补偿），所以只在第 3 步判定**成功**之后才 commit，拿不准的一律 release。
+  - 冻结只是先占住余额（用户看得到冻结），commit 才真扣，release 退回占住的（声量AI 306825748 确认）。
+  - 价格在声量AI 配：缺省价 `ops-plan.consult-price`；按参谋覆盖 `ops-plan.consult-price-overrides`（`{"<consultant>": 积分}`），覆盖成 0 = 这位不开放；两个都没配回 503 `OPS_PLAN_CONSULT_NOT_OPEN`。方案内含几次免费的先不做。
   - 军师没配地址或令牌时，专项参谋一律 `open:false`。
 
 ## 7. 错误码

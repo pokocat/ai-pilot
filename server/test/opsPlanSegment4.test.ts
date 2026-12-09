@@ -21,7 +21,7 @@ import { opsMetricBase, opsMetricLabel } from '../src/data/opsPlan.js';
 import { __setOpsCommentModelForTest, commentFacts, numbersOk } from '../src/services/opsComments.js';
 import { mergeWeek } from '../src/services/opsMetrics.js';
 import JSZip from 'jszip';
-import { __setOpsBizImportModelForTest, cellValue, readMapped } from '../src/services/opsBizImport.js';
+import { __setOpsBizImportModelForTest, cellValue, headerScale, readMapped } from '../src/services/opsBizImport.js';
 import { cellAddr, colName, decodeCsv, parseCsvText, parseTableInProcess } from '../src/services/tableParse.js';
 import { OPS_BIZ_METRICS } from '../src/data/opsPlan.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
@@ -301,6 +301,11 @@ describe('回填（每条内容、每个平台）', () => {
     assert.equal(gen.status, 200, JSON.stringify(gen.body));
     assert.ok(seen.includes('已发布但没有回填') && seen.includes('本周粉丝总数没有填'));
     assert.ok(seen.includes('咨询 2'), seen);
+    // 2026-12-09 真实模型验证：整周线索三步没填时页面合计是 0，给模型要写成没填，否则它拿每条的线索来「对账」；
+    // 还要告诉它经营形态（工厂、电商别去提同城和店名）。
+    assert.ok(seen.includes('经营形态：本地门店'), seen);
+    assert.ok(seen.includes('｜咨询 -｜到店 -｜核销 -'), seen);
+    assert.ok(seen.includes('咨询、到店、核销的整周合计没有填'), seen);
   });
 });
 
@@ -603,6 +608,21 @@ describe('经营数据表格导入（xlsx / csv）', () => {
       { key: 'profit', cell: 'B2' },
     ] }, 'local_store', '2026-12-09');
     assert.deepEqual(got, [{ key: 'revenue', value: 300, period: '', cell: 'Sheet1!B2:B3' }]);
+
+    // 单位写在列头 / 行名 / 表头「单位：」上（2026-12-09 真实模型验证读成 86.5 元）；比例和天数不乘；格子自带「万」不重复乘。
+    const wan = { type: 'csv' as const, sheets: [{ name: 'Sheet1', rows: [
+      ['月份', '出货金额(万元)', '返单客户占比', '平均回款天数'], ['2026-10', '79.2', '44%', '55'], ['2026-11', '86.5', '46%', '52'],
+    ] }] };
+    assert.equal(headerScale(wan.sheets[0].rows, 2, 1), 10_000);
+    assert.deepEqual(readMapped(wan, { items: [
+      { key: 'revenue', cell: 'B3', month: '2026-11' }, { key: 'repurchase_rate', cell: 'C3' }, { key: 'payment_cycle', cell: 'D3' },
+    ] }, 'factory', '2026-12-09').map((x) => [x.key, x.value]), [['revenue', 865_000], ['repurchase_rate', 46], ['payment_cycle', 52]]);
+    const vertical = { type: 'xlsx' as const, sheets: [{ name: '简报', rows: [['项目', '数值'], ['总流水（万元）', 9.28], ['客单价（元）', 268], ['营业额', '1.2万']] }] };
+    assert.deepEqual(readMapped(vertical, { items: [{ key: 'revenue', cell: 'B2' }, { key: 'avg_order_value', cell: 'B3' }] }, 'local_store', '2026-12-09')
+      .map((x) => x.value), [92_800, 268]);
+    assert.equal(readMapped(vertical, { items: [{ key: 'revenue', cell: 'B4' }] }, 'local_store', '2026-12-09')[0].value, 12_000);
+    const titled = { type: 'xlsx' as const, sheets: [{ name: 'S', rows: [['11 月流水（单位：千元）'], ['日', '金额'], ['1', 12], ['2', 8]] }] };
+    assert.equal(readMapped(titled, { items: [{ key: 'revenue', sum: 'B3:B4' }] }, 'local_store', '2026-12-09')[0].value, 20_000);
   });
 
   test('当场读表、后台整理（财务经营显示整理中）；读出的记成待确认、来源是文件；对不上的不写；坏文件当场报错；与截图共用次数', async () => {

@@ -10,10 +10,10 @@ import { isFeatureEnabled } from './featureFlag.js';
 /** 发给声量AI 的就是这三项。 */
 export interface ReopenPayload { requestId: string; orderNo: string; taskIds: string[] }
 
-/** 在调用方的事务里排一条。requestId 只用字母、数字、_、-（声量AI 的要求），≤64 位。 */
+/** 在调用方的事务里排一条。requestId 只用字母、数字、_、-（声量AI 的要求），≤60 位（它在前面加 pa- 当操作编号）。 */
 export async function enqueueReopen(tx: Prisma.TransactionClient, args: { grantId: string; orderNo: string; week: number; taskIds: string[] }): Promise<string> {
   const n = await tx.opsPlanOutbox.count({ where: { grantId: args.grantId, kind: 'reopen' } });
-  const requestId = `reopen_${args.grantId}_${args.week}_${n + 1}`.slice(0, 64);
+  const requestId = `reopen_${args.grantId}_${args.week}_${n + 1}`.slice(0, 60);
   const payload: ReopenPayload = { requestId, orderNo: args.orderNo, taskIds: args.taskIds.slice(0, 100) };
   await tx.opsPlanOutbox.create({ data: { grantId: args.grantId, kind: 'reopen', week: args.week, requestId, payloadJson: payload as unknown as Prisma.InputJsonValue } });
   return requestId;

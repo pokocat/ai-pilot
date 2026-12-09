@@ -102,6 +102,28 @@ function sumRange(rows: TableCell[][], ref: string, d: OpsBizMetricDef): number 
 
 const MONTH = /^(\d{4})-(0[1-9]|1[0-2])$/;
 
+const isText = (c: TableCell | undefined): c is string => typeof c === 'string' && c.trim() !== '' && !/^[-\d.,，%¥￥\s]+$/.test(c);
+const unitScale = (text: string): number => {
+  if (/[（(]\s*万\s*元?\s*[)）]|单位[:：]?\s*万|万元/.test(text)) return 10_000;
+  if (/[（(]\s*千\s*元?\s*[)）]|单位[:：]?\s*千元|千元/.test(text)) return 1_000;
+  return 1;
+};
+
+/**
+ * 金额的单位写在表头或行名上（「出货金额(万元)」「总流水（万元）」「单位：万元」）时，格子里只有 86.5。
+ * 2026-12-09 真实模型验证：模型映射对了，读出来却是 86.5 元。单位只看这一格的列头（往上第一格文字）、
+ * 行名（往左第一格文字）和表最上面三行里的「单位：…」；格子自己写了「万」的不再乘。
+ */
+export function headerScale(rows: TableCell[][], row: number, col: number): number {
+  const texts: string[] = [];
+  for (let r = row - 1; r >= 0; r--) { const c = rows[r]?.[col]; if (isText(c)) { texts.push(c); break; } }
+  for (let c = col - 1; c >= 0; c--) { const v = rows[row]?.[c]; if (isText(v)) { texts.push(v); break; } }
+  for (let r = 0; r < Math.min(3, rows.length); r++) for (const c of rows[r] ?? []) if (isText(c) && /单位/.test(c)) texts.push(c);
+  for (const t of texts) { const k = unitScale(t); if (k !== 1) return k; }
+  return 1;
+}
+const ownUnit = (c: TableCell | undefined) => typeof c === 'string' && /[万千]/.test(c);
+
 /** 按模型的映射从表里取数；格子空、不是数、地址不对的一律不取。 */
 export function readMapped(t: ParsedTable, map: BizImportMap, form: string | null, today: string): { key: string; value: number; period: string; cell: string }[] {
   const defs = new Map(opsBizDefsFor(form).map((d) => [d.key, d] as const));
@@ -115,9 +137,16 @@ export function readMapped(t: ParsedTable, map: BizImportMap, form: string | nul
     let cell = '';
     if (it.cell) {
       const a = cellAddr(it.cell);
-      if (a) { value = cellValue(sheet.rows[a.row]?.[a.col] ?? null, d); cell = it.cell.toUpperCase(); }
+      if (a) {
+        const raw = sheet.rows[a.row]?.[a.col] ?? null;
+        value = cellValue(raw, d);
+        if (value != null && d.kind === 'money' && !ownUnit(raw)) value = Math.round(value * headerScale(sheet.rows, a.row, a.col) * 100) / 100;
+        cell = it.cell.toUpperCase();
+      }
     } else if (it.sum && SUMMABLE.has(d.key)) {
       value = sumRange(sheet.rows, it.sum.toUpperCase(), d);
+      const a = cellAddr(it.sum.split(':')[0]);
+      if (value != null && a && d.kind === 'money' && !ownUnit(sheet.rows[a.row]?.[a.col])) value = Math.round(value * headerScale(sheet.rows, a.row, a.col) * 100) / 100;
       cell = it.sum.toUpperCase();
     }
     if (value == null) continue;

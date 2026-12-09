@@ -9,6 +9,7 @@ import type {
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { coerceJson, structured } from '../llm/gateway.js';
+import { extractAsks } from '../llm/schema.js';
 import { featureFlagPayload } from './featureFlag.js';
 import {
   OPS_ADVISORS, OPS_CHAT_DAILY_DEFAULT, OPS_CORE_ADVISORS, OPS_RELAY_MAX, OPS_ROUTE_KEYWORDS,
@@ -24,7 +25,7 @@ import { profileSnapshot, putChatValue, BizProfileError } from './businessProfil
 import { readOnboardingState } from './bizOnboarding.js';
 import { diagnosisState } from './opsDiagnosis.js';
 import { userForm } from './opsMetrics.js';
-import { writeBizForUser } from './opsBiz.js';
+import { bizRows, writeBizForUser } from './opsBiz.js';
 import { advisorSettings, permOf, specialistCards, type AdvisorSettings } from './opsTeam.js';
 import type { OpsTurn } from './generationRequest.js';
 
@@ -172,6 +173,11 @@ export async function opsSystemBlock(user: Actor, turn: OpsTurn): Promise<string
   M.push('【可以记的企业资料】', BIZ_ITEMS.map((d) => `${d.key}（${d.label}）`).join('、'));
   const form = await userForm(user);
   M.push('【可以记的经营数据】', opsBizDefsFor(form).map((d) => `${d.key}（${opsBizLabel(d, form)}，${d.unit}）`).join('、'));
+  // 系统里真记着的数（2026-12-09 真实模型验证：参谋说「记上了」却没带动作，下一轮又照着自己说过的话说「已经记过」）。
+  const biz = (await bizRows(user, form)).filter((b) => b.value != null);
+  M.push('【系统里记着的经营数据】', biz.length
+    ? biz.map((b) => `${b.label}${b.periodLabel ? `（${b.periodLabel}）` : ''}：${b.value} ${b.unit}${b.status === 'pending' ? '（待老板确认）' : ''}`).join('；')
+    : '（还没有）');
 
   const diag = (await diagnosisState(user)).diagnosis;
   M.push('【诊断】', diag ? `主要问题：${diag.mainProblem}；第一步：${diag.firstStep.title}` : '（还没做诊断）');
@@ -304,7 +310,9 @@ export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatRepl
     tool: null,
     action: row && settings ? await checkAction(row, turn.advisor, block?.action, settings).catch(() => null) : null,
   };
-  return { ...reply, text, ops };
+  // 模型有时把 ```ask 写在协议块前面：网关只剥末尾的那段，协议块去掉后它才到末尾（2026-12-09 真实模型验证，正文里漏出原始 JSON）。
+  const a = extractAsks(text);
+  return { ...reply, text: a.text, ...(a.asks?.length ? { asks: a.asks } : {}), ops };
 }
 
 // —— 动作执行 ——

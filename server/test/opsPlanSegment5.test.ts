@@ -15,7 +15,7 @@ import { ORDER_SELECT, type StoredTopic } from '../src/services/opsPlanGrant.js'
 import { __setOpsTopicsModelForTest, type TopicsModel } from '../src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest } from '../src/services/opsWeekly.js';
 import {
-  __setOpsRouteModelForTest, finishOpsReply, keywordAdvisors, opsChatSession, routeAdvisor, runOpsAutoAction, splitOpsBlock,
+  __setOpsRouteModelForTest, finishOpsReply, keywordAdvisors, opsChatSession, opsSystemBlock, routeAdvisor, runOpsAutoAction, splitOpsBlock,
 } from '../src/services/opsChat.js';
 import { tickGenerationWorker } from '../src/services/generationWorker.js';
 import { confirmedOpsBiz } from '../src/services/opsBiz.js';
@@ -300,6 +300,10 @@ describe('两份经营数据谁为准', () => {
     await prisma.opsBizMetric.create({ data: { tenantId: a.user.tenantId, userId: a.user.id, key: 'avg_order_value', period: '', value: 88, status: 'confirmed', sourceKind: 'manual', confirmedAt: new Date() } });
     await prisma.opsBizMetric.create({ data: { tenantId: a.user.tenantId, userId: a.user.id, key: 'revenue', period: '', value: 9999, status: 'pending', sourceKind: 'chat' } });
     const ops = await confirmedOpsBiz(a.user);
+    // 参谋的材料里列出系统真记着的数，待确认的标出来（2026-12-09 真实模型验证：说「记上了」却没带动作，下一轮又说「已经记过」）。
+    const sys = await opsSystemBlock(a.user, { grantId: a.g.grantId, to: null, advisor: 'jun', handoff: null });
+    const recorded = sys.slice(sys.indexOf('【系统里记着的经营数据】'));
+    assert.ok(recorded.includes('9999 元（待老板确认）') && recorded.includes('88 元'), recorded.slice(0, 300));
     assert.deepEqual(ops!.map((o) => [o.key, o.value]), [['avg_order_value', 88]]);
     const block = (await bizMetricBlock(a.user.id, null, ops))!;
     assert.ok(block.includes('88元') && block.includes('cac 30'), block);
@@ -322,6 +326,13 @@ describe('动作：按权限直接做 / 先问你', () => {
     const m = await prisma.message.create({ data: { sessionId: session.id, role: 'assistant', contentJson: content as object } });
     return { m, content, turn, session };
   }
+
+  test('```ask 写在协议块前面：去掉协议块后剥掉，选项照样出（2026-12-09 真实模型验证）', async () => {
+    const ctx = await setup();
+    const { content } = await reply(ctx, 'ip', '你更愿意哪种？\n\n```ask\n[{"q":"哪种出镜方式？","options":["边干边讲","有人提问我来答"]}]\n```\n<ops>{"relay":[]}</ops>');
+    assert.equal(content.text, '你更愿意哪种？');
+    assert.deepEqual(content.asks, [{ q: '哪种出镜方式？', options: ['边干边讲', '有人提问我来答'] }]);
+  });
 
   test('易谋换选题默认先问你：点确认才换；拒绝后再点 409；谁能提、参数照材料，不合规的丢掉', async () => {
     const ctx = await setup();

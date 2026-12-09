@@ -10,6 +10,7 @@ import type { OpsContentType, OpsPlanTopicsResult } from '../../../shared/contra
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { structuredMetered } from '../llm/gateway.js';
+import { CHAT_TIMEOUT_MS } from '../llm/providerTimeouts.js';
 import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_METRIC_LABELS, OPS_OPEN_STATUSES, opsContentLabel, opsFormatText } from '../data/opsPlan.js';
 import { profileSnapshot } from './businessProfile.js';
 import { readOnboardingState } from './bizOnboarding.js';
@@ -44,6 +45,9 @@ export type TopicsModel = (args: { system: string; user: string }) => Promise<{ 
 const MODEL_CHARS = 14_000;
 const defaultModel: TopicsModel = (args) => structuredMetered(TopicsSchema, {
   system: args.system, user: args.user, maxChars: MODEL_CHARS + 200, maxTokens: 6000, allowAux: false,
+  // 一周 7 条连脚本要几千 token：走全局缺省（线上 60s）会在上游慢时整单超时（2026-12-09 真实模型验证，
+  // 便宜模型 20–190 秒）。给到对话的 150s，仍在 nginx 180s 之内；出选题都在请求里同步跑。
+  timeoutMs: CHAT_TIMEOUT_MS,
 });
 let topicsModel: TopicsModel = defaultModel;
 /** 测试 seam：规则测试不触达真实模型。 */
@@ -122,7 +126,7 @@ function buildPrompt(args: {
   L.push('', '【方法规则】');
   if (!args.rules.length) L.push('（没有）');
   args.rules.forEach((r) => L.push(`- ${r}`));
-  L.push('', '【本周任务】');
+  L.push('', `【本周任务】（共 ${args.targets.length} 条，每条都要写，一条不能少）`);
   for (const o of args.targets) {
     const type = (o.contentType ?? 'persona') as OpsContentType;
     const material = (o.opsMaterial as 'shoot' | 'ai' | null) ?? 'ai';
