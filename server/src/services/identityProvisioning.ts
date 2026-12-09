@@ -26,6 +26,7 @@ import {
 import { signUserToken, verifyUserToken } from './userToken.js';
 import { lockIdentityUid, requireIdentityActive } from './identityState.js';
 import { claimPendingPlanGrants, hasPendingPlanGrant } from './externalPlanGrant.js';
+import { claimPendingOpsGrants, hasPendingOpsGrant, opsPlanEnabled } from './opsPlanGrant.js';
 
 export class PhoneBindingRequiredError extends Error {
   statusCode = 403;
@@ -299,6 +300,13 @@ export async function attachIdentityUser(req: FastifyRequest, reply: FastifyRepl
     if (await hasPendingPlanGrant(claims.sub).catch(() => false)) {
       (req as IdentityRequest).identityClaimedGrants = await claimPendingPlanGrants(claims.sub).catch((error) => {
         console.warn(`[plan-grant] 领取挂起订单失败 uid=${claims.sub}：${(error as Error).message}`);
+        return 0;
+      });
+    }
+    // 运营方案开通同理（第二段）：开关关着时不查，挂起单留到开关打开后的下一次进入再领。
+    if (await opsPlanEnabled().catch(() => false) && await hasPendingOpsGrant(claims.sub).catch(() => false)) {
+      await claimPendingOpsGrants(claims.sub).catch((error) => {
+        console.warn(`[ops-plan-grant] 领取挂起开通失败 uid=${claims.sub}：${(error as Error).message}`);
         return 0;
       });
     }

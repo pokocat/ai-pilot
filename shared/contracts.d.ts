@@ -4163,3 +4163,150 @@ export interface BizOnboardingSuggestion {
   /** 上传时的文件名（画板「已读取《企业介绍.pdf》」）。 */
   fileName?: string | null;
 }
+
+// ── 运营方案第二段：诊断、开通、排任务（docs/OPS_PLAN_SEGMENT2_CONTRACT.md） ──
+
+/** 配比五格，key 与声量AI ops-plan-system-design.md §12.1 一致。 */
+export type OpsContentType = 'persona' | 'knowledge' | 'story' | 'seeding' | 'ad';
+
+/** 网页随诊断 / 排序请求带来的方案目录摘要：只用来排序和写理由，价格与内容不信客户端。 */
+export interface OpsPlanSummary {
+  id: string;
+  name: string;
+  kind: 'official' | 'creator';
+  cycleDays: number | null;
+  businessForms: BusinessFormKey[];
+  /** 行业包 key（含 generic）。 */
+  industries: string[];
+}
+
+export type BizDiagnosisBasisKind = 'evidence' | 'general';
+export interface BizDiagnosisBasis {
+  /** evidence = 至少指到一条真实记录；general = 按行业一般情况。 */
+  kind: BizDiagnosisBasisKind;
+  items: { key: BizProfileItemKey; label: string }[];
+  files: { id: string; fileName: string }[];
+  sessions: { id: string; title: string; agentName: string | null; at: string }[];
+}
+export interface BizDiagnosisFinding { text: string; basis: BizDiagnosisBasis; }
+export type BizDiagnosisCrewRole = 'director' | 'ip' | 'growth' | 'copy';
+export interface OpsPlanRankItem { planId: string; score: number; matchedForm: boolean; matchedIndustry: boolean; }
+export interface BizDiagnosis {
+  id: string;
+  createdAt: string;
+  mainProblem: string;
+  findings: BizDiagnosisFinding[];
+  firstStep: { title: string; detail: string; basis: BizDiagnosisBasis };
+  /** Onboard 1.2 参谋团四位各一句。 */
+  crew: { role: BizDiagnosisCrewRole; text: string }[];
+  /** 「用到的企业资料」，画板顺序，有值的才列。 */
+  usedItems: { key: BizProfileItemKey; label: string; value: string }[];
+  missing: BizProfileMissingItem[];
+  /** 经营形态或行业没填：整份按行业一般情况。 */
+  general: boolean;
+  recommendation: { planId: string; planName: string; reason: string | null } | null;
+  ranking: OpsPlanRankItem[];
+}
+export interface BizDiagnosisRequest { plans?: OpsPlanSummary[]; }
+export interface BizDiagnosisState { diagnosis: BizDiagnosis | null; canRunToday: boolean; }
+export interface OpsPlanRankRequest { plans: OpsPlanSummary[]; }
+export interface OpsPlanRankResult { ranking: OpsPlanRankItem[]; recommendedPlanId: string | null; }
+
+/** 开通时锁定的方案版本快照（= 声量AI OpsPlanContent 去掉价格、介绍、案例）。 */
+export interface OpsPlanVersionSnapshot {
+  name: string;
+  cycleDays: number | null;
+  businessForms: BusinessFormKey[];
+  industries: string[];
+  stages: {
+    name: string;
+    days: number;
+    mix: Record<OpsContentType, number>;
+    adCapPercent: number | null;
+    metrics: { key: string; threshold: number | null }[];
+  }[];
+  rules: { text: string; scope: string; source: string }[];
+}
+/** 声量AI → 军师 POST /api/s2s/ops-plan-grants。 */
+export interface OpsPlanGrantRequest {
+  source: 'studio';
+  grantNo: string;
+  identityUid: string;
+  planId: string;
+  planVersion: number;
+  startAt: string;
+  endAt: string;
+  contentCount: number;
+  revisionsPerItem: number;
+  snapshot: OpsPlanVersionSnapshot;
+}
+export interface OpsPlanGrantRevokeRequest { source: 'studio'; grantNo: string; reason?: string | null; }
+export type OpsPlanGrantStatus = 'pending' | 'active' | 'revoked';
+export interface OpsPlanGrantView {
+  grantId: string;
+  source: 'studio';
+  grantNo: string;
+  identityUid: string;
+  planId: string;
+  planVersion: number;
+  planName: string;
+  status: OpsPlanGrantStatus;
+  startAt: string | null;
+  endAt: string | null;
+  contentCount: number;
+  scheduledCount: number;
+  createdAt: string;
+  appliedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface OpsPlanGrantSummary {
+  id: string;
+  planId: string;
+  planVersion: number;
+  planName: string;
+  status: 'active' | 'revoked';
+  startDate: string;
+  endDate: string;
+  contentCount: number;
+  revisionsPerItem: number;
+}
+export interface OpsPlanTask {
+  id: string;
+  date: string;
+  contentType: OpsContentType;
+  contentLabel: string;
+  stageIndex: number;
+  stageName: string;
+  done: boolean;
+}
+export interface OpsPlanStageView {
+  index: number;
+  name: string;
+  startDate: string;
+  endDate: string;
+  mix: Record<OpsContentType, number>;
+  adCapPercent: number | null;
+  metrics: { key: string; threshold: number | null }[];
+  taskCount: number;
+}
+export interface OpsPlanTodayView {
+  grant: OpsPlanGrantSummary;
+  today: string;
+  /** 第几天，从 1 起；开始前为 0。 */
+  dayIndex: number;
+  stage: OpsPlanStageView | null;
+  nextStage: OpsPlanStageView | null;
+  todayTasks: OpsPlanTask[];
+  /** 今天所在的周一到周日。 */
+  week: { date: string; tasks: OpsPlanTask[] }[];
+  doneCount: number;
+  missing: BizProfileMissingItem[];
+  needsBusiness: boolean;
+  contentTypes: { key: OpsContentType; label: string }[];
+}
+export interface OpsPlanScheduleView {
+  grant: OpsPlanGrantSummary;
+  stages: (OpsPlanStageView & { tasks: OpsPlanTask[] })[];
+  contentTypes: { key: OpsContentType; label: string }[];
+}

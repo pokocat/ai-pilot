@@ -62,6 +62,7 @@ import { attachIdentityUser, identifyRequest } from './services/identityProvisio
 import { isCorsOriginAllowed } from './services/cors.js';
 import { studioWebRoutes } from './routes/studioWeb.js';
 import { s2sRoutes } from './routes/s2s.js';
+import { opsPlanRoutes } from './routes/opsPlan.js';
 import { planGateState, PlanRequiredError } from './services/planGate.js';
 import { PlanExpiredError } from './services/tokenQuota.js';
 import {
@@ -315,6 +316,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   if (allProfile) await app.register(studioRoutes, { prefix: '/api' });
   if (allProfile) await app.register(studioWebRoutes, { prefix: '/api' }); // 声量AI 网页直连（账号中心 Bearer）
   if (allProfile) await app.register(s2sRoutes, { prefix: '/api' }); // 服务间：声量AI 代售套餐开通/对账（机器令牌）
+  if (allProfile) await app.register(opsPlanRoutes, { prefix: '/api' }); // 运营方案第二段：诊断、开通通知、今天/计划页（FeatureFlag ops-plan，缺省关）
   if (allProfile) await app.register(libraryRoutes, { prefix: '/api' });
   if (allProfile) await app.register(casefileRoutes, { prefix: '/api' }); // 战略案卷（执行闭环：军令/回填）
   if (allProfile) await app.register(battleRoutes, { prefix: '/api' }); // V7-04：三势刷新 + 认可判断一键生成军令与报告

@@ -15,6 +15,7 @@
 - `Project`（项目主线，租户级，`(tenantId,slug)` 唯一）；`Session.projectId` / `Memory.projectId` / `Deliverable.projectId` 归属项目。
 - `ReportDoc`（逻辑报告，`(tenantId,slug)` 唯一，`currentVersion`）+ `ReportVersion`（不可变快照，`contentHash` 去重，`changeSummary` 变更摘要，`(reportId,version)` 唯一）。`Deliverable.reportId` 桥接。
 - `KnowledgeItem`（知识条目，可挂项目）+ `KnowledgeChunk`（切片 + `embedding`）。
+- 运营方案第二段（2026-12-09）：新表 `ops_plan_grant`（声量AI 开通通知，`(source, grantNo)` 唯一，锁定开通时的方案版本快照 `snapshotJson`，状态 pending / active / revoked；锁 `opsgrant:<source>:<grantNo>` + `lockIdentityUid`），进 `resetBusinessData`。`casefile_order` 加 `opsGrantId/contentType/stageIndex`（都空 = 普通军令，`@@index([opsGrantId])`）；`user_journey` 加 `opsDiagnosisJson`（最近一次诊断，锁 `opsdiag:<userId>`）。全部纯加法，发布前按 `docs/MIGRATION_SOP.md` 先在预发 `db push`。
 - 运营方案企业资料（2026-12-09）**不建表**：两列纯加法——`UserJourney.bizOnboardingJson`（建档状态：status / 跳过的题 / 建档写下的 `UserFact` id / 时间戳，答案本身不在这里）、`Memory.confirmedAt`（军师记事确认过；空 = 待确认）。新资料项是 `UserFact`，factKey 前缀 `biz.`，沿用 `userId:factKey` 的 advisory lock；建档状态另一把锁 `bizonb:<userId>`。发布前按 `docs/MIGRATION_SOP.md` 先在预发库 `db push` 核对两列。
 - `Message.refsJson`（本条消息引用的 项目/报告/知识/记忆）。
 - 大模型真源为 `AiCredential` / `AiEndpoint` / `AiRoute` / `AiRouteMember`；旧 `AiSetting` / `AiModel` 只用于一次性迁移和 `AI_CONFIG_V2=false` 应急历史快照。pgvector 开启时 `knowledge_chunk` / `memory` 另有 `embedding_vec vector(N)` 列（由 `prisma/pgvector.sql` 建，非 Prisma 管理）。

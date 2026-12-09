@@ -98,6 +98,8 @@ model UserJourney {
   /// 运营方案 · 可跳过的建档状态（status / skipped / answerFactIds / 时间戳 / 方案市场提示是否关掉）。
   /// 答案本身写进企业资料各项，这里不存答案。见 docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §4.4。
   bizOnboardingJson Json?
+  /// 运营方案 · 最近一次诊断（BizDiagnosis，只留最近一次）。见 docs/OPS_PLAN_SEGMENT2_CONTRACT.md §2。
+  opsDiagnosisJson Json?
   updatedAt      DateTime  @updatedAt
   createdAt      DateTime  @default(now())
 
@@ -1136,6 +1138,39 @@ model PlanEntitlement {
 /// `(source, orderNo)` 是防重键：同一订单重复通知只返回第一次的结果；内容不同（requestHash 不同）一律 409。
 /// 用户还没有军师账号时先存 `pending`，在他第一次带账号中心令牌进军师建档/绑定时领取（claimPendingStudioGrants）。
 /// 不是运营目录：属于交易流水，进 resetBusinessData。退款暂不自动回收（status 不会变成 refunded），走线下。
+/// 运营方案开通（声量AI 付款成功后服务间通知，2026-12-09 第二段）。锁定开通时的方案版本快照，
+/// 声量AI 之后出新版不影响。防重 (source, grantNo)。见 docs/OPS_PLAN_SEGMENT2_CONTRACT.md §3。
+model OpsPlanGrant {
+  id               String    @id @default(cuid())
+  source           String // studio
+  grantNo          String
+  identityUid      String
+  planId           String    @default("")
+  planVersion      Int       @default(0)
+  planName         String    @default("")
+  startAt          DateTime?
+  endAt            DateTime?
+  contentCount     Int       @default(0)
+  revisionsPerItem Int       @default(0)
+  snapshotJson     Json? // 阶段 / 天数 / 配比 / 广告上限 / 指标与达标线 / 规则
+  requestHash      String    @default("") // 空 = 撤销先到的占位
+  status           String    @default("pending") // pending | active | revoked
+  userId           String?
+  tenantId         String?
+  casefileId       String?
+  scheduledCount   Int       @default(0)
+  revokeReason     String?
+  appliedAt        DateTime?
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@unique([source, grantNo])
+  @@index([identityUid, status])
+  @@index([userId, status])
+  @@map("ops_plan_grant")
+}
+
 model ExternalPlanGrant {
   id           String    @id @default(cuid())
   source       String // studio
@@ -1865,12 +1900,17 @@ model CasefileOrder {
   done        Boolean   @default(false)
   doneAt      DateTime?
   resultNote  String?   @db.Text // 完成后就地回填「做完了多少」——一句话战果，复盘据此校准
+  // 运营方案（第二段）：按方案版本快照排的「哪天做哪类」。三列都空 = 普通军令。
+  opsGrantId  String? // 哪笔开通（OpsPlanGrant.id）
+  contentType String? // persona | knowledge | story | seeding | ad
+  stageIndex  Int? // 第几个阶段，从 0 起
   createdAt   DateTime  @default(now())
 
   casefile Casefile @relation(fields: [casefileId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, userId, date])
   @@index([casefileId, date])
+  @@index([opsGrantId])
   @@map("casefile_order")
 }
 

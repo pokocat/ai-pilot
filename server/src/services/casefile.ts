@@ -274,9 +274,11 @@ export async function casefileView(userId: string, days = 14): Promise<CasefileV
   const cf = await activeCasefile(userId);
   if (!cf) return null;
   const sinceStr = dateKey(new Date(now().getTime() - days * 86400_000)); // 上海时区（P1-4）
+  const todayKey = dateKey(now());
   const [ordersRaw, metrics] = await Promise.all([
     prisma.casefileOrder.findMany({
-      where: { casefileId: cf.id, date: { gte: sinceStr } },
+      // 运营方案排的任务只列到今天：开通后会多出几十条未来日期的任务（契约 OPS_PLAN_SEGMENT2 §4.4）。
+      where: { casefileId: cf.id, date: { gte: sinceStr }, NOT: { AND: [{ opsGrantId: { not: null } }, { date: { gt: todayKey } }] } },
       orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
     }),
     prisma.casefileMetric.findMany({ where: { casefileId: cf.id, date: { gte: sinceStr } } }),

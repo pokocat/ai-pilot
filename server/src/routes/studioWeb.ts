@@ -24,6 +24,7 @@ import { hasCompletedOnboarding } from '../services/onboarding.js';
 import { getPlanStatus, getQuotaState, graceRemainingToday } from '../services/tokenQuota.js';
 import { planGateState } from '../services/planGate.js';
 import { claimPendingPlanGrants } from '../services/externalPlanGrant.js';
+import { claimPendingOpsGrants, opsPlanEnabled } from '../services/opsPlanGrant.js';
 import { isFeatureEnabled } from '../services/featureFlag.js';
 import { QUICKSCAN_DAILY_LIMIT, quickscanUsedToday } from './quickscan.js';
 import { WEB_CHAT_PAGE, webChatMiniCode } from '../services/webMiniCode.js';
@@ -107,6 +108,13 @@ export async function studioWebRoutes(app: FastifyInstance) {
         return 0;
       });
       const claimed = identityClaimedGrants(req) + claimedHere;
+      // 运营方案的挂起开通也在这里领（返回里不多字段，今天页自己读 /ops-plan/current）。
+      if (await opsPlanEnabled().catch(() => false)) {
+        await claimPendingOpsGrants(uid).catch((error) => {
+          req.log?.warn?.(`[ops-plan-grant] 状态页领取失败 uid=${uid}：${(error as Error).message}`);
+          return 0;
+        });
+      }
       const [plan, planStatus, gate, quota, credit, profile, onboarded, scanned, graceLeft, pending, lastGrant, fortune] = await Promise.all([
         user.planId ? prisma.plan.findUnique({ where: { id: user.planId }, select: { id: true, name: true, period: true, tokenQuotaPerMonth: true, creditsPerMonth: true } }) : null,
         getPlanStatus(user.id),
