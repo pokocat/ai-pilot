@@ -59,6 +59,7 @@ export const BIZ_ITEMS: BizItemDef[] = [
   { key: 'goal', label: '目标', section: 'goal', required: false, factKey: 'biz.goal' },
   { key: 'budget', label: '预算', section: 'goal', required: false, factKey: 'constraint.current_budget' },
   { key: 'weekly_time', label: '每周能投入的时间', section: 'goal', required: true, factKey: 'biz.weekly_time', placeholder: '例如：拍 2 到 3 次，每次约 20 分钟' },
+  { key: 'publish_channels', label: '发布平台', section: 'goal', required: false, factKey: 'biz.publish_channels', multi: 'labels', placeholder: '例如：抖音、视频号' },
 ];
 
 /** 「还缺」的顺序照画板 Profile.dc.html 的 MISS（与上表的必填项相同，但顺序不同）。 */
@@ -118,8 +119,11 @@ const TOP_PROBLEM_BY_FORM: Record<BusinessFormKey, string[]> = {
 
 const TOP_PROBLEM_COMMON = ['不知道拍什么'];
 const WEEKLY_TIME = ['1 次，20 分钟', '2 到 3 次', '每天都行'];
+/** 「你主要在哪些平台发」的选项（统筹 2026-12-10）。运营计划的发布平台按它排，没答按抖音。 */
+export const PUBLISH_CHANNELS = ['抖音', '视频号', '小红书', '快手'];
+export const DEFAULT_PUBLISH_CHANNELS = ['抖音'];
 
-export const ONBOARDING_QUESTIONS: BizOnboardingQuestionKey[] = ['biz_type', 'acquisition', 'top_problem', 'weekly_time'];
+export const ONBOARDING_QUESTIONS: BizOnboardingQuestionKey[] = ['biz_type', 'acquisition', 'top_problem', 'weekly_time', 'channels'];
 
 export function onboardingCatalog(): BizOnboardingCatalog {
   return {
@@ -129,6 +133,7 @@ export function onboardingCatalog(): BizOnboardingCatalog {
     topProblemByForm: structuredClone(TOP_PROBLEM_BY_FORM),
     topProblemCommon: [...TOP_PROBLEM_COMMON],
     weeklyTime: [...WEEKLY_TIME],
+    publishChannels: [...PUBLISH_CHANNELS],
   };
 }
 

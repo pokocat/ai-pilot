@@ -23,6 +23,7 @@ import { advisorSettings, permOf } from '../src/services/opsTeam.js';
 import { lobbyPlans } from '../src/services/opsLobby.js';
 import { bizMetricBlock } from '../src/services/bizMetric.js';
 import type { ChatReply } from '../../shared/contracts';
+import { __setOpsOutboxSenderForTest, flushPausesNow, pausesBody, PAUSES_PATH } from '../src/services/opsOutbox.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 process.env.ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'test-admin-token';
@@ -570,8 +571,10 @@ describe('参谋团页', () => {
     assert.ok(tasks.filter((t) => t.topicState === 'pending').every((t) => t.topics === null));
     assert.deepEqual(cleanTags(['＃短甲', ' ', '短甲', 'a', 'b', 'c', 'd', 'e']), ['短甲', 'a', 'b', 'c', 'd']);
 
-    // 发布平台：没有设置通知时 null；声量AI 设置通知带 channels 后排进计划；已发布的用回执里实际发到的。
-    assert.ok(tasks.every((t) => t.channels === null));
+    // 发布平台：声量AI 设置没带 channels 时按企业资料里的「发布平台」，没填按抖音；设置通知带 channels 后排进计划；已发布的用回执里实际发到的。
+    assert.ok(tasks.every((t) => JSON.stringify(t.channels) === '["抖音"]'), JSON.stringify(tasks[0]?.channels));
+    assert.equal((await api('PUT', '/api/business-profile/items/publish_channels', { token: ctx.token, body: { value: ['视频号', '小红书'] } })).status, 200);
+    assert.deepEqual((await grantTasks(await row())).tasks[0].channels, ['视频号', '小红书']);
     const g0 = await row();
     const settings = (rev: number, channels?: string[]) => ({
       source: 'studio', orderNo: g0.orderNo, openingId: g0.openingId, identityUid: g0.identityUid,
@@ -583,9 +586,10 @@ describe('参谋团页', () => {
     tasks = (await grantTasks(await row())).tasks;
     assert.deepEqual(tasks[0].channels, ['抖音']);
     assert.deepEqual(tasks[1].channels, ['抖音', '视频号']);
-    // 不带 channels 的老通知：按原样存，平台回到 null。
+    // 不带 channels 的老通知：按原样存，平台回到企业资料里的发布平台。
     assert.equal((await s2s('/api/s2s/ops-plan-openings/settings', settings(2))).body.status, 'applied');
     assert.equal((await row()).settingsJson && 'channels' in ((await row()).settingsJson as object), false);
+    assert.deepEqual((await grantTasks(await row())).tasks[1].channels, ['视频号', '小红书']);
 
     // 参谋团进展：诸葛按本周实际排期；没事做的为 null。
     const team = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/team`, { token: ctx.token })).body;
@@ -620,8 +624,9 @@ describe('参谋团页', () => {
     assert.equal(v.specialists.length, 8);
     assert.ok(v.specialists.every((s: any) => !s.open));
     assert.deepEqual(v.dataAdvisors.map((d: any) => d.key), ['shu', 're', 'ping', 'intel']);
-    assert.ok(v.upcoming.some((u: any) => u.key.startsWith('backfill:') && u.advisor === 'jun'));
-    assert.ok(v.upcoming.some((u: any) => u.key.startsWith('remind:') && u.at.endsWith('08:00')));
+    assert.ok(v.upcoming.some((u: any) => u.key.startsWith('backfill:') && u.advisor === 'jun' && u.at === `${addDays(mondayOf(dateKey()), 6)} 20:00`), '周日 20:00 提醒回填');
+    assert.ok(v.upcoming.some((u: any) => u.key.startsWith('remind:') && u.at.endsWith('08:00') && u.text === '发送当天安排'));
+    assert.ok(v.upcoming.filter((u: any) => u.key.startsWith('make:')).every((u: any) => u.at.endsWith(' 21:00')), '声量AI 发布前一天 21:00 开工');
 
     const put = await api('PUT', `${url}/advisors/copy`, { token: ctx.token, body: { cadence: 'confirm_only', grants: { price_replies: 'auto' } } });
     assert.equal(put.status, 200);
@@ -635,8 +640,19 @@ describe('参谋团页', () => {
     const key = v.upcoming.find((u: any) => u.key.startsWith('backfill:')).key;
     const paused = await api('PUT', `${url}/upcoming`, { token: ctx.token, body: { key, paused: true } });
     assert.equal(paused.body.upcoming.find((u: any) => u.key === key).paused, true);
+    // 改暂停当场排一条同步给声量AI（契约 §5.4）：已有一条在等就不再多排，发的时候按当时的暂停整份现拼
+    const boxes = () => prisma.opsPlanOutbox.findMany({ where: { grantId: ctx.g.grantId, kind: 'pauses' } });
+    assert.equal((await boxes()).length, 1);
+    const sent: any[] = [];
+    __setOpsOutboxSenderForTest(async (path, body) => { sent.push({ path, body }); return { success: true, data: { status: 'applied' } }; });
+    try { assert.equal(await flushPausesNow(ctx.g.grantId), true); } finally { __setOpsOutboxSenderForTest(null); }
+    assert.deepEqual([sent[0].path, sent[0].body.orderNo, sent[0].body.keys], [PAUSES_PATH, ctx.g.orderNo, [key]]);
+    assert.ok(sent[0].body.revision > 0);
     const resumed = await api('PUT', `${url}/upcoming`, { token: ctx.token, body: { key, paused: false } });
     assert.equal(resumed.body.upcoming.find((u: any) => u.key === key).paused, false);
+    const later = (await boxes()).find((b) => b.status === 'pending')!;
+    assert.deepEqual((await pausesBody(ctx.g.grantId))!.keys, [], '恢复后整份里不再有它');
+    assert.ok(later);
     assert.equal((await api('PUT', `${url}/upcoming`, { token: ctx.token, body: { key: 'rm -rf', paused: true } })).status, 400);
   });
 

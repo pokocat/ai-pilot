@@ -38,6 +38,12 @@ export const OPS_MATERIAL_BY_TYPE: Record<OpsContentType, 'shoot' | 'ai'> = {
   persona: 'shoot', knowledge: 'shoot', story: 'ai', seeding: 'shoot', ad: 'ai',
 };
 export const OPS_MATERIAL_LABEL: Record<'shoot' | 'ai', string> = { shoot: '需要你拍摄', ai: 'Agent 制作' };
+/**
+ * 这一期不排要你实拍的内容（统筹 2026-12-10：不做运营人工剪辑，以后上老板自己操作的混剪再打开）。
+ * 关着时新排的任务全部由 Agent 制作；上面按类型的对应是 Plan 画板的原样，留给混剪上线后用。
+ */
+export const OPS_SHOOT_OPEN = false;
+export const opsMaterialOf = (t: OpsContentType): 'shoot' | 'ai' => (OPS_SHOOT_OPEN ? OPS_MATERIAL_BY_TYPE[t] : 'ai');
 
 /** 成片形式：照 Plan 画板，平台由声量AI 定、这里不写。 */
 export const OPS_DURATION_BY_TYPE: Record<OpsContentType, number> = { persona: 30, knowledge: 25, story: 15, seeding: 30, ad: 20 };
@@ -49,6 +55,11 @@ export const OPS_AI_MATERIAL_HINT: Partial<Record<OpsContentType, string>> = {
   story: 'Agent 用 AI 生成画面，使用企业的固定形象',
   ad: 'Agent 用店里已有素材和活动海报剪辑',
 };
+
+/** 声量AI 发布前一天几点开工（北京时间，OpsPlanProductionService.nightBefore）；参谋团「接下来要做的事」照这个写。 */
+export const OPS_MAKE_AT = '21:00';
+/** 每周日几点提醒回填（北京时间，声量AI 发站内通知）。 */
+export const OPS_BACKFILL_AT = '20:00';
 
 /** 计划发布时间：画板默认 19:00（北京时间），方案快照里没有这一项。 */
 export const OPS_PUBLISH_HOUR = 19;

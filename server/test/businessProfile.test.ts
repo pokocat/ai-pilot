@@ -331,13 +331,18 @@ describe('可跳过的建档', () => {
     assert.equal(p1.body.status, 'in_progress');
     assert.equal(p1.body.canDiagnose, true);
     const st = Object.fromEntries(p1.body.questions.map((q: any) => [q.key, q.state]));
-    assert.deepEqual(st, { biz_type: 'answered', acquisition: 'skipped', top_problem: 'unanswered', weekly_time: 'unanswered' });
+    assert.deepEqual(st, { biz_type: 'answered', acquisition: 'skipped', top_problem: 'unanswered', weekly_time: 'unanswered', channels: 'unanswered' });
 
     // 补答跳过的题 → 变成已答；选项外的说法也收
     const p2 = await api('PUT', '/api/business-profile/onboarding', { token, body: { answers: { acquisition: ['老客介绍', '小红书'], topProblem: '新客太少' } } });
     const st2 = Object.fromEntries(p2.body.questions.map((q: any) => [q.key, q.state]));
     assert.equal(st2.acquisition, 'answered');
     assert.deepEqual(p2.body.answers.acquisition, ['老客介绍', '小红书']);
+    // 第 5 题「主要在哪些平台发」：多选，写进企业资料「发布平台」
+    const p3 = await api('PUT', '/api/business-profile/onboarding', { token, body: { answers: { publishChannels: ['抖音', '视频号'] } } });
+    assert.equal(p3.body.questions.find((q: any) => q.key === 'channels').state, 'answered');
+    assert.deepEqual(p3.body.answers.publishChannels, ['抖音', '视频号']);
+    assert.deepEqual(p3.body.catalog.publishChannels, ['抖音', '视频号', '小红书', '快手']);
 
     const done = await api('PUT', '/api/business-profile/onboarding', { token, body: { done: true } });
     assert.equal(done.body.status, 'completed');

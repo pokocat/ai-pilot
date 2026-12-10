@@ -1217,9 +1217,9 @@ model OpsUpcomingPause {
 model OpsPlanOutbox {
   id            String    @id @default(cuid())
   grantId       String
-  kind          String // reopen | register（登记制作记录，第三段契约 §5.3）
+  kind          String // reopen | register（登记制作记录，第三段契约 §5.3）| pauses（参谋团暂停的项，§5.4）
   week          Int? // reopen：被调整的那一周
-  requestId     String    @unique // reopen_<grantId>_<week>_<序号> / register_<grantId>_<序号>（声量AI 只收字母数字 _ -，≤64）；reopen 声量AI 按它幂等，register 声量AI 按任务 id 幂等
+  requestId     String    @unique // reopen_<grantId>_<week>_<序号> / register_<grantId>_<序号> / pauses_<grantId>_<毫秒>_<随机>（声量AI 只收字母数字 _ -，≤64）；reopen 声量AI 按它幂等，register 声量AI 按任务 id 幂等
   payloadJson   Json
   status        String    @default("pending") // pending | sent | failed | split（register 整批被拒后拆成单条重排）
   attempts      Int       @default(0)

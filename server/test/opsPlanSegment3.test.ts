@@ -17,6 +17,7 @@ import { __setOpsWeeklyModelForTest, canReviewWeek, judgeTargets, weekSummary, w
 import { deadlinePassed, scanOpsSwaps } from '../src/services/opsTaskEvents.js';
 import { __setOpsOutboxSenderForTest, flushOpsOutbox, OutboxSendError } from '../src/services/opsOutbox.js';
 import { javaStrip, PRODUCTIONS_PATH, registerTaskOf, scanOpsRegistrations } from '../src/services/opsRegister.js';
+import { OPS_MATERIAL_BY_TYPE } from '../src/data/opsPlan.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
@@ -238,17 +239,16 @@ describe('选题与计划页', () => {
     if (past) assert.equal((await api('PUT', url(past.id), { token, body: { publishAt: `${past.date}T00:00:00+08:00` } })).body.code, 'OPS_PUBLISH_TIME_PAST');
   });
 
-  test('开通时按类型标素材；计划页按周给全', async () => {
+  test('开通时全部由 Agent 制作（这一期不排要拍的）；计划页按周给全', async () => {
     const { token, uid } = await newUser();
     const g = await openGrant(uid, new Date());
     const rows = await rowsOf(g.grantId);
-    assert.ok(rows.every((o) => o.opsMaterial === ({ persona: 'shoot', knowledge: 'shoot', story: 'ai', seeding: 'shoot', ad: 'ai' } as Record<string, string>)[o.contentType!]));
+    assert.ok(rows.every((o) => o.opsMaterial === 'ai'), '统筹 2026-12-10：不做人工剪辑，混剪上线前不排要你拍的内容');
     const sch = await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token });
     assert.equal(sch.status, 200, JSON.stringify(sch.body));
     assert.equal(sch.body.weeks.reduce((n: number, w: any) => n + w.taskCount, 0), 78);
     assert.equal(sch.body.statusLabels.making, 'Agent 制作中');
-    const shootTask = sch.body.stages[0].tasks.find((x: any) => x.material === 'shoot');
-    assert.equal(shootTask.statusLabel, '待上传素材');
+    assert.ok(sch.body.stages.every((s: any) => s.tasks.every((x: any) => x.material === 'ai')));
     const t = sch.body.stages[0].tasks[0];
     assert.equal(t.topicState, 'pending');
     assert.equal(t.status, 'scheduled');
@@ -555,13 +555,13 @@ describe('登记制作记录（§5.3）', () => {
       assert.equal(body.orderNo, g.orderNo);
       assert.equal(body.identityUid, uid);
       assert.equal(body.tasks.length, ready.length);
-      const shoot = body.tasks.find((t: any) => t.needsMaterial);
-      assert.deepEqual(Object.keys(shoot).sort(), ['durationSec', 'form', 'kind', 'materialHint', 'materialShots', 'needsMaterial', 'points', 'publishAt', 'script', 'taskId', 'title']);
-      assert.ok(shoot.script.startsWith('1. 画面：店门口\n口播：我是滨江的楠哥（5 秒）\n2. 画面：手部特写'), shoot.script);
-      assert.deepEqual(shoot.materialShots, [{ hint: '店门口', seconds: 5 }, { hint: '手部特写', seconds: 10 }]);
-      assert.match(shoot.publishAt, /T19:00:00\+08:00$/);
-      const ai = body.tasks.find((t: any) => !t.needsMaterial);
-      if (ai) assert.equal(ai.materialShots, undefined, '不用拍的没有槽位');
+      assert.ok(body.tasks.every((t: any) => t.needsMaterial === false), '这一期全部由 Agent 制作');
+      const ai = body.tasks[0];
+      assert.deepEqual(Object.keys(ai).sort(), ['channels', 'durationSec', 'form', 'kind', 'materialHint', 'needsMaterial', 'points', 'publishAt', 'script', 'taskId', 'title']);
+      assert.deepEqual(ai.channels, ['抖音'], '企业资料没填发布平台按抖音');
+      assert.ok(ai.script.startsWith('1. 画面：店门口\n口播：我是滨江的楠哥（5 秒）\n2. 画面：手部特写'), ai.script);
+      assert.equal(ai.materialShots, undefined, '不用拍的没有槽位');
+      assert.match(ai.publishAt, /T19:00:00\+08:00$/);
 
       // 改发布时间：返回前同步登记这一条。
       const t = ready.find((o) => o.date > monday)!;
@@ -663,6 +663,10 @@ describe('没传素材就顺延', () => {
   test('截止后和同阶段之后最近的 ai 任务对调；只顺延一次；已开始制作的不动', async () => {
     const { uid } = await newUser();
     const g = await openGrant(uid, new Date());
+    // 这一期开通时不排要拍的（OPS_SHOOT_OPEN=false）；顺延逻辑留给混剪上线后，这里按 Plan 画板的类型手动标上再测。
+    for (const [type, m] of Object.entries(OPS_MATERIAL_BY_TYPE)) {
+      await prisma.casefileOrder.updateMany({ where: { opsGrantId: g.grantId, contentType: type }, data: { opsMaterial: m } });
+    }
     const rows = await rowsOf(g.grantId);
     const all = swapCandidates(rows);
     const shoot = all.find((c) => c.material === 'shoot' && findSwap(c, all))!;

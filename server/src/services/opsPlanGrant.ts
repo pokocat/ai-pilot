@@ -25,11 +25,12 @@ import { isFeatureEnabled } from './featureFlag.js';
 import { PlanGrantError } from './externalPlanGrant.js';
 import { addDays, findSwap, mondayOf, planSchedule, stageRanges, weekOf, weekRange, type SwapCandidate } from './opsSchedule.js';
 import {
-  OPS_AI_MATERIAL_HINT, OPS_CASEFILE_SOURCE, OPS_CONTENT_KEYS, OPS_CONTENT_TYPES, OPS_DURATION_BY_TYPE, OPS_FORM, OPS_MATERIAL_BY_TYPE, OPS_MATERIAL_LABEL,
+  OPS_AI_MATERIAL_HINT, OPS_CASEFILE_SOURCE, OPS_CONTENT_KEYS, OPS_CONTENT_TYPES, OPS_DURATION_BY_TYPE, OPS_FORM, OPS_MATERIAL_LABEL, opsMaterialOf,
   OPS_AWAITING_MATERIAL_LABEL, OPS_OPEN_STATUSES, OPS_PUBLISH_HOUR, opsFormatText,
   OPS_ORDER_FROM, OPS_SHOOT_DEADLINE_HOUR, OPS_STATUS_LABELS, opsContentLabel, opsOrderTag, opsOrderText, type OpsTaskStatusKey,
 } from '../data/opsPlan.js';
-import { BUSINESS_FORMS } from '../data/businessProfile.js';
+import { BUSINESS_FORMS, DEFAULT_PUBLISH_CHANNELS, splitMulti } from '../data/businessProfile.js';
+import { profileSnapshot } from './businessProfile.js';
 
 export const OPS_GRANT_SOURCES = ['studio'] as const;
 
@@ -169,7 +170,7 @@ async function applyInTx(tx: Prisma.TransactionClient, grant: OpsPlanGrant, user
       text: opsOrderText(snapshot.stages[t.stageIndex].name, t.contentType),
       fromAgent: OPS_ORDER_FROM, tag: opsOrderTag(t.contentType), actionType: 'none',
       opsGrantId: grant.id, contentType: t.contentType, stageIndex: t.stageIndex,
-      opsMaterial: OPS_MATERIAL_BY_TYPE[t.contentType], opsStatus: 'scheduled',
+      opsMaterial: opsMaterialOf(t.contentType), opsStatus: 'scheduled',
     })),
   });
   await tx.auditLog.create({
@@ -359,7 +360,7 @@ export const statusOf = (o: Pick<OrderRow, 'opsStatus'>): OpsTaskStatusKey => (o
 /** 还没开始制作：可以出 / 改选题、可以顺延。 */
 export const isOpen = (o: Pick<OrderRow, 'opsStatus' | 'opsStartedAt'>) => !o.opsStartedAt && OPS_OPEN_STATUSES.includes(statusOf(o));
 const materialOf = (o: Pick<OrderRow, 'opsMaterial' | 'contentType'>): 'shoot' | 'ai' =>
-  (o.opsMaterial as 'shoot' | 'ai' | null) ?? OPS_MATERIAL_BY_TYPE[(o.contentType ?? 'persona') as OpsContentType] ?? 'ai';
+  (o.opsMaterial as 'shoot' | 'ai' | null) ?? opsMaterialOf((o.contentType ?? 'persona') as OpsContentType);
 
 /** 截止时间：发布日前一天北京时间 20:00（ISO，带 +08:00）。 */
 export function shootDeadline(date: string): string {
@@ -371,8 +372,8 @@ export function swapCandidates(rows: OrderRow[]): SwapCandidate[] {
 }
 
 /**
- * 发布平台：已发布的用回执里实际发到的。没发布的归军师从企业资料排（统筹 2026-12-09 定），企业资料这一期没有这一项，
- * 所以是 null；`planned` 只接兼容保留的 settings.channels（声量AI 不发）。「发布账号」上线时改读企业资料（分册 §13）。
+ * 发布平台：已发布的用回执里实际发到的。没发布的归军师从企业资料排（统筹 2026-12-09 定）：读「发布平台」（建档第 5 题，
+ * 统筹 2026-12-10 加），没填按抖音；兼容保留的 settings.channels（声量AI 不发）有值时优先。
  */
 function channelsOf(o: OrderRow, status: OpsTaskStatusKey, planned: string[] | null): string[] | null {
   const got = (o.opsProductionJson as { channels?: string[] | null } | null)?.channels;
@@ -421,9 +422,17 @@ export async function grantTasks(row: OpsPlanGrant): Promise<{ stages: OpsPlanSt
     startDate: dateKey(row.startAt!),
     all: swapCandidates(rows),
     titles: new Map(rows.map((o) => [o.id, (o.opsTopicJson as StoredTopic | null)?.title ?? null])),
-    channels: (row.settingsJson as { channels?: string[] | null } | null)?.channels ?? null,
+    channels: (row.settingsJson as { channels?: string[] | null } | null)?.channels ?? await publishChannelsOf(row),
   };
   return { stages, rows, tasks: rows.map((o) => taskOf(o, stages, ctx)) };
+}
+
+/** 企业资料里的「发布平台」，没填按抖音（声量AI 发布提醒按它写「发到哪」；每个最多 20 字、最多 10 个，同声量AI 登记的规则）。 */
+async function publishChannelsOf(row: OpsPlanGrant): Promise<string[]> {
+  if (!row.userId || !row.tenantId) return [...DEFAULT_PUBLISH_CHANNELS];
+  const v = (await profileSnapshot({ id: row.userId, tenantId: row.tenantId }, [])).confirmed.get('publish_channels');
+  const list = v ? splitMulti(v).map((x) => x.trim()).filter(Boolean).slice(0, 10).map((x) => x.slice(0, 20)) : [];
+  return list.length ? list : [...DEFAULT_PUBLISH_CHANNELS];
 }
 
 const CONTENT_TYPES = () => OPS_CONTENT_TYPES.map((t) => ({ ...t }));

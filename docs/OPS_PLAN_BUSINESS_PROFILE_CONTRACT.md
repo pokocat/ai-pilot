@@ -50,6 +50,7 @@
 | | `goal` | 目标 | | `UserFact` `biz.goal` | 当前案卷 `Casefile.goalsJson`（拼成「季度：…；年度：…」） |
 | | `budget` | 预算 | | `UserFact` `constraint.current_budget`（现有 key，直接用） | — |
 | | `weekly_time` | 每周能投入的时间 | ✓ | `UserFact` `biz.weekly_time` | — |
+| | `publish_channels` | 发布平台（2026-12-10 加） | | `UserFact` `biz.publish_channels`（多选） | — |
 
 为什么这样分：
 
@@ -174,6 +175,7 @@
 | `acquisition` | 客户主要从哪来 | `acquisition_channels`（多选） | 按已选经营形态合并，见下表 |
 | `top_problem` | 最想先解决什么 | `top_problem`（单选） | 按已选经营形态合并，末尾再加「不知道拍什么」 |
 | `weekly_time` | 每周能抽出多少时间拍素材 | `weekly_time`（单选） | 「1 次，20 分钟」「2 到 3 次」「每天都行」 |
+| `channels` | 你主要在哪些平台发（2026-12-10 统筹加，画板没有这一题） | `publish_channels`（多选） | 「抖音」「视频号」「小红书」「快手」。运营计划的发布平台按它排，没答按抖音 |
 
 经营形态 key：`local_store` 本地门店、`factory` 工厂与制造、`wholesale` 批发贸易、`ecommerce` 电商、`pro_service` 专业服务、`personal_ip` 个人 IP。
 
@@ -249,7 +251,7 @@ export type BizProfileItemKey =
   | 'company_name' | 'industry' | 'business_forms' | 'location' | 'scale' | 'operating_years'
   | 'main_offer' | 'price_range' | 'selling_points' | 'customer_type' | 'acquisition_channels' | 'close_method' | 'sales_cycle'
   | 'presenter' | 'persona' | 'catchphrase' | 'on_camera_style' | 'reply_tone' | 'taboos'
-  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time';
+  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time' | 'publish_channels';
 
 export type BizProfileItemStatus = 'confirmed' | 'pending';
 
@@ -374,7 +376,7 @@ export interface BizMemoEditRequest { text: string; }
 
 /* —— 建档 —— */
 
-export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time';
+export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time' | 'channels';
 export type BizOnboardingQuestionState = 'unanswered' | 'answered' | 'skipped';
 export type BizOnboardingStatus = 'not_started' | 'in_progress' | 'completed' | 'skipped';
 

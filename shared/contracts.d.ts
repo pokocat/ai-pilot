@@ -3985,7 +3985,7 @@ export type BizProfileItemKey =
   | 'company_name' | 'industry' | 'business_forms' | 'location' | 'scale' | 'operating_years'
   | 'main_offer' | 'price_range' | 'selling_points' | 'customer_type' | 'acquisition_channels' | 'close_method' | 'sales_cycle'
   | 'presenter' | 'persona' | 'catchphrase' | 'on_camera_style' | 'reply_tone' | 'taboos'
-  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time';
+  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time' | 'publish_channels';
 
 export type BizProfileItemStatus = 'confirmed' | 'pending';
 
@@ -4110,7 +4110,7 @@ export interface BizMemoEditRequest { text: string; }
 
 /* —— 建档 —— */
 
-export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time';
+export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time' | 'channels';
 export type BizOnboardingQuestionState = 'unanswered' | 'answered' | 'skipped';
 export type BizOnboardingStatus = 'not_started' | 'in_progress' | 'completed' | 'skipped';
 
@@ -4120,6 +4120,7 @@ export interface BizOnboardingAnswers {
   acquisition: string[];         // 选项叫法
   topProblem: string | null;
   weeklyTime: string | null;
+  publishChannels: string[];     // 主要在哪些平台发（选项叫法）；没答时运营计划按抖音排
 }
 
 export interface BizOnboardingCatalog {
@@ -4129,6 +4130,7 @@ export interface BizOnboardingCatalog {
   topProblemByForm: Record<BusinessFormKey, string[]>;
   topProblemCommon: string[];                                        // ['不知道拍什么']，选了经营形态才追加
   weeklyTime: string[];                                              // 3
+  publishChannels: string[];                                         // 发布平台的选项
 }
 
 export interface BizOnboardingView {

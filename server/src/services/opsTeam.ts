@@ -9,8 +9,10 @@ import { featureFlagPayload } from './featureFlag.js';
 import {
   OPS_ADVISORS, OPS_CADENCES, OPS_CORE_ADVISORS, OPS_PLUS_ADVISORS, isCoreAdvisor, type OpsCadence,
 } from '../data/opsAdvisors.js';
+import { OPS_BACKFILL_AT, OPS_MAKE_AT } from '../data/opsPlan.js';
 import { OpsPlanError, grantTasks, lockOpsGrant, opsSettingsSchema, userGrant } from './opsPlanGrant.js';
 import { addDays, mondayOf, weekOf } from './opsSchedule.js';
+import { enqueuePauses, flushPausesNow } from './opsOutbox.js';
 
 type Actor = { id: string; tenantId: string };
 type Mode = 'auto' | 'confirm';
@@ -249,29 +251,36 @@ async function progressOf(
   return out;
 }
 
-/** 接下来 7 天：由计划推出来（制作、每天的安排提醒、周六提醒回填、回填后的复盘）。 */
+/**
+ * 接下来 7 天：由计划推出来（制作、每天的安排提醒、周日提醒回填、回填后的复盘），按时间先后排。时间照实际做的：
+ * 声量AI 发布前一天 21:00 开工、每天按提醒时间发待办、周日 20:00 提醒回填（契约 §5.4）。已经过了时间的制作不再列。
+ * `at` 是北京时间「YYYY-MM-DD HH:mm」或「YYYY-MM-DD 回填后」；文字照画板 6.2（「交给 Agent 制作 12-12《…》」）。
+ * 没有人工剪辑（统筹 2026-12-10）：要拍的内容没有自动做的事，不列。
+ */
 async function upcomingOf(row: OpsPlanGrant, tasks: Task[], today: string): Promise<OpsTeamView['upcoming']> {
   const paused = new Set((await prisma.opsUpcomingPause.findMany({ where: { grantId: row.id }, select: { itemKey: true } })).map((p) => p.itemKey));
   const last = addDays(today, 6);
+  const hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(now());
+  const nowAt = `${today} ${hhmm}`;
   const items: Omit<OpsTeamView['upcoming'][number], 'paused'>[] = [];
   for (const t of tasks) {
     if (t.date < today || t.date > last || !(t.status === 'scheduled' || t.status === 'returned')) continue;
-    const name = t.title ? `《${t.title}》` : t.contentLabel;
-    items.push(t.material === 'shoot'
-      ? { key: `make:${t.id}`, at: `${t.date} 素材上传后`, advisor: 'bian', text: `${name}：交给 Agent 剪辑` }
-      : { key: `make:${t.id}`, at: `${addDays(t.date, -1)} 20:00`, advisor: 'bian', text: `${name}：交给 Agent 制作` });
+    if (t.material === 'shoot') continue;
+    const name = t.title ? `《${t.title}》` : `的${t.contentLabel}`;
+    const at = `${addDays(t.date, -1)} ${OPS_MAKE_AT}`;
+    if (at > nowAt) items.push({ key: `make:${t.id}`, at, advisor: 'bian', text: `交给 Agent 制作 ${t.date.slice(5)}${name}` });
   }
   const reminder = (row.settingsJson as { reminderTime?: string | null } | null)?.reminderTime;
   if (reminder) {
-    const hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(now());
     const date = hhmm < reminder ? today : addDays(today, 1);
-    items.push({ key: `remind:${date}`, at: `${date} ${reminder}`, advisor: 'jun', text: '在微信发送当天安排' });
+    items.push({ key: `remind:${date}`, at: `${date} ${reminder}`, advisor: 'jun', text: '发送当天安排' });
   }
   const startDate = dateKey(row.startAt!);
-  const saturday = addDays(mondayOf(today), 5);
+  const sunday = addDays(mondayOf(today), 6);
   const week = Math.max(1, weekOf(startDate, today));
-  items.push({ key: `backfill:${week}`, at: `${saturday} 20:00`, advisor: 'jun', text: '提醒你回填本周数据' });
-  items.push({ key: `review:${week}`, at: '回填后', advisor: 'jun', text: `生成第 ${week} 周复盘` });
+  items.push({ key: `backfill:${week}`, at: `${sunday} ${OPS_BACKFILL_AT}`, advisor: 'jun', text: '提醒你回填本周数据' });
+  items.push({ key: `review:${week}`, at: `${sunday} 回填后`, advisor: 'jun', text: `生成第 ${week} 周复盘，附调整建议` });
+  items.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   return items.map((i) => ({ ...i, advisor: i.advisor as OpsAdvisorKey, paused: paused.has(i.key) }));
 }
 
@@ -310,6 +319,10 @@ export async function setUpcomingPause(user: Actor, grantId: string, body: unkno
   const where = { grantId_itemKey: { grantId: row.id, itemKey: parsed.data.key } };
   if (parsed.data.paused) await prisma.opsUpcomingPause.upsert({ where, create: { grantId: row.id, itemKey: parsed.data.key }, update: {} });
   else await prisma.opsUpcomingPause.deleteMany({ where: { grantId: row.id, itemKey: parsed.data.key } });
+  // 到点的事大多由声量AI 做（制作、每日待办、回填提醒），当场同步过去；发不出去的由定时补发（契约 §5.4）
+  if (row.source === 'studio') {
+    try { await enqueuePauses(row.id); await flushPausesNow(row.id); } catch (e) { console.warn('[ops-plan] 同步暂停失败', row.id, (e as Error).message); }
+  }
   return opsTeamView(user, grantId);
 }
 

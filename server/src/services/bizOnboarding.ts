@@ -109,16 +109,19 @@ const QUESTION_ITEMS: Record<BizOnboardingQuestionKey, BizProfileItemKey[]> = {
   acquisition: ['acquisition_channels'],
   top_problem: ['top_problem'],
   weekly_time: ['weekly_time'],
+  channels: ['publish_channels'],
 };
 
 function answersOf(s: ProfileSnapshot): BizOnboardingAnswers {
   const acq = s.confirmed.get('acquisition_channels');
+  const ch = s.confirmed.get('publish_channels');
   return {
     businessForms: confirmedForms(s),
     industry: confirmedIndustryKey(s),
     acquisition: acq ? splitMulti(acq) : [],
     topProblem: s.confirmed.get('top_problem') ?? null,
     weeklyTime: s.confirmed.get('weekly_time') ?? null,
+    publishChannels: ch ? splitMulti(ch) : [],
   };
 }
 
@@ -183,6 +186,7 @@ function writesOf(a: Partial<BizOnboardingAnswers> | undefined): Write[] {
   if ('acquisition' in a) { const v = list(a.acquisition); out.push({ def: bizItemDef('acquisition_channels')!, value: v?.length ? v : null }); }
   if ('topProblem' in a) out.push({ def: bizItemDef('top_problem')!, value: one(a.topProblem) });
   if ('weeklyTime' in a) out.push({ def: bizItemDef('weekly_time')!, value: one(a.weeklyTime) });
+  if ('publishChannels' in a) { const v = list(a.publishChannels); out.push({ def: bizItemDef('publish_channels')!, value: v?.length ? v : null }); }
   return out;
 }
 

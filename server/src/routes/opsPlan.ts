@@ -52,6 +52,8 @@ async function autoReviewAfterFill(user: { id: string; tenantId: string }, grant
     const mode = await weeklyReviewAfterFill(row);
     if (mode === 'none') return;
     const week = Number(rawWeek);
+    // 参谋团里暂停了这一周的复盘：不自动生成，等你在复盘页自己点（契约 §5.4）
+    if (await prisma.opsUpcomingPause.findUnique({ where: { grantId_itemKey: { grantId: row.id, itemKey: `review:${week}` } }, select: { id: true } })) return;
     const done = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } }, select: { generatedAt: true } });
     if (done?.generatedAt) return;
     const view = await generateWeekReview(user, grantId, rawWeek);
