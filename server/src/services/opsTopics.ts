@@ -18,6 +18,7 @@ import { gatherEvidence, missingOf, verifyBasis, type Evidence } from './opsDiag
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, statusOf, userGrant, type OrderRow, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { isFeatureEnabled } from './featureFlag.js';
+import { queueRegistrationsQuietly } from './opsRegister.js';
 
 type Actor = { id: string; tenantId: string };
 
@@ -281,6 +282,7 @@ async function runWeek(row: OpsPlanGrant, week: number): Promise<{ generated: nu
   const { topics } = await draftTopics(row, week);
   if (!topics.size) return { generated: 0 };
   const written = await prisma.$transaction((tx) => writeTopics(tx, topics, false));
+  if (written.length) await queueRegistrationsQuietly(row.id);
   return { generated: written.length };
 }
 

@@ -1,0 +1,120 @@
+// 运营方案：军师在服务端向声量AI 登记制作记录（统筹 2026-12-09 定，不再等用户打开页面）。
+// 接口 POST /api/s2s/ops-plan/productions（声量AI 设计文档 §14.10，提交 2442d739d），契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §5.3。
+// - 覆盖接下来 8 天（今天起）出好选题的任务，周日 21:00 声量AI 就能开周一的工。
+// - 每条任务记下上次排队时的内容指纹（casefile_order.opsRegisteredHash），内容变了（换题、改发布时间、顺延改日期）才再排。
+// - 走发件箱（opsOutbox），失败按退避重试；发的时候按当时任务的内容现拼，晚到的重试不会把新内容改回去。
+// - 每条的写法和声量AI 前端 toRegisterTasks（apps/web-aiavatar/src/junshi/ops/ops-run.ts）逐字一致：两边谁后登记都一样。
+import { createHash } from 'node:crypto';
+import type { OpsPlanGrant } from '@prisma/client';
+import type { OpsPlanTask } from '../../../shared/contracts';
+import { prisma } from '../db.js';
+import { now, dateKey } from './clock.js';
+import { isFeatureEnabled } from './featureFlag.js';
+import { grantTasks } from './opsPlanGrant.js';
+import { addDays } from './opsSchedule.js';
+
+export const PRODUCTIONS_PATH = '/api/s2s/ops-plan/productions';
+/** 今天起 8 天（含今天）。 */
+export const REGISTER_DAYS = 8;
+/** 声量AI 一次最多收 50 条。 */
+export const REGISTER_BATCH = 50;
+
+export interface RegisterTask {
+  taskId: string; kind: string; title: string; form: string; durationSec: number;
+  script: string | null; points: string[]; publishAt: string; channels?: string[];
+  needsMaterial: boolean; materialHint: string | null; materialShots?: { hint: string; seconds: number }[];
+}
+export interface RegisterBody { orderNo: string; identityUid?: string; tasks: RegisterTask[] }
+/** 发件箱里存的：只存哪些任务，发的时候现拼内容。 */
+export interface RegisterPayload { grantId: string; taskIds: string[] }
+
+/** 脚本按镜头写成一段文字（同声量AI 前端 scriptText）。 */
+export function scriptText(script: OpsPlanTask['script']): string | null {
+  if (!script?.shots.length) return null;
+  return script.shots.map((s, i) => `${i + 1}. 画面：${s.visual}\n口播：${s.line}（${s.seconds} 秒）`).join('\n');
+}
+
+/** 一条任务登记成什么（同声量AI 前端 toRegisterTasks）；还没出选题的不登记。 */
+export function registerTaskOf(t: OpsPlanTask): RegisterTask | null {
+  if (t.topicState !== 'ready' || !t.title) return null;
+  return {
+    taskId: t.id, kind: t.contentType, title: t.title, form: t.format || t.form, durationSec: t.durationSec,
+    script: scriptText(t.script), points: t.points, publishAt: t.publishAt,
+    ...(t.channels ? { channels: t.channels } : {}),
+    needsMaterial: t.needsMaterial, materialHint: t.materialHint,
+    ...(t.needsMaterial && t.script?.shots.some((s) => s.shoot)
+      ? { materialShots: t.script.shots.filter((s) => s.shoot).map((s) => ({ hint: s.visual, seconds: s.seconds })) } : {}),
+  };
+}
+
+const fingerprint = (t: RegisterTask) => createHash('sha256').update(JSON.stringify(t)).digest('hex').slice(0, 32);
+
+/** 这份开通现在要登记的（窗口内、出好选题、还没发布的），带指纹。 */
+async function candidates(row: OpsPlanGrant): Promise<{ task: RegisterTask; hash: string }[]> {
+  const { tasks } = await grantTasks(row);
+  const today = dateKey(now());
+  const last = addDays(today, REGISTER_DAYS - 1);
+  const out: { task: RegisterTask; hash: string }[] = [];
+  for (const t of tasks) {
+    if (t.date < today || t.date > last || t.status === 'published') continue;
+    const r = registerTaskOf(t);
+    if (r) out.push({ task: r, hash: fingerprint(r) });
+  }
+  return out;
+}
+
+const active = (row: OpsPlanGrant | null): row is OpsPlanGrant =>
+  !!row && row.status === 'active' && row.source === 'studio' && !!row.userId && !!row.startAt;
+
+/** 给一份开通排登记：内容变了的才排，每 50 条一条发件箱。返回排了几条任务。 */
+export async function queueRegistrations(grantId: string): Promise<number> {
+  const row = await prisma.opsPlanGrant.findUnique({ where: { id: grantId } });
+  if (!active(row)) return 0;
+  const list = await candidates(row);
+  if (!list.length) return 0;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsregister:${grantId}`}))`;
+    const stored = new Map((await tx.casefileOrder.findMany({
+      where: { id: { in: list.map((x) => x.task.taskId) } }, select: { id: true, opsRegisteredHash: true },
+    })).map((o) => [o.id, o.opsRegisteredHash]));
+    const changed = list.filter((x) => stored.get(x.task.taskId) !== x.hash);
+    if (!changed.length) return 0;
+    let n = await tx.opsPlanOutbox.count({ where: { grantId, kind: 'register' } });
+    for (let i = 0; i < changed.length; i += REGISTER_BATCH) {
+      const part = changed.slice(i, i + REGISTER_BATCH);
+      n += 1;
+      const payload: RegisterPayload = { grantId, taskIds: part.map((x) => x.task.taskId) };
+      await tx.opsPlanOutbox.create({ data: { grantId, kind: 'register', requestId: `register_${grantId}_${n}`.slice(0, 64), payloadJson: payload as object, nextAttemptAt: now(), createdAt: now() } });
+    }
+    for (const x of changed) await tx.casefileOrder.update({ where: { id: x.task.taskId }, data: { opsRegisteredHash: x.hash } });
+    return changed.length;
+  });
+}
+
+/** 发的时候现拼：按任务当时的内容；这时已经没有选题（退回清掉了）的跳过。 */
+export async function registerBody(payload: RegisterPayload): Promise<RegisterBody | null> {
+  const row = await prisma.opsPlanGrant.findUnique({ where: { id: payload.grantId } });
+  if (!row?.startAt) return null;
+  const { tasks } = await grantTasks(row);
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const list = payload.taskIds.map((id) => byId.get(id)).filter((t): t is OpsPlanTask => !!t).map(registerTaskOf).filter((t): t is RegisterTask => !!t);
+  if (!list.length) return null;
+  return { orderNo: row.orderNo, ...(row.identityUid ? { identityUid: row.identityUid } : {}), tasks: list };
+}
+
+/** 定时：每份生效中的开通排一遍（建出任务、换题、调整、改时间、顺延都会被它兜住）。 */
+export async function scanOpsRegistrations(): Promise<number> {
+  if (!(await isFeatureEnabled('ops-plan', false))) return 0;
+  const grants = await prisma.opsPlanGrant.findMany({ where: { status: 'active', source: 'studio', userId: { not: null }, startAt: { not: null } }, select: { id: true, endAt: true }, take: 500, orderBy: { appliedAt: 'asc' } });
+  let queued = 0;
+  for (const g of grants) {
+    if (g.endAt && g.endAt < now()) continue;
+    try { queued += await queueRegistrations(g.id); } catch (e) { console.warn('[ops-plan] 排登记失败', g.id, (e as Error).message); }
+  }
+  return queued;
+}
+
+/** 出好选题的地方顺手排一次（不等定时）；失败只记日志，定时会再排。 */
+export async function queueRegistrationsQuietly(grantId: string): Promise<void> {
+  try { await queueRegistrations(grantId); } catch (e) { console.warn('[ops-plan] 排登记失败', grantId, (e as Error).message); }
+}

@@ -18,6 +18,7 @@ import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTop
 import { weekOf, weekRange } from './opsSchedule.js';
 import { draftTopics, isMadeUnpublished, loadOpsPrompt, rulesFor, shanghaiClock, writeMadeTopics, writeTopics } from './opsTopics.js';
 import { enqueueReopen } from './opsOutbox.js';
+import { queueRegistrationsQuietly } from './opsRegister.js';
 
 type Actor = { id: string; tenantId: string };
 
@@ -438,5 +439,7 @@ export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek
       data: { appliedJson: [...freshApplied, ...records] as unknown as Prisma.InputJsonValue },
     });
   });
+  // 改了选题的任务重新登记给声量AI（已在做、已做好的声量AI 只跟发布时间和平台）。
+  await queueRegistrationsQuietly(row.id);
   return buildView(row, week, updated);
 }

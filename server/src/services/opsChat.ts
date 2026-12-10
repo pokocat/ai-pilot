@@ -20,6 +20,7 @@ import { BIZ_ITEMS, bizItemDef } from '../data/businessProfile.js';
 import { LOBBY_PREFIX, OpsPlanError, grantTasks, isOpen, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { addDays, weekOf } from './opsSchedule.js';
 import { loadOpsPrompt, draftTopics, writeTopics } from './opsTopics.js';
+import { queueRegistrationsQuietly } from './opsRegister.js';
 import { applyWeekAdjustments, weekReviewView } from './opsWeekly.js';
 import { profileSnapshot, putChatValue, BizProfileError } from './businessProfile.js';
 import { readOnboardingState } from './bizOnboarding.js';
@@ -411,6 +412,7 @@ async function execute(user: Actor, row: OpsPlanGrant, sessionId: string, a: Ops
       if (!topics.size) throw new OpsPlanError('这次选题没写好，请再试一次', 502, 'TOPICS_INVALID');
       const written = await prisma.$transaction((tx) => writeTopics(tx, topics, true));
       if (!written.length) throw new OpsPlanError('这条已经开始制作，不能再换选题', 409, 'OPS_TASK_STARTED');
+      await queueRegistrationsQuietly(row.id);
       const before = (o.opsTopicJson as StoredTopic | null)?.title;
       const after = topics.get(o.id)!.title;
       return before ? `已把《${before}》换成《${after}》` : `已出选题《${after}》`;

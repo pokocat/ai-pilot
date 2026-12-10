@@ -1217,9 +1217,9 @@ model OpsUpcomingPause {
 model OpsPlanOutbox {
   id            String    @id @default(cuid())
   grantId       String
-  kind          String // reopen
+  kind          String // reopen | register（登记制作记录，第三段契约 §5.3）
   week          Int? // reopen：被调整的那一周
-  requestId     String    @unique // reopen_<grantId>_<week>_<序号>（声量AI 只收字母数字 _ -，≤64），声量AI 按它幂等
+  requestId     String    @unique // reopen_<grantId>_<week>_<序号> / register_<grantId>_<序号>（声量AI 只收字母数字 _ -，≤64）；reopen 声量AI 按它幂等，register 声量AI 按任务 id 幂等
   payloadJson   Json
   status        String    @default("pending") // pending | sent | failed
   attempts      Int       @default(0)
@@ -2099,6 +2099,7 @@ model CasefileOrder {
   opsSwappedAt   DateTime? // 没传素材顺延过一次
   opsProductionJson Json? // 声量AI 最近一次回执：{ workId, revisionsLeft, channels }
   opsPublishTime    String? // 当天几点发布（北京时间 HH:MM）；null = 默认 19:00。只能在同一天内改，日期不动
+  opsRegisteredHash String? // 上次排进发件箱登记给声量AI 的内容指纹（services/opsRegister.ts）；内容变了才再登记
   opsCommentJson Json? // 第四段补：这条的点评 { text, by, hash, at }，hash 是依据的数字，数字变了就过期
   createdAt   DateTime  @default(now())
 

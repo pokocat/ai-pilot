@@ -1,11 +1,12 @@
-// 运营方案：军师 → 声量AI 的通知发件箱。现在只有「计划调整后把已做好、还没发布的内容放回待确认」一种。
-// 契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §6.5（接口照声量AI 后端 2026-12-09 的写法）。没配地址或令牌时只排队不发。
+// 运营方案：军师 → 声量AI 的通知发件箱。两种：reopen = 计划调整后把已做好、还没发布的内容放回待确认（契约 §6.5）；
+// register = 登记制作记录（契约 §5.3，services/opsRegister.ts，发的时候按任务当时的内容现拼）。没配地址或令牌时只排队不发。
 // 先写库（与改选题同一个事务），再由定时任务发；声量AI 按 requestId 幂等，所以失败重发安全。
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../db.js';
 import { now } from './clock.js';
 import { isFeatureEnabled } from './featureFlag.js';
+import { PRODUCTIONS_PATH, registerBody, type RegisterPayload } from './opsRegister.js';
 
 /** 发给声量AI 的就是这三项。 */
 export interface ReopenPayload { requestId: string; orderNo: string; taskIds: string[] }
@@ -70,9 +71,35 @@ export async function flushOpsOutbox(limit = 20): Promise<number> {
   const due = await prisma.opsPlanOutbox.findMany({
     where: { status: 'pending', nextAttemptAt: { lte: now() } }, orderBy: { createdAt: 'asc' }, take: limit,
   });
+  return sendItems(due);
+}
+
+/**
+ * 改当天发布时间时同步发：这份开通还没发出去的登记（不管退避到没到点）当场发掉，前端随后重读声量AI 就是新时间。
+ * 失败照常记退避、留给定时任务补发，不抛错（用户的修改不能因此失败）。返回是否全部发成功。
+ */
+export async function flushRegistrationsNow(grantId: string): Promise<boolean> {
+  if (!(await isFeatureEnabled('ops-plan', false))) return false;
+  if (!configured()) return false;
+  const items = await prisma.opsPlanOutbox.findMany({ where: { grantId, kind: 'register', status: 'pending' }, orderBy: { createdAt: 'asc' }, take: 5 });
+  return (await sendItems(items)) === items.length;
+}
+
+async function sendItems(due: Awaited<ReturnType<typeof prisma.opsPlanOutbox.findMany>>): Promise<number> {
   let sent = 0;
   for (const item of due) {
     try {
+      if (item.kind === 'register') {
+        const body = await registerBody(item.payloadJson as unknown as RegisterPayload);
+        // 这时这几条都已没有选题（退回清掉了）或开通没了：不用发。
+        const raw = body ? await sender(PRODUCTIONS_PATH, body) : { skipped: 'no_tasks' };
+        await prisma.opsPlanOutbox.update({
+          where: { id: item.id },
+          data: { status: 'sent', sentAt: now(), attempts: item.attempts + 1, lastError: null, resultJson: (raw ?? null) as Prisma.InputJsonValue },
+        });
+        sent += 1;
+        continue;
+      }
       const p = item.payloadJson as unknown as ReopenPayload;
       const raw = await sender(REOPEN_PATH, { requestId: p.requestId, orderNo: p.orderNo, taskIds: p.taskIds });
       const parsed = ResultSchema.safeParse(raw);

@@ -13,6 +13,7 @@ import { OPS_OPEN_STATUSES, OPS_RECEIPT_EVENTS, OPS_SHOOT_DEADLINE_HOUR, OPS_STA
 import { OPS_GRANT_SOURCES, OpsPlanError, ORDER_SELECT, opsGrantHash, statusOf, swapCandidates } from './opsPlanGrant.js';
 import { addDays, findSwap } from './opsSchedule.js';
 import { shanghaiClock } from './opsTopics.js';
+import { queueRegistrationsQuietly } from './opsRegister.js';
 
 const idStr = z.string().trim().regex(/^[A-Za-z0-9_.:-]{1,64}$/, '只能是 1-64 位字母、数字或 _ . : -');
 
@@ -128,7 +129,11 @@ export async function scanOpsSwaps(): Promise<number> {
       });
       return true;
     });
-    if (ok) swapped += 1;
+    if (ok) {
+      swapped += 1;
+      // 两条都换了日期（发布时间跟着变）：马上重新登记给声量AI，不等定时（第三段契约 §5.3）。
+      await queueRegistrationsQuietly(d.opsGrantId!);
+    }
   }
   return swapped;
 }

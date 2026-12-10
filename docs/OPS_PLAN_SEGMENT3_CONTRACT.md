@@ -72,7 +72,7 @@ type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published
 
 - 只改当天几点，日期不能换：换日期会牵动周归属、顺延和周复盘，一律 409 `OPS_TASK_DATE_FIXED`。
 - 已发布 409 `OPS_TASK_PUBLISHED`；时间已经过了 409 `OPS_PUBLISH_TIME_PAST`；方案已撤销 409 `OPS_PLAN_REVOKED`；不是这份开通的任务 404 `OPS_PLAN_TASK_NOT_FOUND`；参数不对 400。
-- 制作中、待确认、待发布都能改。改完军师不另发通知，前端照常把这条重新登记到声量AI（声量AI 对已做好的内容只跟发布时间和平台）。
+- 制作中、待确认、待发布都能改。改完军师**在返回前同步**把这条重新登记给声量AI（§5.3；声量AI 对已做好的内容只跟发布时间和平台），前端拿到 200 后重读声量AI 的制作记录就是新时间。声量AI 5xx 或连不上时，时间照样改好、接口照常 200，登记留在发件箱退避补发；这时前端重读到的可能暂时还是旧时间。前端登记只补缺，改不了已有记录。
 - 没传素材顺延到别的日期时，改过的时间跟着这条走。
 - 存在 `casefile_order.opsPublishTime`（`HH:MM`，null = 默认 19:00）。守卫 `test/opsPlanSegment3.test.ts`。
 
@@ -194,6 +194,18 @@ interface OpsPlanReceiptRequest {
 - 同一条任务的回执在库里串行处理（任务级锁），并发到达时最终状态等于时间最晚的那条。已撤销的开通照收。
 - 返回 200 `{ status: 'recorded', taskStatus }`；只存档没改状态时另带 `stale: true`，也算送达。409 / 404 声量AI 记为被拒、告警等人工；503 和其余 5xx、429、408 退避重试。
 
+### 5.3 登记制作记录（军师 → 声量AI，2026-12-09 统筹定）
+
+制作记录由军师在服务端登记，不再靠用户打开「今天」「计划」页。接口是声量AI 设计文档 §14.10（声量AI 提交 2442d739d）。声量AI ba2a2556e 起前端登记只补缺（页面开得久内容是旧的，会把新登记的改回去）：**已有制作记录的改动只认这里**——退回后换新选题、计划调整改了内容、改当天发布时间、没传素材顺延，都由军师重新登记。
+
+- **请求**：`POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/productions`，`Authorization: Bearer <OPS_STUDIO_S2S_TOKEN>`（同 §6.5 那把令牌）。body `{ orderNo, identityUid, tasks: [...] }`，`tasks` 一次 1–50 条。
+- **每条怎么写**：和声量AI 前端 `toRegisterTasks`（`apps/web-aiavatar/src/junshi/ops/ops-run.ts`）逐字一致，由 `services/opsRegister.ts` 的 `registerTaskOf` 生成：`taskId, kind = contentType, title, form = format || form, durationSec, script`（按镜头拼成「1. 画面：…\n口播：…（N 秒）」）`, points, publishAt, needsMaterial, materialHint`；有平台时带 `channels`；要拍且脚本里有要拍的镜头时带 `materialShots: [{ hint: 画面, seconds }]`。声量AI 按「开通 + 任务 id」幂等、内容没变不动版本号，所以**两边必须发同一份内容**，否则后到的会把先到的改回去；改这段写法要和声量AI 前端一起改。`startNow`、`mustMention` 这一期不带。
+- **登记哪些**：今天起 8 天内（含今天）、已出好选题、还没发布的任务。周日晚上下一周的选题出好后马上登记，声量AI 周日 21:00 就能开周一的工。没出选题的不登记（制作记录必须有标题）。
+- **什么时候排**：出好选题（网页、定时，含退回后重出）、周调整采纳、参谋团换题、改当天发布时间、没传素材顺延之后马上排；另有定时 `ops-plan-register`（10 分钟）把所有生效中的开通扫一遍，兜住进入 8 天窗口的任务和马上排时失败的。每条任务记下上次排队时的内容指纹（`casefile_order.opsRegisteredHash`），**内容变了才再排**，一批最多 50 条一条发件箱。
+- **改当天发布时间是同步的**：`PUT …/publish-time` 排完马上把这份开通还没发出去的登记当场发掉（不等退避到点），发完才返回；失败不拦（见 §1.1）。其余场景都是异步。
+- **怎么发**：走发件箱 `ops_plan_outbox`（`kind = 'register'`，`requestId = register_<grantId>_<序号>`，只是军师自己的编号），定时 `ops-plan-outbox` 发，退避同 §6.5（最多 12 次，4xx 除 408/429 不重试，如 409 `OPS_PLAN_NOT_ACTIVE`、400 `OPS_PLAN_TASK_INVALID`）。发件箱只存任务 id，**发的时候按任务当时的内容现拼**，晚到的重试不会把新内容改回去；这时都已没有选题（被退回清掉）的整条不发，记 `sent` 带 `skipped`。声量AI 回包存在 `resultJson`。一批里中途失败、前面已登记的不回滚，整批重发由声量AI 按任务 id 幂等。
+- 没配地址或令牌时只排队不发，配好后补发。开关关着时不排也不发。
+
 ## 6. 周复盘与下周调整（画板 Weekly 的「下周调整」部分）
 
 ### 6.1 回填
@@ -305,6 +317,8 @@ interface OpsPlanScheduleView {
 | `casefile_order` | 加 `opsTopicJson Json?`（title / why / points / shootHint / basis / missing）、`opsMaterial String?`、`opsStatus String?`、`opsStatusAt DateTime?`、`opsStartedAt DateTime?`、`opsMetricsJson Json?`、`opsAdjustJson Json?`、`opsSwappedAt DateTime?`、`opsProductionJson Json?`（最近一次回执的 workId / revisionsLeft / channels） |
 | 新表 `ops_plan_receipt` | `id, source, receiptId, grantId?, taskId, event, at, payloadJson, requestHash, applied Boolean, createdAt`；`@@unique([source, receiptId])` |
 | 新表 `ops_plan_week_review` | `id, grantId, week, startDate, endDate, followers Int?, judgmentsJson?, adjustmentsJson?, appliedJson, generatedAt?, genCount, genDate, createdAt, updatedAt`；`@@unique([grantId, week])` |
+| `casefile_order`（§5.3） | 加 `opsRegisteredHash String?`：上次排进发件箱登记给声量AI 的内容指纹 |
+| `ops_plan_outbox` | `kind` 多一种 `register`（§5.3） |
 | `ops_plan_grant` | 加 `topicGenDate String?`、`topicGenCount Int @default(0)`（选题每日次数）、`topicAutoJson Json?`（定时自动出选题试过哪几周） |
 
 ## 9. 对不上、没画、我定的

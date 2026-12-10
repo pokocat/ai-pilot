@@ -15,7 +15,8 @@ import { ORDER_SELECT, swapCandidates } from '../src/services/opsPlanGrant.js';
 import { __setOpsTopicsModelForTest, checkTopic, rulesFor, weeksToGenerate, type TopicsModel } from '../src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest, canReviewWeek, judgeTargets, weekSummary, weightedRate } from '../src/services/opsWeekly.js';
 import { deadlinePassed, scanOpsSwaps } from '../src/services/opsTaskEvents.js';
-import { __setOpsOutboxSenderForTest, flushOpsOutbox } from '../src/services/opsOutbox.js';
+import { __setOpsOutboxSenderForTest, flushOpsOutbox, OutboxSendError } from '../src/services/opsOutbox.js';
+import { PRODUCTIONS_PATH, scanOpsRegistrations } from '../src/services/opsRegister.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
@@ -476,13 +477,14 @@ describe('周复盘与下周调整', () => {
     assert.deepEqual(ap.body.applied.filter((a: any) => a.reopened).map((a: any) => a.taskId), [made.id]);
     assert.deepEqual(ap.body.reopen.map((x: any) => [x.taskIds, x.status]), [[[made.id], 'pending']]);
     assert.equal(byId.get(made.id)!.opsStatus, 'approved');
-    const box = await prisma.opsPlanOutbox.findFirstOrThrow({ where: { grantId: g.grantId } });
+    const box = await prisma.opsPlanOutbox.findFirstOrThrow({ where: { grantId: g.grantId, kind: 'reopen' } });
     assert.deepEqual(box.payloadJson, { requestId: `reopen_${g.grantId}_2_1`, orderNo: g.orderNo, taskIds: [made.id] });
     assert.equal(box.week, 2);
     const sent: any[] = [];
     __setOpsOutboxSenderForTest(async (path, body) => { sent.push({ path, body }); return { status: 'applied', reset: [made.id], unchanged: [], skipped: [] }; });
-    try { assert.equal(await flushOpsOutbox(), 1); } finally { __setOpsOutboxSenderForTest(null); }
-    assert.deepEqual(sent.map((x) => [x.path, x.body]), [['/api/s2s/ops-plan/plan-adjustments', { requestId: `reopen_${g.grantId}_2_1`, orderNo: g.orderNo, taskIds: [made.id] }]]);
+    try { assert.ok(await flushOpsOutbox(50) >= 1); } finally { __setOpsOutboxSenderForTest(null); }
+    // 同一批里还有改了选题后重新登记的（register，§5.3）；这里只看放回待确认那条。
+    assert.deepEqual(sent.filter((x) => x.path !== PRODUCTIONS_PATH).map((x) => [x.path, x.body]), [['/api/s2s/ops-plan/plan-adjustments', { requestId: `reopen_${g.grantId}_2_1`, orderNo: g.orderNo, taskIds: [made.id] }]]);
     const boxAfter = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: box.id } });
     assert.equal(boxAfter.status, 'sent');
     assert.deepEqual((boxAfter.resultJson as any).reset, [made.id]);
@@ -505,12 +507,89 @@ describe('周复盘与下周调整', () => {
     assert.equal(again.status, 200);
     assert.equal(topicCalls, 0);
     assert.equal(again.body.applied.length, adj.taskIds.length);
-    assert.equal(await prisma.opsPlanOutbox.count({ where: { grantId: g.grantId } }), 1, '再采纳不再通知');
+    assert.equal(await prisma.opsPlanOutbox.count({ where: { grantId: g.grantId, kind: 'reopen' } }), 1, '再采纳不再通知');
     // 计划页上能看到改过的任务。
     const sch = await api('GET', `/api/ops-plan/grants/${g.grantId}/schedule`, { token });
     const t = sch.body.stages.flatMap((s: any) => s.tasks).find((x: any) => x.id === adj.taskIds[0]);
     assert.deepEqual(t.adjustedBy, { reviewWeek: 1, title: adj.title });
     assert.equal(sch.body.weeks[0].reviewed, true);
+  });
+});
+
+describe('登记制作记录（§5.3）', () => {
+  test('出好选题就排登记：8 天内、写法同前端；没变不再排；改时间只排那条；临时失败退避、4xx 不重试；开关关着不排', async () => {
+    const { token, uid } = await newUser();
+    const monday = mondayOf(dateKey());
+    const g = await openGrant(uid, shanghai(addDays(monday, -7), 0));   // 本周是第 2 周
+    await runWithNow(shanghai(monday, 9), async () => {
+      const gen = await api('POST', `/api/ops-plan/grants/${g.grantId}/topics`, { token, body: {} });
+      assert.equal(gen.status, 200, JSON.stringify(gen.body));
+      const ready = (await rowsOf(g.grantId)).filter((o) => o.opsTopicJson);
+      assert.ok(ready.length >= 3);
+      assert.equal(ready.length, gen.body.generated);
+      const boxes = await prisma.opsPlanOutbox.findMany({ where: { grantId: g.grantId, kind: 'register' } });
+      assert.equal(boxes.length, 1, '出完选题马上排，不等定时');
+      assert.deepEqual(new Set((boxes[0].payloadJson as any).taskIds), new Set(ready.map((o) => o.id)));
+      assert.equal(await scanOpsRegistrations(), 0, '内容没变不再排');
+
+      const sent: any[] = [];
+      __setOpsOutboxSenderForTest(async (path, body) => { sent.push({ path, body }); return { success: true, data: { productions: [] } }; });
+      try { assert.equal(await flushOpsOutbox(), 1); } finally { __setOpsOutboxSenderForTest(null); }
+      assert.equal(sent[0].path, PRODUCTIONS_PATH);
+      const body = sent[0].body;
+      assert.equal(body.orderNo, g.orderNo);
+      assert.equal(body.identityUid, uid);
+      assert.equal(body.tasks.length, ready.length);
+      const shoot = body.tasks.find((t: any) => t.needsMaterial);
+      assert.deepEqual(Object.keys(shoot).sort(), ['durationSec', 'form', 'kind', 'materialHint', 'materialShots', 'needsMaterial', 'points', 'publishAt', 'script', 'taskId', 'title']);
+      assert.ok(shoot.script.startsWith('1. 画面：店门口\n口播：我是滨江的楠哥（5 秒）\n2. 画面：手部特写'), shoot.script);
+      assert.deepEqual(shoot.materialShots, [{ hint: '店门口', seconds: 5 }, { hint: '手部特写', seconds: 10 }]);
+      assert.match(shoot.publishAt, /T19:00:00\+08:00$/);
+      const ai = body.tasks.find((t: any) => !t.needsMaterial);
+      if (ai) assert.equal(ai.materialShots, undefined, '不用拍的没有槽位');
+
+      // 改发布时间：返回前同步登记这一条。
+      const t = ready.find((o) => o.date > monday)!;
+      const t2 = ready.filter((o) => o.date > monday).at(-1)!;
+      assert.notEqual(t.id, t2.id);
+      const putTime = (id: string, date: string, hm: string) => api('PUT', `/api/ops-plan/grants/${g.grantId}/tasks/${id}/publish-time`, { token, body: { publishAt: `${date}T${hm}:00+08:00` } });
+      const sync: any[] = [];
+      __setOpsOutboxSenderForTest(async (path, b) => { sync.push({ path, b }); return { success: true }; });
+      try { assert.equal((await putTime(t2.id, t2.date, '07:00')).status, 200); } finally { __setOpsOutboxSenderForTest(null); }
+      assert.deepEqual(sync.map((x) => [x.path, x.b.tasks.map((y: any) => [y.taskId, y.publishAt])]), [[PRODUCTIONS_PATH, [[t2.id, `${t2.date}T07:00:00+08:00`]]]]);
+      // 声量AI 503：时间照样改好、接口照常返回，留一条待重试。
+      __setOpsOutboxSenderForTest(async () => { throw new OutboxSendError('声量AI 返回 503', false); });
+      try {
+        const r = await putTime(t.id, t.date, '08:30');
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.publishAt, `${t.date}T08:30:00+08:00`);
+      } finally { __setOpsOutboxSenderForTest(null); }
+      const more = await prisma.opsPlanOutbox.findMany({ where: { grantId: g.grantId, kind: 'register', status: 'pending' } });
+      assert.deepEqual(more.map((b) => (b.payloadJson as any).taskIds), [[t.id]]);
+      let row = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: more[0].id } });
+      assert.equal(row.status, 'pending');
+      assert.equal(row.attempts, 1);
+      assert.ok(row.nextAttemptAt > shanghai(monday, 9));
+      await prisma.opsPlanOutbox.update({ where: { id: row.id }, data: { nextAttemptAt: new Date(0) } });
+      const again: any[] = [];
+      __setOpsOutboxSenderForTest(async (path, b) => { again.push(b); return { success: true }; });
+      try { assert.equal(await flushOpsOutbox(), 1); } finally { __setOpsOutboxSenderForTest(null); }
+      assert.equal(again[0].tasks[0].publishAt, `${t.date}T08:30:00+08:00`);
+      // 4xx（如 409 OPS_PLAN_NOT_ACTIVE）不重试。
+      await prisma.opsPlanOutbox.update({ where: { id: row.id }, data: { status: 'pending', nextAttemptAt: new Date(0) } });
+      __setOpsOutboxSenderForTest(async () => { throw new OutboxSendError('声量AI 返回 409 OPS_PLAN_NOT_ACTIVE', true); });
+      try { await flushOpsOutbox(); } finally { __setOpsOutboxSenderForTest(null); }
+      row = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: row.id } });
+      assert.equal(row.status, 'failed');
+      // 开关关着：不排。
+      await prisma.casefileOrder.updateMany({ where: { opsGrantId: g.grantId }, data: { opsRegisteredHash: null } });
+      await setFeatureFlag('ops-plan', false);
+      __clearFeatureCache();
+      assert.equal(await scanOpsRegistrations(), 0);
+      await setFeatureFlag('ops-plan', true);
+      __clearFeatureCache();
+      assert.equal(await scanOpsRegistrations(), ready.length, '开关打开后定时补排');
+    });
   });
 });
 

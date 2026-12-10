@@ -434,7 +434,7 @@ const publishTimeSchema = z.object({ publishAt: z.string().datetime({ offset: tr
 
 /**
  * 确认成片页「提醒时间 · 修改」（画板 3.6）：只改这一条当天几点发布，日期不动（统筹 2026-12-09 定）。
- * 换日期会牵动周归属、顺延和周复盘，一律拒。改完前端照常重新登记到声量AI，军师不另发通知。
+ * 换日期会牵动周归属、顺延和周复盘，一律拒。改完军师在返回前同步把这条重新登记给声量AI（§5.3）；失败不拦，发件箱补发。
  */
 export async function setTaskPublishTime(user: { id: string; tenantId: string }, grantId: string, taskId: string, body: unknown): Promise<OpsPlanTask> {
   const row = await userGrant(user, grantId);
@@ -454,6 +454,11 @@ export async function setTaskPublishTime(user: { id: string; tenantId: string },
     if (new Date(`${date}T${time}:00+08:00`).getTime() < now().getTime()) throw new OpsPlanError('这个时间已经过了', 409, 'OPS_PUBLISH_TIME_PAST');
     await tx.casefileOrder.update({ where: { id: task.id }, data: { opsPublishTime: time } });
   });
+  // 同步登记给声量AI（前端改完马上重读声量AI 的制作记录）；声量AI 失败或连不上：时间照样改好，发件箱退避补发。
+  const { queueRegistrationsQuietly } = await import('./opsRegister.js');
+  const { flushRegistrationsNow } = await import('./opsOutbox.js');
+  await queueRegistrationsQuietly(row.id);
+  await flushRegistrationsNow(row.id).catch((e) => console.warn('[ops-plan] 改时间后登记失败', row.id, (e as Error).message));
   const { tasks } = await grantTasks(row);
   return tasks.find((t) => t.id === taskId)!;
 }
