@@ -169,7 +169,7 @@ interface OpsPlanReceiptRequest {
   workId?: string | null;   // 声量AI 制作记录 id
   revisionsLeft?: number | null;
   channels?: string[] | null;   // 只在 published 时带
-  reason?: 'plan_adjusted' | 'revision_failed' | null;   // 只加不改，都只跟 produced：plan_adjusted = 计划调整后放回待确认（§6.5）；revision_failed = 修改没做成、回到上一版待确认（2026-12-09 加）
+  reason?: 'plan_adjusted' | 'revision_failed' | null;   // 只加不改：plan_adjusted 跟 produced = 计划调整后放回待确认（§6.5）或换题重做做好了；跟 production_started = 计划调整换题、正在按新选题重做（2026-12-10 加，任务的 production.reason 记下它，声量AI 作品页据此在重做期间留着这一条）；revision_failed 只跟 produced = 修改没做成、回到上一版待确认（2026-12-09 加）
 }
 ```
 
