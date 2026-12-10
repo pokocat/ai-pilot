@@ -106,7 +106,7 @@ export const opsSettingsSchema = z.object({
   settings: z.object({
     reminderTime: z.string().regex(/^\d{2}:\d{2}$/).nullish(),
     permissions: z.record(z.string().max(40), PERMISSION).default({}),
-    /** 计划发布到的平台（中文名，如「抖音」「视频号」）；声量AI 账号设置里的，可不带。 */
+    /** 只为兼容保留：发布平台归军师从企业资料读，声量AI 不发（统筹 2026-12-09）。 */
     channels: z.array(z.string().trim().min(1).max(20)).max(10).nullish(),
   }),
   settingsRevision: num.int().min(1).max(1_000_000),
@@ -370,7 +370,10 @@ export function swapCandidates(rows: OrderRow[]): SwapCandidate[] {
   return rows.map((o) => ({ id: o.id, date: o.date, stageIndex: o.stageIndex ?? 0, material: materialOf(o), open: isOpen(o), swapped: !!o.opsSwappedAt }));
 }
 
-/** 发布平台：已发布的用回执里实际发到的；其余用声量AI 设置通知带来的账号平台；都没有是 null（军师自己不定平台）。 */
+/**
+ * 发布平台：已发布的用回执里实际发到的。没发布的归军师从企业资料排（统筹 2026-12-09 定），企业资料这一期没有这一项，
+ * 所以是 null；`planned` 只接兼容保留的 settings.channels（声量AI 不发）。「发布账号」上线时改读企业资料（分册 §13）。
+ */
 function channelsOf(o: OrderRow, status: OpsTaskStatusKey, planned: string[] | null): string[] | null {
   const got = (o.opsProductionJson as { channels?: string[] | null } | null)?.channels;
   if (status === 'published' && got?.length) return got;

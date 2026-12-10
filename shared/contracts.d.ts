@@ -4349,7 +4349,7 @@ export interface OpsPlanTask {
   publishAt: string;
   /** 话题（不带 #），和选题一起出；还没出选题或早先出的选题没有时为 null。 */
   topics: string[] | null;
-  /** 计划发布到的平台（中文名）：已发布的是回执里实际发到的，其余是声量AI 设置通知带的 settings.channels；都没有为 null。 */
+  /** 发布平台（中文名）：已发布的是回执里实际发到的；没发布的归军师从企业资料排，企业资料这一期没有这一项，为 null（「发布账号」上线再接）。 */
   channels: string[] | null;
   status: OpsTaskStatus;
   /** 显示用：需要拍、还没开始制作时是「待上传素材」，其余同 statusLabels。 */

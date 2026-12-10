@@ -39,7 +39,7 @@ interface OpsPlanTask {
   durationSec: number;                // 30
   publishAt: string;                  // 计划发布时间：任务日期 + 当天几点（默认 19:00，可在当天内改，1.1；北京时间，ISO 带 +08:00）
   topics: string[] | null;            // 话题（不带 #），和选题一起出，2–4 个（存时最多 5 个、每个 ≤15 字）；还没出选题、早先出的选题没有时为 null（2026-12-09 加）
-  channels: string[] | null;          // 计划发布到的平台（中文名）：已发布的用回执里实际发到的；其余用声量AI 设置通知带的 settings.channels（第五段 §3.1）；都没有为 null。军师自己不定平台
+  channels: string[] | null;          // 发布平台（中文名）：已发布的用回执里实际发到的；没发布的归军师按企业资料排，但企业资料这一期没有发布平台这一项，所以是 null（画板 2.3「发布账号」上线时再接，分册 §13）
   status: OpsTaskStatus;              // 见第 5 节
   statusAt: string | null;
   advisor: 'lead' | 'director';       // 画板任务上的参谋：等你拍 / 制作中 = 编导易谋，其余 = 诸葛
