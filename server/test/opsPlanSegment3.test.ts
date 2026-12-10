@@ -633,6 +633,28 @@ describe('登记制作记录（§5.3）', () => {
       await setFeatureFlag('ops-plan', true);
       __clearFeatureCache();
       assert.equal(await scanOpsRegistrations(), ready.length, '开关打开后定时补排');
+      // 发前就不合规则的（标题只有 U+001C）：不登记，记 skipped:，同一份内容只打一次错误日志；内容变了再查，改好了照常排。
+      const bad = ready[0];
+      const setTitle = (title: string) => prisma.casefileOrder.update({ where: { id: bad.id }, data: { opsTopicJson: { ...(bad.opsTopicJson as object), title } } });
+      __setOpsOutboxSenderForTest(async () => ({ success: true }));
+      try { await flushOpsOutbox(50); } finally { __setOpsOutboxSenderForTest(null); }
+      assert.equal(await prisma.opsPlanOutbox.count({ where: { grantId: g.grantId, status: 'pending' } }), 0);
+      const logged: string[] = [];
+      const origError = console.error;
+      console.error = (...a: unknown[]) => { if (String(a[0]).includes('不合声量AI 登记规则')) logged.push(String(a[2])); else origError(...a); };
+      try {
+        await setTitle('\u001c');
+        assert.equal(await scanOpsRegistrations(), 0);
+        assert.equal(await scanOpsRegistrations(), 0);
+        assert.deepEqual(logged, [bad.id], '同一份内容只记一次');
+        assert.match((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: bad.id } })).opsRegisteredHash ?? '', /^skipped:/);
+        await setTitle('\u001c\u001f');
+        await scanOpsRegistrations();
+        assert.deepEqual(logged, [bad.id, bad.id], '内容变了再查');
+        await setTitle('改好的标题');
+        assert.equal(await scanOpsRegistrations(), 1, '改好了照常排');
+        assert.equal(logged.length, 2);
+      } finally { console.error = origError; }
     });
   });
 });
