@@ -201,10 +201,10 @@ interface OpsPlanReceiptRequest {
 - **请求**：`POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/productions`，`Authorization: Bearer <OPS_STUDIO_S2S_TOKEN>`（同 §6.5 那把令牌）。body `{ orderNo, identityUid, tasks: [...] }`，`tasks` 一次 1–50 条。
 - **每条怎么写**：和声量AI 前端 `toRegisterTasks`（`apps/web-aiavatar/src/junshi/ops/ops-run.ts`）逐字一致，由 `services/opsRegister.ts` 的 `registerTaskOf` 生成：`taskId, kind = contentType, title, form = format || form, durationSec, script`（按镜头拼成「1. 画面：…\n口播：…（N 秒）」）`, points, publishAt, needsMaterial, materialHint`；有平台时带 `channels`；要拍且脚本里有要拍的镜头时带 `materialShots: [{ hint: 画面, seconds }]`。声量AI 按「开通 + 任务 id」幂等、内容没变不动版本号，所以**两边必须发同一份内容**，否则后到的会把先到的改回去；改这段写法要和声量AI 前端一起改。`startNow`、`mustMention` 这一期不带。
 - **登记哪些**：今天起 8 天内（含今天）、已出好选题、还没发布的任务。周日晚上下一周的选题出好后马上登记，声量AI 周日 21:00 就能开周一的工。没出选题的不登记（制作记录必须有标题）。
-- **什么时候排**：出好选题（网页、定时，含退回后重出）、周调整采纳、参谋团换题、改当天发布时间、没传素材顺延之后马上排；另有定时 `ops-plan-register`（10 分钟）把所有生效中的开通扫一遍，兜住进入 8 天窗口的任务和马上排时失败的。每条任务记下上次排队时的内容指纹（`casefile_order.opsRegisteredHash`），**内容变了才再排**，一批最多 50 条一条发件箱。
+- **什么时候排**：出好选题（网页、定时，含退回后重出）、周调整采纳、参谋团换题、改当天发布时间、没传素材顺延之后马上排；另有定时 `ops-plan-register`（10 分钟）把所有生效中的开通扫一遍，兜住进入 8 天窗口的任务和马上排时失败的。每条任务记下上次**登记成功**的内容指纹（`casefile_order.opsRegisteredHash`），**内容变了才再排**；已在发件箱等着发的不重复排；发失败（退避用完）的不记，下一轮定时再排；被永久拒绝的记 `rejected:<指纹>`，同样内容不再反复发、内容变了再排。一批最多 50 条一条发件箱。
 - **改当天发布时间是同步的**：`PUT …/publish-time` 排完马上把这份开通还没发出去的登记当场发掉（不等退避到点），发完才返回；失败不拦（见 §1.1）。其余场景都是异步。
 - **怎么发**：走发件箱 `ops_plan_outbox`（`kind = 'register'`，`requestId = register_<grantId>_<序号>`，只是军师自己的编号），定时 `ops-plan-outbox` 发，退避同 §6.5（最多 12 次，4xx 除 408/429 不重试，如 409 `OPS_PLAN_NOT_ACTIVE`、400 `OPS_PLAN_TASK_INVALID`）。发件箱只存任务 id，**发的时候按任务当时的内容现拼**，晚到的重试不会把新内容改回去；这时都已没有选题（被退回清掉）的整条不发，记 `sent` 带 `skipped`。声量AI 回包存在 `resultJson`。一批里中途失败、前面已登记的不回滚，整批重发由声量AI 按任务 id 幂等。
-- **一条坏的不能拖住整批**：声量AI 对 `400 OPS_PLAN_TASK_INVALID` 是整批拒（有一条编号、类型或标题不合格，这批一条都不登记）。所以军师发之前先按同样的规则筛（`taskId` 合 `[A-Za-z0-9_.:-]{1,64}`、`kind` 是五类之一、标题非空），不合格的不登记、记错误日志；万一还是收到这个 400，原批记 `split`，拆成单条各排一条（`requestId` 后加 `_序号`），好的照常登记，坏的那条单独失败并记错误日志等人工。404、409 `OPS_PLAN_NOT_ACTIVE` 不重试。
+- **一条坏的不能拖住整批**：声量AI 对 `400 OPS_PLAN_TASK_INVALID` 是整批拒（有一条编号、类型或标题不合格，这批一条都不登记）。所以军师发之前先按同样的规则筛（`taskId` 合 `[A-Za-z0-9_.:-]{1,64}`、`kind` 是五类之一、标题照 Java `strip` 去掉两头的 Unicode 空白和 U+0000–U+001F 后非空：JS 的 `trim` 去不掉 U+001C 这类控制字符），不合格的不登记、记错误日志；万一还是收到这个 400（错误码在 `error.code` 下：声量AI 错误体是 `{ error: { code, message } }`），原批记 `split`，拆成单条各排一条（`requestId` 后加 `_序号`），好的照常登记，坏的那条单独失败并记错误日志等人工。404、409 `OPS_PLAN_NOT_ACTIVE` 不重试。
 - 没配地址或令牌时只排队不发，配好后补发。开关关着时不排也不发。
 
 ## 6. 周复盘与下周调整（画板 Weekly 的「下周调整」部分）

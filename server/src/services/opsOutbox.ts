@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { prisma } from '../db.js';
 import { now } from './clock.js';
 import { isFeatureEnabled } from './featureFlag.js';
-import { PRODUCTIONS_PATH, registerBody, type RegisterPayload } from './opsRegister.js';
+import { markRegistered, PRODUCTIONS_PATH, registerBody, type RegisterPayload } from './opsRegister.js';
 
 /** 发给声量AI 的就是这三项。 */
 export interface ReopenPayload { requestId: string; orderNo: string; taskIds: string[] }
@@ -52,8 +52,10 @@ const defaultSender: OutboxSender = async (path, body) => {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPS_STUDIO_S2S_TOKEN!.trim()}` },
     body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
   });
-  const data = await res.json().catch(() => null) as { code?: string } | null;
-  if (!res.ok) throw new OutboxSendError(`声量AI 返回 ${res.status}${data?.code ? ` ${data.code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429, data?.code ?? null);
+  const data = await res.json().catch(() => null) as { code?: string; error?: { code?: string } } | null;
+  // 声量AI 的错误体是 { error: { code, message } }（联调 2026-12-09）；顶层 code 兼容旧写法。
+  const code = data?.error?.code ?? data?.code ?? null;
+  if (!res.ok) throw new OutboxSendError(`声量AI 返回 ${res.status}${code ? ` ${code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429, code);
   return data;
 };
 let sender: OutboxSender = defaultSender;
@@ -90,11 +92,14 @@ export async function flushRegistrationsNow(grantId: string): Promise<boolean> {
 async function sendItems(due: Awaited<ReturnType<typeof prisma.opsPlanOutbox.findMany>>): Promise<number> {
   let sent = 0;
   for (const item of due) {
+    let hashes: Map<string, string> | null = null;
     try {
       if (item.kind === 'register') {
-        const body = await registerBody(item.payloadJson as unknown as RegisterPayload);
+        const built = await registerBody(item.payloadJson as unknown as RegisterPayload);
+        hashes = built?.hashes ?? null;
         // 这时这几条都已没有选题（退回清掉了）或开通没了：不用发。
-        const raw = body ? await sender(PRODUCTIONS_PATH, body) : { skipped: 'no_tasks' };
+        const raw = built ? await sender(PRODUCTIONS_PATH, built.body) : { skipped: 'no_tasks' };
+        if (hashes) await markRegistered(hashes);   // 登记成功才记指纹
         await prisma.opsPlanOutbox.update({
           where: { id: item.id },
           data: { status: 'sent', sentAt: now(), attempts: item.attempts + 1, lastError: null, resultJson: (raw ?? null) as Prisma.InputJsonValue },
@@ -126,7 +131,11 @@ async function sendItems(due: Awaited<ReturnType<typeof prisma.opsPlanOutbox.fin
         ]);
         continue;
       }
-      if (permanent && item.kind === 'register') console.error('[ops-plan] 登记制作记录被声量AI 拒绝，需人工处理', item.grantId, taskIds.join(','), (error as Error).message);
+      if (permanent && item.kind === 'register') {
+        console.error('[ops-plan] 登记制作记录被声量AI 拒绝，需人工处理', item.grantId, taskIds.join(','), (error as Error).message);
+        // 同样的内容不再每 10 分钟重发；内容变了（换题、改时间）再排。
+        if (hashes) await markRegistered(hashes, true);
+      }
       await prisma.opsPlanOutbox.update({
         where: { id: item.id },
         data: {

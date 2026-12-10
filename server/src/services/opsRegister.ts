@@ -1,7 +1,8 @@
 // 运营方案：军师在服务端向声量AI 登记制作记录（统筹 2026-12-09 定，不再等用户打开页面）。
 // 接口 POST /api/s2s/ops-plan/productions（声量AI 设计文档 §14.10，提交 2442d739d），契约 docs/OPS_PLAN_SEGMENT3_CONTRACT.md §5.3。
 // - 覆盖接下来 8 天（今天起）出好选题的任务，周日 21:00 声量AI 就能开周一的工。
-// - 每条任务记下上次排队时的内容指纹（casefile_order.opsRegisteredHash），内容变了（换题、改发布时间、顺延改日期）才再排。
+// - 每条任务记下上次**登记成功**的内容指纹（casefile_order.opsRegisteredHash），内容变了（换题、改发布时间、顺延改日期）才再排；
+//   已在发件箱里等着发的不重复排；发失败的不记，下一轮定时再排。被声量AI 永久拒绝的记 rejected:<指纹>，同样内容不再反复发。
 // - 走发件箱（opsOutbox），失败按退避重试；发的时候按当时任务的内容现拼，晚到的重试不会把新内容改回去。
 // - 每条的写法和声量AI 前端 toRegisterTasks（apps/web-aiavatar/src/junshi/ops/ops-run.ts）逐字一致：两边谁后登记都一样。
 import { createHash } from 'node:crypto';
@@ -37,11 +38,13 @@ export function scriptText(script: OpsPlanTask['script']): string | null {
 /** 声量AI 登记时的校验（OpsPlanProductionService.clean）：一条不合格整批拒，所以发之前先按同样的规则筛掉。 */
 const TASK_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
 const KINDS = new Set(['persona', 'knowledge', 'story', 'seeding', 'ad']);
+/** 照 Java String.strip 去两头：Unicode 空白加 U+0000–U+001F（JS 的 trim 去不掉 U+001C 这类控制字符）。 */
+export const javaStrip = (s: string) => s.replace(/^[\s\u0000-\u001F]+|[\s\u0000-\u001F]+$/g, '');
 
 /** 一条任务登记成什么（同声量AI 前端 toRegisterTasks）；还没出选题的不登记；声量AI 会拒的不登记（记日志）。 */
 export function registerTaskOf(t: OpsPlanTask): RegisterTask | null {
   if (t.topicState !== 'ready' || !t.title) return null;
-  if (!TASK_ID.test(t.id) || !KINDS.has(t.contentType) || !t.title.trim()) {
+  if (!TASK_ID.test(t.id) || !KINDS.has(t.contentType) || !javaStrip(t.title)) {
     console.error('[ops-plan] 任务不合声量AI 登记规则，跳过', t.id, t.contentType);
     return null;
   }
@@ -55,7 +58,7 @@ export function registerTaskOf(t: OpsPlanTask): RegisterTask | null {
   };
 }
 
-const fingerprint = (t: RegisterTask) => createHash('sha256').update(JSON.stringify(t)).digest('hex').slice(0, 32);
+export const fingerprint = (t: RegisterTask) => createHash('sha256').update(JSON.stringify(t)).digest('hex').slice(0, 32);
 
 /** 这份开通现在要登记的（窗口内、出好选题、还没发布的），带指纹。 */
 async function candidates(row: OpsPlanGrant): Promise<{ task: RegisterTask; hash: string }[]> {
@@ -85,7 +88,13 @@ export async function queueRegistrations(grantId: string): Promise<number> {
     const stored = new Map((await tx.casefileOrder.findMany({
       where: { id: { in: list.map((x) => x.task.taskId) } }, select: { id: true, opsRegisteredHash: true },
     })).map((o) => [o.id, o.opsRegisteredHash]));
-    const changed = list.filter((x) => stored.get(x.task.taskId) !== x.hash);
+    // 已在发件箱等着发的不重复排（发的时候按当时内容现拼，新内容会带上）。
+    const waiting = new Set((await tx.opsPlanOutbox.findMany({ where: { grantId, kind: 'register', status: 'pending' }, select: { payloadJson: true } }))
+      .flatMap((b) => (b.payloadJson as unknown as RegisterPayload).taskIds));
+    const changed = list.filter((x) => {
+      const s = stored.get(x.task.taskId);
+      return s !== x.hash && s !== `${REJECTED}${x.hash}` && !waiting.has(x.task.taskId);
+    });
     if (!changed.length) return 0;
     let n = await tx.opsPlanOutbox.count({ where: { grantId, kind: 'register' } });
     for (let i = 0; i < changed.length; i += REGISTER_BATCH) {
@@ -94,20 +103,31 @@ export async function queueRegistrations(grantId: string): Promise<number> {
       const payload: RegisterPayload = { grantId, taskIds: part.map((x) => x.task.taskId) };
       await tx.opsPlanOutbox.create({ data: { grantId, kind: 'register', requestId: `register_${grantId}_${n}`.slice(0, 64), payloadJson: payload as object, nextAttemptAt: now(), createdAt: now() } });
     }
-    for (const x of changed) await tx.casefileOrder.update({ where: { id: x.task.taskId }, data: { opsRegisteredHash: x.hash } });
     return changed.length;
   });
 }
 
-/** 发的时候现拼：按任务当时的内容；这时已经没有选题（退回清掉了）的跳过。 */
-export async function registerBody(payload: RegisterPayload): Promise<RegisterBody | null> {
+export const REJECTED = 'rejected:';
+
+/** 发完记指纹：成功记发出去的内容指纹；被永久拒绝记 rejected:<指纹>（内容变了才再排）。 */
+export async function markRegistered(hashes: Map<string, string>, rejected = false): Promise<void> {
+  for (const [id, hash] of hashes) {
+    await prisma.casefileOrder.update({ where: { id }, data: { opsRegisteredHash: rejected ? `${REJECTED}${hash}` : hash } });
+  }
+}
+
+/** 发的时候现拼：按任务当时的内容；这时已经没有选题（退回清掉了）的跳过。hashes = 每条发出去的内容指纹。 */
+export async function registerBody(payload: RegisterPayload): Promise<{ body: RegisterBody; hashes: Map<string, string> } | null> {
   const row = await prisma.opsPlanGrant.findUnique({ where: { id: payload.grantId } });
   if (!row?.startAt) return null;
   const { tasks } = await grantTasks(row);
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const list = payload.taskIds.map((id) => byId.get(id)).filter((t): t is OpsPlanTask => !!t).map(registerTaskOf).filter((t): t is RegisterTask => !!t);
   if (!list.length) return null;
-  return { orderNo: row.orderNo, ...(row.identityUid ? { identityUid: row.identityUid } : {}), tasks: list };
+  return {
+    body: { orderNo: row.orderNo, ...(row.identityUid ? { identityUid: row.identityUid } : {}), tasks: list },
+    hashes: new Map(list.map((t) => [t.taskId, fingerprint(t)])),
+  };
 }
 
 /** 定时：每份生效中的开通排一遍（建出任务、换题、调整、改时间、顺延都会被它兜住）。 */

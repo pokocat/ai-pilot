@@ -16,12 +16,15 @@ import { __setOpsTopicsModelForTest, checkTopic, rulesFor, weeksToGenerate, type
 import { __setOpsWeeklyModelForTest, canReviewWeek, judgeTargets, weekSummary, weightedRate } from '../src/services/opsWeekly.js';
 import { deadlinePassed, scanOpsSwaps } from '../src/services/opsTaskEvents.js';
 import { __setOpsOutboxSenderForTest, flushOpsOutbox, OutboxSendError } from '../src/services/opsOutbox.js';
-import { PRODUCTIONS_PATH, scanOpsRegistrations } from '../src/services/opsRegister.js';
+import { javaStrip, PRODUCTIONS_PATH, registerTaskOf, scanOpsRegistrations } from '../src/services/opsRegister.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
 
 const ISSUER = 'https://id.example.test';
 const CLIENT = 'aistar-junshi-grant';
 const originalFetch = globalThis.fetch;
+const STUDIO = 'https://studio.example.test';
+/** 声量AI 服务间接口的假实现（走真实 defaultSender 时用）。 */
+let studioFetch: ((path: string, body: any) => Response) | null = null;
 let signer: { kid: string; privateKey: KeyObject; jwk: Record<string, unknown> };
 
 const b64url = (buf: Buffer) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -96,11 +99,12 @@ const deadModel: TopicsModel = async () => { topicCalls += 1; return { live: tru
 before(async () => {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   signer = { kid: 'k1', privateKey, jwk: { ...publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' } };
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.origin === ISSUER && url.pathname === '/oauth2/jwks') {
       return new Response(JSON.stringify({ keys: [signer.jwk] }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
+    if (url.origin === STUDIO && studioFetch) return studioFetch(url.pathname, JSON.parse(String((init as RequestInit | undefined)?.body ?? 'null')));
     throw new Error(`未打桩的外部请求：${url.toString()}`);
   }) as typeof fetch;
   await getApp();
@@ -183,6 +187,17 @@ describe('第三段规则（纯函数）', () => {
     const t = judgeTargets([{ key: 'plays', threshold: 500 }, { key: 'local_play_share', threshold: 60 }, { key: 'deals', threshold: 1 }, { key: 'followers', threshold: 100 }], s);
     assert.deepEqual(t.map((x) => x.state), ['met', 'unmet', 'nodata', 'met']);
     assert.equal(t[0].value, 600, '播放按每条平均比');
+  });
+
+  test('登记前的校验照声量AI：Java strip 去掉控制字符后标题为空的不登记', () => {
+    assert.equal(javaStrip('\u001c'), '');
+    assert.equal(javaStrip(' \t\u001f标题\u0000 '), '标题');
+    assert.equal('\u001c'.trim(), '\u001c', 'JS trim 去不掉它');
+    const base: any = { id: 'ck1', contentType: 'persona', topicState: 'ready', title: '标题', format: '', form: '口播', durationSec: 30, script: null, points: [], publishAt: '2026-12-10T19:00:00+08:00', channels: null, needsMaterial: false, materialHint: null };
+    assert.ok(registerTaskOf(base));
+    assert.equal(registerTaskOf({ ...base, title: '\u001c' }), null);
+    assert.equal(registerTaskOf({ ...base, contentType: 'vlog' }), null);
+    assert.equal(registerTaskOf({ ...base, id: 'has space' }), null);
   });
 
   test('复盘允许的周：已结束，或本周周六以后', () => {
@@ -581,20 +596,35 @@ describe('登记制作记录（§5.3）', () => {
       try { await flushOpsOutbox(); } finally { __setOpsOutboxSenderForTest(null); }
       row = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: row.id } });
       assert.equal(row.status, 'failed');
-      // 整批被拒（400 OPS_PLAN_TASK_INVALID）：拆成单条重排，好的照常登记，坏的那条单独失败。
+      // 整批被拒（声量AI 真实错误体 { error: { code: 'OPS_PLAN_TASK_INVALID' } }，走真实 defaultSender）：
+      // 拆成单条重排，好的照常登记、只有它记指纹；坏的那条单独失败、记 rejected:，同样内容不再反复排。
       const two = ready.slice(0, 2).map((o) => o.id);
+      await prisma.casefileOrder.updateMany({ where: { id: { in: two } }, data: { opsRegisteredHash: null } });
       const batch = await prisma.opsPlanOutbox.create({ data: { grantId: g.grantId, kind: 'register', requestId: `register_${g.grantId}_x`, payloadJson: { grantId: g.grantId, taskIds: two }, nextAttemptAt: new Date(0) } });
       const singles: string[][] = [];
-      __setOpsOutboxSenderForTest(async (_path, b: any) => {
-        if (b.tasks.length > 1 || b.tasks[0].taskId === two[1]) throw new OutboxSendError('声量AI 返回 400 OPS_PLAN_TASK_INVALID', true, 'OPS_PLAN_TASK_INVALID');
+      process.env.OPS_STUDIO_API_BASE = STUDIO;
+      process.env.OPS_STUDIO_S2S_TOKEN = 'test-token';
+      studioFetch = (path, b) => {
+        assert.equal(path, PRODUCTIONS_PATH);
+        if (b.tasks.length > 1 || b.tasks[0].taskId === two[1]) {
+          return new Response(JSON.stringify({ success: false, error: { code: 'OPS_PLAN_TASK_INVALID', message: '任务缺少标题' } }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
         singles.push(b.tasks.map((x: any) => x.taskId));
-        return { success: true };
-      });
-      try { await flushOpsOutbox(50); await flushOpsOutbox(50); } finally { __setOpsOutboxSenderForTest(null); }
-      assert.equal((await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: batch.id } })).status, 'split');
+        return new Response(JSON.stringify({ success: true, data: { productions: [] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      try { await flushOpsOutbox(50); await flushOpsOutbox(50); } finally {
+        studioFetch = null; delete process.env.OPS_STUDIO_API_BASE; delete process.env.OPS_STUDIO_S2S_TOKEN;
+      }
+      const batchRow = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: batch.id } });
+      assert.equal(batchRow.status, 'split');
+      assert.match(batchRow.lastError ?? '', /400 OPS_PLAN_TASK_INVALID/);
       const parts = await prisma.opsPlanOutbox.findMany({ where: { requestId: { startsWith: `register_${g.grantId}_x_` } }, orderBy: { requestId: 'asc' } });
       assert.deepEqual(parts.map((x) => [(x.payloadJson as any).taskIds[0], x.status]), [[two[0], 'sent'], [two[1], 'failed']]);
       assert.deepEqual(singles, [[two[0]]]);
+      const hashOf = async (id: string) => (await prisma.casefileOrder.findUniqueOrThrow({ where: { id }, select: { opsRegisteredHash: true } })).opsRegisteredHash;
+      assert.match((await hashOf(two[0])) ?? '', /^[0-9a-f]{32}$/, '登记成功的记指纹');
+      assert.match((await hashOf(two[1])) ?? '', /^rejected:/, '被拒的不记成功指纹');
+      assert.equal(await scanOpsRegistrations(), 0, '被拒的同样内容不再反复排');
       // 开关关着：不排。
       await prisma.casefileOrder.updateMany({ where: { opsGrantId: g.grantId }, data: { opsRegisteredHash: null } });
       await setFeatureFlag('ops-plan', false);
