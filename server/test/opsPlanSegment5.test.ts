@@ -11,8 +11,8 @@ import { __resetPlanGate } from '../src/services/planGate.js';
 import { setFeatureFlag, setFeatureFlagPayload, __clearFeatureCache } from '../src/services/featureFlag.js';
 import { dateKey } from '../src/services/clock.js';
 import { addDays, mondayOf } from '../src/services/opsSchedule.js';
-import { ORDER_SELECT, type StoredTopic } from '../src/services/opsPlanGrant.js';
-import { __setOpsTopicsModelForTest, type TopicsModel } from '../src/services/opsTopics.js';
+import { ORDER_SELECT, grantTasks, type StoredTopic } from '../src/services/opsPlanGrant.js';
+import { __setOpsTopicsModelForTest, cleanTags, type TopicsModel } from '../src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest } from '../src/services/opsWeekly.js';
 import {
   __setOpsRouteModelForTest, finishOpsReply, keywordAdvisors, opsChatSession, opsSystemBlock, routeAdvisor, runOpsAutoAction, splitOpsBlock,
@@ -535,6 +535,58 @@ describe('动作：按权限直接做 / 先问你', () => {
 });
 
 describe('参谋团页', () => {
+  test('前端第 2 件：话题、计划发布平台、参谋团进展、快捷问题', async () => {
+    const ctx = await setup();
+    const base = topics('选题');
+    __setOpsTopicsModelForTest(async (args) => {
+      const out = await base(args);
+      for (const t of (out.data!.tasks as any[])) t.topics = ['#美甲', '美甲', '杭州 美甲', '这个话题太长了超过了十五个字的上限'];
+      return out;
+    });
+    assert.equal((await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/topics`, { token: ctx.token, body: { week: 1 } })).status, 200);
+    const row = () => prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: ctx.g.grantId } });
+    let tasks = (await grantTasks(await row())).tasks;
+    const ready = tasks.filter((t) => t.topicState === 'ready');
+    assert.ok(ready.length > 0);
+    assert.ok(ready.every((t) => JSON.stringify(t.topics) === JSON.stringify(['美甲', '杭州美甲'])), JSON.stringify(ready[0].topics));
+    assert.ok(tasks.filter((t) => t.topicState === 'pending').every((t) => t.topics === null));
+    assert.deepEqual(cleanTags(['＃短甲', ' ', '短甲', 'a', 'b', 'c', 'd', 'e']), ['短甲', 'a', 'b', 'c', 'd']);
+
+    // 发布平台：没有设置通知时 null；声量AI 设置通知带 channels 后排进计划；已发布的用回执里实际发到的。
+    assert.ok(tasks.every((t) => t.channels === null));
+    const g0 = await row();
+    const settings = (rev: number, channels?: string[]) => ({
+      source: 'studio', orderNo: g0.orderNo, openingId: g0.openingId, identityUid: g0.identityUid,
+      settings: { reminderTime: '21:00', permissions: {}, ...(channels ? { channels } : {}) }, settingsRevision: rev,
+    });
+    assert.equal((await s2s('/api/s2s/ops-plan-openings/settings', settings(1, ['抖音', '视频号']))).body.status, 'applied');
+    assert.equal((await s2s('/api/s2s/ops-plan-openings/settings', settings(1, ['抖音', '视频号']))).body.status, 'applied', '同版重放');
+    await prisma.casefileOrder.update({ where: { id: tasks[0].id }, data: { opsStatus: 'published', opsProductionJson: { workId: null, revisionsLeft: null, channels: ['抖音'] } } });
+    tasks = (await grantTasks(await row())).tasks;
+    assert.deepEqual(tasks[0].channels, ['抖音']);
+    assert.deepEqual(tasks[1].channels, ['抖音', '视频号']);
+    // 不带 channels 的老通知：按原样存，平台回到 null。
+    assert.equal((await s2s('/api/s2s/ops-plan-openings/settings', settings(2))).body.status, 'applied');
+    assert.equal((await row()).settingsJson && 'channels' in ((await row()).settingsJson as object), false);
+
+    // 参谋团进展：诸葛按本周实际排期；没事做的为 null。
+    const team = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/team`, { token: ctx.token })).body;
+    const prog = Object.fromEntries(team.advisors.map((a: any) => [a.key, a.progress]));
+    assert.equal(prog.jun.kind, 'done');
+    assert.equal(prog.jun.label, '已排期');
+    assert.match(prog.jun.text, /^第 1 周：/);
+    assert.equal(prog.ip, null);
+    assert.ok(prog.bian && ['wait', 'work', 'done'].includes(prog.bian.kind), JSON.stringify(prog.bian));
+
+    // 快捷问题：每位最多 2 条；只用计划里真有的标题和阶段。
+    const chat = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat`, { token: ctx.token })).body;
+    const by = (k: string) => chat.quickAsks.filter((q: any) => q.advisor === k).map((q: any) => q.text);
+    for (const k of ['jun', 'bian', 'ip', 'grow', 'copy']) assert.ok(by(k).length >= 1 && by(k).length <= 2, k);
+    assert.ok(by('jun').includes('涨粉期什么时候开始'), JSON.stringify(by('jun')));
+    assert.ok(by('grow').includes('团购什么时候能挂'), '定位期没有广告配额，不问定价');
+    assert.ok(chat.quickAsks.every((q: any) => !/\d/.test(q.text.replace(/《.*》/, ''))), '不带数字');
+  });
+
   test('权限按开通时的选择起步、可改；通知频率；暂停；专项暂未开放、数据参谋待上线', async () => {
     const ctx = await setup({ produce_scripts: 'confirm', reply_comments: 'off', adjust_plan: 'auto' });
     const url = `/api/ops-plan/grants/${ctx.g.grantId}/team`;

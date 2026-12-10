@@ -13,7 +13,7 @@ import { OPS_PEER_MIN_SAMPLE, opsFunnelLabels } from '../data/opsPlan.js';
 import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
 import { addDays, weekOf, weekRange } from './opsSchedule.js';
 import { accountByGrant, accountTotal, currentByGrant, fieldsFor, mergeWeek, normalizeMetrics, totalOf } from './opsMetrics.js';
-import { judgeTargets, weekFunnelOf, weekSummary, withDerived } from './opsWeekly.js';
+import { judgeTargets, postLeads, weekFunnelOf, weekSummary, withDerived } from './opsWeekly.js';
 import { bizRows } from './opsBiz.js';
 import { factsFor, freshComment } from './opsComments.js';
 import { confirmedForms, confirmedIndustryKey, profileSnapshot } from './businessProfile.js';
@@ -46,11 +46,12 @@ export interface BenchInputs { posts: OpsPostMetrics[]; leads: number | null; co
 export function benchValues(x: BenchInputs): Record<string, number | null> {
   const t = rangeTotals(x.posts);
   const plays = t.plays ?? 0;
+  const leads = x.leads ?? postLeads(x.posts);   // 每天没填时用按条回填的咨询数
   return {
     completion_rate: t.completionRate ?? null,
     engagement_rate: t.engagementRate ?? null,
     local_play_share: t.localShare ?? null,
-    leads_per_1k: x.leads != null && plays > 0 ? round1((x.leads / plays) * 1000) : null,
+    leads_per_1k: leads != null && plays > 0 ? round1((leads / plays) * 1000) : null,
     consult_to_deal: x.consults != null && x.consults > 0 && x.deals != null ? Math.round((x.deals / x.consults) * 100) : null,
   };
 }
@@ -341,11 +342,12 @@ export async function opsDataView(user: Actor, grantId: string, rawRange: unknow
     const rv = reviews.find((x) => x.week === w);
     const wf = weekFunnelOf(rv?.funnelJson);
     const hasWeek = Object.keys(wf).length > 0;
+    const fromPosts = postLeads(tasks.filter((t) => t.week === w).map((t) => t.metrics));
     const at = hasWeek ? ((rv!.funnelJson as { at?: string }).at ?? null) : rows.length ? rows.reduce((a, x) => (x.savedAt > a ? x.savedAt : a), rows[0].savedAt).toISOString() : null;
     funnelWeeks.push({
       week: w, label: w === weekOf(startDate, today) ? `本周 · ${mmdd(r.startDate)} 起` : `第 ${w} 周 · ${mmdd(r.startDate)} 起`,
-      leads: wf.leads ?? s.leads, consults: wf.consults ?? s.consults, deals: wf.deals ?? s.deals,
-      filledDays: new Set(rows.map((x) => x.date)).size, source: hasWeek ? 'week' : rows.length ? 'daily' : null, at,
+      leads: wf.leads ?? s.leads ?? fromPosts, consults: wf.consults ?? s.consults, deals: wf.deals ?? s.deals,
+      filledDays: new Set(rows.map((x) => x.date)).size, source: hasWeek ? 'week' : rows.length ? 'daily' : fromPosts != null ? 'posts' : null, at,
     });
   }
 

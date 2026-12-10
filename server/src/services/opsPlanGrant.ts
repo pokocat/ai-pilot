@@ -106,6 +106,8 @@ export const opsSettingsSchema = z.object({
   settings: z.object({
     reminderTime: z.string().regex(/^\d{2}:\d{2}$/).nullish(),
     permissions: z.record(z.string().max(40), PERMISSION).default({}),
+    /** 计划发布到的平台（中文名，如「抖音」「视频号」）；声量AI 账号设置里的，可不带。 */
+    channels: z.array(z.string().trim().min(1).max(20)).max(10).nullish(),
   }),
   settingsRevision: num.int().min(1).max(1_000_000),
   updatedAt: z.string().datetime({ offset: true }).nullish(),
@@ -347,6 +349,8 @@ export type OrderRow = Prisma.CasefileOrderGetPayload<{ select: typeof ORDER_SEL
 
 export interface StoredTopic {
   title: string; why: string; points: string[]; shootHint: string | null;
+  /** 话题（不带 #）；早先出的选题没有。 */
+  topics?: string[];
   script: OpsPlanTask['script'];
   basis: OpsPlanTask['basis']; missing: string[];
 }
@@ -366,7 +370,14 @@ export function swapCandidates(rows: OrderRow[]): SwapCandidate[] {
   return rows.map((o) => ({ id: o.id, date: o.date, stageIndex: o.stageIndex ?? 0, material: materialOf(o), open: isOpen(o), swapped: !!o.opsSwappedAt }));
 }
 
-export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate: string; all: SwapCandidate[]; titles: Map<string, string | null> }): OpsPlanTask {
+/** 发布平台：已发布的用回执里实际发到的；其余用声量AI 设置通知带来的账号平台；都没有是 null（军师自己不定平台）。 */
+function channelsOf(o: OrderRow, status: OpsTaskStatusKey, planned: string[] | null): string[] | null {
+  const got = (o.opsProductionJson as { channels?: string[] | null } | null)?.channels;
+  if (status === 'published' && got?.length) return got;
+  return planned?.length ? planned : null;
+}
+
+export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate: string; all: SwapCandidate[]; titles: Map<string, string | null>; channels: string[] | null }): OpsPlanTask {
   const type = (o.contentType ?? 'persona') as OpsContentType;
   const idx = o.stageIndex ?? 0;
   const topic = (o.opsTopicJson as StoredTopic | null) ?? null;
@@ -385,7 +396,8 @@ export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate
     script: topic?.script ?? null,
     format: opsFormatText(type), form: OPS_FORM, durationSec: OPS_DURATION_BY_TYPE[type],
     publishAt: `${o.date}T${o.opsPublishTime ?? `${String(OPS_PUBLISH_HOUR).padStart(2, '0')}:00`}:00+08:00`,
-    channels: null,
+    topics: topic?.topics?.length ? topic.topics : null,
+    channels: channelsOf(o, status, ctx.channels),
     status, statusAt: o.opsStatusAt?.toISOString() ?? null,
     statusLabel: material === 'shoot' && OPS_OPEN_STATUSES.includes(status) ? OPS_AWAITING_MATERIAL_LABEL : OPS_STATUS_LABELS[status],
     advisor: status === 'making' || (material === 'shoot' && OPS_OPEN_STATUSES.includes(status)) ? 'director' : 'lead',
@@ -406,6 +418,7 @@ export async function grantTasks(row: OpsPlanGrant): Promise<{ stages: OpsPlanSt
     startDate: dateKey(row.startAt!),
     all: swapCandidates(rows),
     titles: new Map(rows.map((o) => [o.id, (o.opsTopicJson as StoredTopic | null)?.title ?? null])),
+    channels: (row.settingsJson as { channels?: string[] | null } | null)?.channels ?? null,
   };
   return { stages, rows, tasks: rows.map((o) => taskOf(o, stages, ctx)) };
 }

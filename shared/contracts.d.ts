@@ -4347,7 +4347,9 @@ export interface OpsPlanTask {
   durationSec: number;
   /** 计划发布时间（北京时间）：任务日期 + 当天几点，默认 19:00，可用 PUT …/tasks/:taskId/publish-time 在当天内改。 */
   publishAt: string;
-  /** 军师不定发布平台，恒为 null，用声量AI 的账号设置。 */
+  /** 话题（不带 #），和选题一起出；还没出选题或早先出的选题没有时为 null。 */
+  topics: string[] | null;
+  /** 计划发布到的平台（中文名）：已发布的是回执里实际发到的，其余是声量AI 设置通知带的 settings.channels；都没有为 null。 */
   channels: string[] | null;
   status: OpsTaskStatus;
   /** 显示用：需要拍、还没开始制作时是「待上传素材」，其余同 statusLabels。 */
@@ -4530,7 +4532,8 @@ export interface OpsDataView {
     labels: [string, string, string];
     form: string | null;
     /** source：week = 按周回填（MFill）填的，以它为准；daily = 按「今天」页每天填的合计；null = 都没有。 */
-    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number; source: 'week' | 'daily' | null; at: string | null }[];
+    /** source=posts：这周没按周填、也没每天填，第一步线索用按条回填的合计。 */
+    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number; source: 'week' | 'daily' | 'posts' | null; at: string | null }[];
   };
   /** 经营数据（画板 4.3）：叫法按经营形态，每项带已确认 / 待确认。 */
   business: OpsBizRow[];
@@ -4589,8 +4592,8 @@ export interface OpsWeekFillView {
     /** 这一周的合计（账号整周有的项覆盖按条加起来的，两种粒度不相加）。 */
     total: OpsPostMetrics | null;
   };
-  /** 线索三步：value = 这周采用的数；daily = 「今天」里每天填的合计（预填用）。 */
-  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | null; daily: number | null }[];
+  /** 线索三步：value = 这周采用的数（按周填 → 每天填 → 第一步才有的按条回填合计 posts）；daily = 「今天」里每天填的合计（预填用）。 */
+  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | 'posts' | null; daily: number | null }[];
   /** 本周营业额（叫法按经营形态），选填。 */
   revenue: OpsBizRow;
 }
@@ -4623,6 +4626,8 @@ export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskS
 
 /* —— 运营方案第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） —— */
 export type OpsAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy' | 'strat' | 'ops' | 'poster' | 'promo' | 'brand' | 'model' | 'fund' | 'org';
+/** 参谋团常驻的五位（诸葛和四位参谋）。 */
+export type OpsCoreAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
 export interface OpsAdvisorCard { key: OpsAdvisorKey; name: string; role: string; title: string; skills: string; duty: string; tier: 'core' | 'plus'; }
 export interface OpsSpecialistCard {
   key: OpsAdvisorKey; name: string; title: string; skills: string; duty: string;
@@ -4679,6 +4684,8 @@ export interface OpsChatView {
   messages: OpsChatMessage[];
   hasMore: boolean;
   dailyLeft: number;
+  /** 输入框上方的快捷问题（画板 6.1）：每位最多 2 条，按 advisor 筛选显示；点了就当老板发了这句。 */
+  quickAsks: { advisor: OpsCoreAdvisorKey; text: string }[];
 }
 export interface OpsChatSend {
   text: string;
@@ -4724,6 +4731,12 @@ export interface OpsTeamView {
     key: OpsAdvisorKey; name: string; role: string;
     state: '待你处理' | '已完成' | '空闲';
     doing: string | null;
+    /**
+     * 参谋团进展（画板 3.1 / 3.2 右栏）：think = 正在回你（转圈）、work = 在做、wait = 等你或等前一步、done = 做完了。
+     * label 是一句话状态（写回复中 / 处理中 / 待你确认 / 制作中 / 待上传素材 / 待出选题 / 已排期 / 已完成），text 是在做的事。
+     * 只从真实状态推，推不出为 null。
+     */
+    progress: { kind: 'think' | 'work' | 'wait' | 'done'; label: string; text: string } | null;
     pending: number;
     watch: string[];
     log: { at: string; text: string }[];

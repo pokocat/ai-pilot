@@ -106,14 +106,21 @@ export const weekFunnelOf = (j: unknown): WeekFunnel => {
   return out;
 };
 
+/** 按条回填的第一步线索（「这条带来了几个咨询」）加起来；一条都没填是 null。 */
+export function postLeads(ms: (OpsPostMetrics | null | undefined)[]): number | null {
+  const got = ms.filter((m): m is OpsPostMetrics => typeof m?.leads === 'number');
+  return got.length ? got.reduce((a, m) => a + m.leads!, 0) : null;
+}
+
 /**
  * 一周的数字。两种粒度不相加：account（账号整周数，各平台已合计）里有的项覆盖按条加起来的；
  * funnel（按周填的线索三步）里有的项覆盖「今天」页每天填的合计。
+ * 第一步线索：按周填的 → 每天填的 → 按条回填的合计，取第一个有的（不相加：每天填的已包含各条带来的）。
  */
 export function weekSummary(
   posts: PostForSummary[], daily: DailyForSummary[], followers: number | null,
   extra: { account?: OpsPostMetrics | null; funnel?: WeekFunnel | null } = {},
-): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean; known: Record<FunnelKey, boolean> } {
+): OpsWeekReviewView['summary'] & { avgPlays: number | null; profileVisits: number | null; hasDaily: boolean; known: Record<FunnelKey, boolean>; leadsFromPosts: boolean } {
   const ms = posts.map((p) => p.metrics).filter((m): m is OpsPostMetrics => !!m).map(withDerived);
   const withPlays = ms.filter((m) => typeof m.plays === 'number');
   const visits = ms.filter((m) => typeof m.profileVisits === 'number');
@@ -139,8 +146,11 @@ export function weekSummary(
     if (typeof acc.profileVisits === 'number') profileVisits = acc.profileVisits;
   }
   const f = extra.funnel ?? {};
-  const pick = (k: FunnelKey) => (typeof f[k] === 'number' ? f[k]! : daily.reduce((a, d) => a + d[k], 0));
-  const known = { leads: daily.length > 0 || f.leads != null, consults: daily.length > 0 || f.consults != null, deals: daily.length > 0 || f.deals != null };
+  const fromPosts = postLeads(ms);
+  const pick = (k: FunnelKey) => (typeof f[k] === 'number' ? f[k]!
+    : !daily.length && k === 'leads' && fromPosts != null ? fromPosts
+    : daily.reduce((a, d) => a + d[k], 0));
+  const known = { leads: daily.length > 0 || f.leads != null || fromPosts != null, consults: daily.length > 0 || f.consults != null, deals: daily.length > 0 || f.deals != null };
   return {
     planned: posts.length,
     published,
@@ -157,6 +167,7 @@ export function weekSummary(
     deals: pick('deals'),
     hasDaily: known.leads || known.consults || known.deals,
     known,
+    leadsFromPosts: f.leads == null && !daily.length && fromPosts != null,
   };
 }
 
@@ -203,7 +214,7 @@ async function buildView(row: OpsPlanGrant, week: number, review: OpsPlanWeekRev
 }
 
 /** 给模型的那份另外带上：线索三步哪几步老板真填过（没填的页面上是 0，给模型要写成没填），和经营形态。 */
-async function buildViewFull(row: OpsPlanGrant, week: number, review: OpsPlanWeekReview | null): Promise<{ view: OpsWeekReviewView; known: Record<FunnelKey, boolean>; form: string | null }> {
+async function buildViewFull(row: OpsPlanGrant, week: number, review: OpsPlanWeekReview | null): Promise<{ view: OpsWeekReviewView; known: Record<FunnelKey, boolean>; leadsFromPosts: boolean; form: string | null }> {
   const form = await userForm({ id: row.userId!, tenantId: row.tenantId! });
   const startDate = dateKey(row.startAt!);
   const r = weekRange(startDate, week);
@@ -219,7 +230,7 @@ async function buildViewFull(row: OpsPlanGrant, week: number, review: OpsPlanWee
   const summary = weekSummary(weekTasks.map((t) => ({ published: t.status === 'published', metrics: t.metrics })), daily, review?.followers ?? null,
     { account, funnel: weekFunnelOf(review?.funnelJson) });
   const targets = judgeTargets(stages[stageIndex]?.metrics ?? [], summary, form);
-  const { avgPlays: _a, profileVisits: _p, hasDaily: _h, known, ...publicSummary } = summary;
+  const { avgPlays: _a, profileVisits: _p, hasDaily: _h, known, leadsFromPosts, ...publicSummary } = summary;
   // 下周能被调整改到的：还没开始制作的，加上已做好、还没发布的（改完放回待确认）。
   const nextOpen = rows.filter((o) => weekOf(startDate, o.date) === week + 1 && (isOpen(o) || isMadeUnpublished(o)));
   const reopen = (await prisma.opsPlanOutbox.findMany({ where: { grantId: row.id, kind: 'reopen' }, orderBy: { createdAt: 'asc' } }))
@@ -249,7 +260,7 @@ async function buildViewFull(row: OpsPlanGrant, week: number, review: OpsPlanWee
     missingFollowers: (review?.followers ?? null) == null,
     funnelLabels: opsFunnelLabels(form),
   };
-  return { view, known, form };
+  return { view, known, leadsFromPosts, form };
 }
 
 export async function weekReviewView(user: Actor, grantId: string, rawWeek: string): Promise<OpsWeekReviewView> {
@@ -290,7 +301,7 @@ async function reserveWeekRun(grantId: string, week: number): Promise<void> {
 }
 
 export function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTypes: Map<OpsContentType, number>, rules: string[],
-  extra: { known: Record<FunnelKey, boolean>; form: string | null }): string {
+  extra: { known: Record<FunnelKey, boolean>; leadsFromPosts?: boolean; form: string | null }): string {
   const s = view.summary;
   const [l1, l2, l3] = view.funnelLabels;
   // 线索三步老板一天、一周都没填时，页面上的合计是 0；给模型必须写成没填，否则它会拿每条的线索来「对账」。
@@ -299,12 +310,14 @@ export function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTyp
   L.push('', '【生意】', `经营形态：${(extra.form && businessFormLabel(extra.form)) || '没确认'}`);
   L.push('', '【本周数字】',
     `发布 ${s.published} / ${s.planned}｜播放 ${s.plays}｜完播率 ${s.completionRate ?? '-'}%｜同城占比 ${s.localShare ?? '-'}%｜互动率 ${s.engagementRate ?? '-'}%｜涨粉 ${s.followersGained}｜粉丝 ${s.followers ?? '-'}｜${l1} ${f('leads')}｜${l2} ${f('consults')}｜${l3} ${f('deals')}`);
-  const noFunnel = !extra.known.leads && !extra.known.consults && !extra.known.deals;
+  const unknown = (['leads', 'consults', 'deals'] as FunnelKey[]).filter((k) => !extra.known[k]);
+  const labelOf: Record<FunnelKey, string> = { leads: l1, consults: l2, deals: l3 };
   L.push('', '【数据缺口】');
-  if (!view.missing.length && !view.missingFollowers && !noFunnel) L.push('（没有）');
+  if (!view.missing.length && !view.missingFollowers && !unknown.length) L.push('（没有）');
   view.missing.forEach((m) => L.push(`- 已发布但没有回填：${m.date}《${m.title ?? '无标题'}》`));
   if (view.missingFollowers) L.push('- 本周粉丝总数没有填');
-  if (noFunnel) L.push(`- 本周${l1}、${l2}、${l3}的整周合计没有填（只是整周合计没填；每条内容的数字回填了没有，以上面「已发布但没有回填」为准）`);
+  if (unknown.length) L.push(`- 本周${unknown.map((k) => labelOf[k]).join('、')}的整周合计没有填（只是整周合计没填；每条内容的数字回填了没有，以上面「已发布但没有回填」为准）`);
+  if (extra.leadsFromPosts) L.push(`- 本周${l1}是各条内容回填的${l1}加起来的，没有按周或每天填`);
   L.push('', '【阶段指标】');
   if (!view.targets.length) L.push('（没有）');
   const stateText = { met: '已达标', unmet: '未达标', nodata: '没有数据' } as const;
@@ -331,13 +344,13 @@ export async function generateWeekReview(user: Actor, grantId: string, rawWeek: 
   if (!canReviewWeek(startDate, week, shanghaiClock(now()))) throw new OpsPlanError('这一周还没结束，周六以后可以复盘', 409, 'OPS_WEEK_NOT_ENDED');
   await reviewRow(row.id, week, startDate);
   await reserveWeekRun(row.id, week);
-  const { view, known, form } = await buildViewFull(row, week, await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } }));
+  const { view, known, leadsFromPosts, form } = await buildViewFull(row, week, await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } } }));
   const { rows } = await grantTasks(row);
   const nextTypes = new Map<OpsContentType, number>();
   rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o))
     .forEach((o) => { const t = (o.contentType ?? 'persona') as OpsContentType; nextTypes.set(t, (nextTypes.get(t) ?? 0) + 1); });
   const rules = rulesFor(snapshotOf(row).rules ?? [], [...new Set([...view.posts.map((p) => p.contentType), ...nextTypes.keys()])]);
-  const out = await weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, form }) });
+  const out = await weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, leadsFromPosts, form }) });
   if (!out.live) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');

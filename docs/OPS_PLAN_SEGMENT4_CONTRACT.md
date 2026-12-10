@@ -92,7 +92,7 @@ interface OpsWeekFillView {
     fromPosts: OpsPostMetrics | null;      // 这一周按条回填加起来的
     total: OpsPostMetrics | null;          // 这一周采用的数（规则见下）
   };
-  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | null; daily: number | null }[];
+  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | 'posts' | null; daily: number | null }[];
   revenue: OpsBizRow;                      // 本周营业额 / 出货额…（叫法按经营形态），选填
 }
 interface OpsWeekFillWrite {
@@ -107,6 +107,7 @@ interface OpsWeekFillWrite {
 
 - 内容数据每次保存追加一条，同平台没传的项沿用上一条；识别出的 `followers` 填进 `followers`。
 - 线索三步：GET 预填「今天」页每天填的合计（`source:'daily'`）；用户改了就存成按周的数（`source:'week'`），以它为准；传 `null` 清掉回到每天合计。
+- 第一步线索（咨询 / 线索）还有按条回填的：「今天」里的待办「这条带来了几个咨询」用 `PUT …/tasks/:taskId/metrics`（`platform:'other'`、`metrics.leads`）。这周既没按周填、也没每天填时，第一步用这周各条的合计（`source:'posts'`）；三种不相加（每天填的已包含各条带来的），先后是按周填 → 每天填 → 按条合计。周复盘、数据页的线索三步、对比里的「每千次播放的咨询」同一口径（2026-12-09 加）。
 - 只能填已经开始的周，否则 409 `OPS_WEEK_NOT_STARTED`；什么都没传 400。
 
 **两种粒度不重复计数（数据页、复盘、行业对比同一条规则）**：
@@ -169,7 +170,7 @@ interface OpsDataView {
     labels: [string, string, string];      // 1.2 的叫法
     form: string | null;                  // 经营形态 key
     weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number;
-             source: 'week' | 'daily' | null; at: string | null }[];   // week = MFill 按周填的；daily = 每天的合计
+             source: 'week' | 'daily' | 'posts' | null; at: string | null }[];   // week = MFill 按周填的；daily = 每天的合计；posts = 只有按条回填的咨询数（只第一步有）
   };
   business: OpsBizRow[];                  // 4.1
   bench: OpsBenchRow[];                   // 第 5 节

@@ -38,6 +38,7 @@ interface OpsChatView {
   messages: OpsChatMessage[];                            // 旧的在前（用户的和参谋的回答；交接、接话都挂在回答上）
   hasMore: boolean;
   dailyLeft: number;                                     // 今天还能发几条
+  quickAsks: { advisor: 'jun' | 'bian' | 'ip' | 'grow' | 'copy'; text: string }[];   // 输入框上方的快捷问题（画板 6.1），见下
 }
 interface OpsChatMessage {
   id: string; at: string;
@@ -55,6 +56,12 @@ interface OpsChatMessage {
 ```
 
 - `advisor=<key>` 按人筛选：这位说的、发给这位的、交接给这位的、接话里有这位的。
+- `quickAsks`（2026-12-09 加）：每位最多 2 条，按当前计划拼，只用计划里真有的标题、阶段和类型，不带数字；前端按 `advisor` 筛选显示，点了就当老板发了这句（照普通发送）。画板上那几句是美甲店的示例，不照抄：
+  - 诸葛：「这周还要拍什么」（接下来 7 天有要拍的）或「这周的安排为什么这样排」，「<下一阶段>什么时候开始」；
+  - 易谋：「《<接下来 7 天第一条有标题的>》开头怎么更抓人」，「再写几个<本阶段的类型>选题」；
+  - 鸣璋：「出镜要不要露脸」「想一句口头禅」；
+  - 青衍：本阶段有广告配额时「团购定什么价合适」，否则「团购什么时候能挂」；「老客怎么带新客」；
+  - 墨言：「帮我写条朋友圈」「问价格的评论怎么回」。
 - `header.sellJunshiPlan` 恒 `false`：开通运营方案后左侧不卖「开通军师」。`diagnosed` 看诊断接口有没有结果（同第二段 `/business-profile/diagnosis`），不看有没有案卷。`stageLine` 如「定位期 · 第 23 天」。
 - `GET /api/ops-plan/current` 也加上 `diagnosed`、`sellJunshiPlan`，没打开对话时也能用：有生效中的开通时 `sellJunshiPlan:false`；没有时返回 `{ grant: null, diagnosed, sellJunshiPlan: true }`（现有左侧照旧）。
 
@@ -123,6 +130,7 @@ interface OpsTeamView {
     key: OpsAdvisorKey; name: string; role: string;
     state: '待你处理' | '已完成' | '空闲';
     doing: string | null;                 // 最近一句
+    progress: { kind: 'think' | 'work' | 'wait' | 'done'; label: string; text: string } | null;   // 参谋团进展（画板 3.1 / 3.2 右栏），见下
     pending: number;
     watch: string[];                      // 「诸葛负责」那几行
     log: { at: string; text: string }[];  // 本周完成，最近 5 条
@@ -150,6 +158,14 @@ interface OpsTeamView {
 
 - 权限怎么起作用：动作按第 2.4 节的表；没有动作的那几项写进参谋的提示词（比如 `price_replies` 是先问你，墨言写价格回复前先问）。`weekly_review` 是直接做时，按周回填（第四段 2.3）保存后军师接着生成那一周的复盘（只在那一周还没生成过时；还没到能复盘的时候、模型不可用就不生成，回填照常保存）；`adjust_plan` 也是直接做时接着采纳（最多 3 条）。
 - 各项的计算：`advisors[].log` = 本周这位参谋做成的动作（结果原文），易谋另算本周有了选题的任务（「写好《…》」），诸葛另算本周生成的复盘；`weekDone` 是全部 `log` 的条数；`pending` / `state:'待你处理'` = 等你点的动作；`doing` = 这位最近一条回答的第一句；`chain` = 今天参谋的回答（有动作结果的写结果），按时间顺序。
+- `progress`（参谋团进展，2026-12-09 加）：每位一句状态，只从真实状态推，推不出为 null。先后：
+  1. 正在回你：`think`「写回复中」，text「回你的「…」」；
+  2. 动作正在执行：`work`「处理中」，text = 动作名；
+  3. 等你点的动作：`wait`「待你确认」，text = 动作名；
+  4. 易谋按接下来 7 天的计划：有在制作的 `work`「制作中」，有要拍还没上传的 `wait`「待上传素材」（text 带拍什么），有还没出选题的 `wait`「待出选题」；
+  5. 诸葛：本周有排期就是 `done`「已排期」，text「第 N 周：人设 3、干货 2、剧情 1」（按本周实际任务数）；
+  6. 都没有时用本周做完的最后一件 `done`「已完成」。
+  画板 3.1 里鸣璋「拟人设中 / 待选人设」要等「选择人设」上线才有真实状态，现在推不出就是 null。
 - `upcoming` 由计划推出来：要实拍的任务「素材上传后 · 易谋 · 交给 Agent 剪辑」、纯 AI 任务「前一天 20:00 · 易谋 · 交给 Agent 制作」、下一个提醒时间「诸葛 · 在微信发送当天安排」、本周六 20:00「诸葛 · 提醒你回填本周数据」、「回填后 · 诸葛 · 生成第 N 周复盘」。
 - 「发布由你操作。超出方案额度、要花积分的制作，始终需要你确认」是固定文字，前端照画板写。
 
@@ -161,7 +177,7 @@ interface OpsTeamView {
 
 ```json
 { "source": "studio", "orderNo": "…", "openingId": "…", "identityUid": "…",
-  "settings": { "reminderTime": "21:00", "permissions": { "produce_scripts": "auto", "reply_comments": "confirm", "suggest_campaigns": "auto", "adjust_plan": "confirm" } },
+  "settings": { "reminderTime": "21:00", "permissions": { "produce_scripts": "auto", "reply_comments": "confirm", "suggest_campaigns": "auto", "adjust_plan": "confirm" }, "channels": ["抖音", "视频号"] },
   "settingsRevision": 1, "updatedAt": "2026-12-09T13:00:00.000Z" }
 ```
 
@@ -179,6 +195,7 @@ interface OpsTeamView {
 - 声量AI 把 `applied` / `stale` / `revoked` 都当送达；5xx / 连不上重试，4xx 当被拒等人工。开通还没送达前不发设置。
 - 生效：不追溯，已经提出、等你点的动作照旧；之后的动作（含下一次周复盘、回填后自动采纳）按新的走；`upcoming` 里的下一个提醒时间用新的。
 - **开通后参谋权限归军师管**（统筹 2026-12-09 定）：只在军师参谋团页（上面的 `PUT …/team/advisors/:key`）改，声量AI 页面显示权限读 `GET …/team`。下单时填的权限照旧随开通通知发来作初始值；声量AI 的改设置只改提醒时间，之后每版 `settings.permissions` 一直是开通时的初始值不变。军师按「这一版和上一版不同的权限才清掉参谋团页对应的改动」处理，所以参谋团页的改动不会被盖掉；万一声量AI 发来的权限变了，也按这条规则清掉对应改动（防守，不是正常路径）。`off` 只是开通时的兼容值，军师按先问你处理。
+- `settings.channels`（可选，2026-12-09 加）：声量AI 账号设置里计划发布到的平台，中文名（如「抖音」「视频号」），最多 10 个。带了就排进计划：没发布的任务 `channels` 用它（第三段 §1）。不带 = 没设，任务 `channels` 为 null；不带的老通知原样重放仍是 `applied`。
 - 存在 `ops_plan_grant.settingsJson`（整份）、`settingsRevision`、`settingsAt`。守卫 `test/opsPlanSegment5.test.ts`。
 
 ## 4. 记账与存储

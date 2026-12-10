@@ -304,8 +304,10 @@ describe('回填（每条内容、每个平台）', () => {
     // 2026-12-09 真实模型验证：整周线索三步没填时页面合计是 0，给模型要写成没填，否则它拿每条的线索来「对账」；
     // 还要告诉它经营形态（工厂、电商别去提同城和店名）。
     assert.ok(seen.includes('经营形态：本地门店'), seen);
-    assert.ok(seen.includes('｜咨询 -｜到店 -｜核销 -'), seen);
-    assert.ok(seen.includes('咨询、到店、核销的整周合计没有填'), seen);
+    // 按条回填的咨询数进整周合计（2026-12-09）：咨询 = 各条加起来，并注明；到店、核销仍是没填。
+    assert.ok(seen.includes('｜咨询 2｜到店 -｜核销 -'), seen);
+    assert.ok(seen.includes('本周到店、核销的整周合计没有填'), seen);
+    assert.ok(seen.includes('本周咨询是各条内容回填的咨询加起来的'), seen);
   });
 });
 
@@ -426,11 +428,35 @@ describe('第四段补：两种粒度、点评核数（纯函数）', () => {
     assert.equal(s.completionRate, 34);
     assert.equal(s.followersGained, 5, '账号整周没填的项用按条的');
     assert.deepEqual([s.leads, s.consults, s.deals], [4, 2, 1]);
+    // 按条回填的线索：没按周填、也没每天填时才用它们的合计；每天填了就用每天的（不相加）。
+    const perPost = [{ published: true, metrics: { plays: 1000, leads: 4 } }, { published: true, metrics: { plays: 800, leads: 2 } }, { published: true, metrics: null }];
+    assert.equal(weekSummary(perPost, [], null).leads, 6);
+    assert.equal(weekSummary(perPost, [], null).known.leads, true);
+    assert.equal(weekSummary(perPost, [{ leads: 9, consults: 2, deals: 0 }], null).leads, 9);
+    assert.equal(weekSummary(perPost, [], null, { funnel: { leads: 11 } }).leads, 11);
+    assert.equal(weekSummary(posts, [], null).known.leads, false);
     const onlyWeek = weekSummary(posts, [], null, { funnel: { leads: 9 } });
     assert.deepEqual(onlyWeek.known, { leads: true, consults: false, deals: false });
     assert.deepEqual(mergeWeek({ plays: 4000, interactions: 80 }, { plays: 11080 }), { plays: 11080, interactions: 80 });
     assert.deepEqual(mergeWeek(null, null), null);
   });
+  test('按条回填的咨询数（「今天」里的待办）算进数据页和周回填的线索合计', async () => {
+    const { token, g, w1 } = await setup();
+    const [a, b] = w1;
+    await prisma.casefileOrder.updateMany({ where: { id: { in: [a.id, b.id] } }, data: { opsStatus: 'published' } });
+    for (const [t, n] of [[a, 4], [b, 2]] as const) {
+      const r = await api('PUT', `/api/ops-plan/grants/${g.grantId}/tasks/${t.id}/metrics`, { token, body: { platform: 'other', metrics: { leads: n } } });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+    }
+    const d = await api('GET', `/api/ops-plan/grants/${g.grantId}/data`, { token });
+    assert.equal(d.body.funnel.weeks[0].leads, 6);
+    assert.equal(d.body.funnel.weeks[0].source, 'posts');
+    assert.equal(d.body.funnel.weeks[0].consults, null);
+    const fill = await api('GET', `/api/ops-plan/grants/${g.grantId}/weeks/1/fill`, { token });
+    assert.equal(fill.status, 200, JSON.stringify(fill.body));
+    assert.deepEqual(fill.body.funnel[0], { key: 'leads', label: '咨询', value: 6, source: 'posts', daily: null });
+  });
+
   test('点评里的数字必须来自依据；依据变了指纹就变', () => {
     const t = { id: 't1', contentLabel: '干货', title: '冬天手干怎么护理', date: '2026-12-01' };
     const stage = { name: '定位期', startDate: '2026-11-01', endDate: '2026-12-31', metrics: [{ key: 'completion_rate', threshold: 30 }] };

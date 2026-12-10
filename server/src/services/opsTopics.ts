@@ -30,6 +30,7 @@ const TopicItem = z.object({
   why: z.string().trim(),
   points: z.array(z.string().trim()).catch([]),
   shootHint: z.string().trim().nullish().catch(null),
+  topics: z.array(z.string()).catch([]).default([]),
   script: z.object({
     shots: z.array(z.object({
       visual: z.string().trim().min(1).max(60), line: z.string().trim().max(80).catch(''),
@@ -76,7 +77,19 @@ export function checkTopic(raw: unknown, allowed: Set<string>): z.infer<typeof T
   if (points.length < 2 || points.length > 4 || points.some((x) => x.length > 40)) return null;
   // 脚本是声量AI 制作的依据：没有或镜头不合格，这条保持待出。
   if (!t.script) return null;
-  return { ...t, points };
+  return { ...t, points, topics: cleanTags(t.topics) };
+}
+
+/** 话题：去掉 #、空格，去重，每个 1–15 字，最多 5 个。 */
+export function cleanTags(raw: string[]): string[] {
+  const out: string[] = [];
+  for (const r of raw) {
+    const s = r.replace(/[#＃\s]/g, '').trim();
+    if (s.length < 1 || s.length > 15 || out.includes(s)) continue;
+    out.push(s);
+    if (out.length >= 5) break;
+  }
+  return out;
 }
 
 // —— 方法规则：按 scope 拼 ——
@@ -202,7 +215,7 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
     if (!t || topics.has(t.taskId)) continue;
     const shoot = materialOf.get(t.taskId) === 'shoot';
     topics.set(t.taskId, {
-      title: t.title, why: t.why, points: t.points,
+      title: t.title, why: t.why, points: t.points, topics: t.topics,
       shootHint: shoot ? (t.shootHint?.slice(0, 60) || null) : null,
       // 不用拍的内容，镜头一律不标「要你拍」。
       script: { shots: t.script!.shots.map((x) => ({ ...x, shoot: shoot && x.shoot })) },

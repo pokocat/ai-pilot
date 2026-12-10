@@ -15,7 +15,7 @@ import { weekRange } from './opsSchedule.js';
 import {
   WEEK_ACCOUNT_KEYS, accountByGrant, accountTotal, appendWeekAccount, assertRecognition, fieldsFor, mergeWeek, normalizeMetrics, totalOf,
 } from './opsMetrics.js';
-import { weekFunnelOf, withDerived, type FunnelKey } from './opsWeekly.js';
+import { postLeads, weekFunnelOf, withDerived, type FunnelKey } from './opsWeekly.js';
 import { appendBiz, bizRows } from './opsBiz.js';
 import { confirmedForms, profileSnapshot } from './businessProfile.js';
 
@@ -71,10 +71,15 @@ export async function weekFillView(user: Actor, grantId: string, rawWeek: string
   });
   const wf = weekFunnelOf(review?.funnelJson);
   const labels = opsFunnelLabels(form);
+  const postLeadSum = postLeads(tasks.filter((t) => t.week === week).map((t) => t.metrics));
   const funnel = (['leads', 'consults', 'deals'] as FunnelKey[]).map((key, i) => {
     const d = daily.length ? daily.reduce((a, x) => a + x[key], 0) : null;
+    const p = key === 'leads' ? postLeadSum : null;
     const w = wf[key];
-    return { key, label: labels[i], value: w ?? d, source: (w != null ? 'week' : d != null ? 'daily' : null) as 'week' | 'daily' | null, daily: d };
+    return {
+      key, label: labels[i], value: w ?? d ?? p,
+      source: (w != null ? 'week' : d != null ? 'daily' : p != null ? 'posts' : null) as 'week' | 'daily' | 'posts' | null, daily: d,
+    };
   });
 
   const period = weekPeriod(row.id, week);

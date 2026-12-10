@@ -4,7 +4,7 @@
 import { Prisma, type OpsPlanGrant, type Session } from '@prisma/client';
 import { z } from 'zod';
 import type {
-  ChatReply, OpsAdvisorKey, OpsChatAction, OpsChatMessage, OpsChatView, OpsReplyMeta,
+  ChatReply, OpsAdvisorKey, OpsChatAction, OpsChatMessage, OpsChatView, OpsPlanStageView, OpsPlanTask, OpsReplyMeta,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
@@ -18,7 +18,7 @@ import {
 import { OPS_BIZ_METRICS, opsBizDefsFor, opsBizLabel } from '../data/opsPlan.js';
 import { BIZ_ITEMS, bizItemDef } from '../data/businessProfile.js';
 import { LOBBY_PREFIX, OpsPlanError, grantTasks, isOpen, userGrant, type StoredTopic } from './opsPlanGrant.js';
-import { weekOf } from './opsSchedule.js';
+import { addDays, weekOf } from './opsSchedule.js';
 import { loadOpsPrompt, draftTopics, writeTopics } from './opsTopics.js';
 import { applyWeekAdjustments, weekReviewView } from './opsWeekly.js';
 import { profileSnapshot, putChatValue, BizProfileError } from './businessProfile.js';
@@ -544,7 +544,7 @@ export async function opsChatView(user: Actor, grantId: string, q: { advisor?: s
   }
 
   const today = dateKey(now());
-  const { stages } = await grantTasks(row);
+  const { stages, tasks } = await grantTasks(row);
   const stage = stages.find((s) => s.startDate <= today && today <= s.endDate) ?? null;
   const startDate = dateKey(row.startAt!);
   const day = today < startDate ? 0 : Math.round((Date.parse(today) - Date.parse(startDate)) / 86_400_000) + 1;
@@ -562,7 +562,38 @@ export async function opsChatView(user: Actor, grantId: string, q: { advisor?: s
     messages: page.reverse(),
     hasMore: all.length > limit,
     dailyLeft: await dailyLeft(row),
+    quickAsks: quickAsks(stages, tasks, today),
   };
+}
+
+/**
+ * 输入框上方的快捷问题（画板 6.1）：每位最多 2 条，按当前计划拼，只用计划里真有的标题、阶段和类型，不带数字。
+ * 画板上那几句是美甲店的示例，不照抄；跟生意无关的通用问法（露脸、口头禅、朋友圈）各家都能用。
+ */
+export function quickAsks(stages: OpsPlanStageView[], tasks: OpsPlanTask[], today: string): OpsChatView['quickAsks'] {
+  const out: OpsChatView['quickAsks'] = [];
+  const add = (advisor: OpsChatView['quickAsks'][number]['advisor'], text: string | null) => {
+    if (text && out.filter((q) => q.advisor === advisor).length < 2) out.push({ advisor, text });
+  };
+  const stage = stages.find((s) => s.startDate <= today && today <= s.endDate) ?? null;
+  const next = stage ? stages.find((s) => s.index === stage.index + 1) ?? null : stages.find((s) => s.startDate > today) ?? null;
+  const open = (t: OpsPlanTask) => t.status === 'scheduled' || t.status === 'returned';
+  const week = tasks.filter((t) => t.date >= today && t.date <= addDays(today, 6) && open(t));
+  const shoot = week.find((t) => t.material === 'shoot');
+  const titled = week.find((t) => t.title);
+
+  add('jun', shoot ? '这周还要拍什么' : week.length ? '这周的安排为什么这样排' : null);
+  add('jun', next ? `${next.name}什么时候开始` : null);
+  add('bian', titled ? `《${titled.title}》开头怎么更抓人` : null);
+  add('bian', stage ? `再写几个${tasks.find((t) => t.stageIndex === stage.index)?.contentLabel ?? ''}选题` : null);
+  add('ip', '出镜要不要露脸');
+  add('ip', '想一句口头禅');
+  const selling = !!stage && (stage.adCapPercent ?? 0) > 0;
+  add('grow', selling ? '团购定什么价合适' : '团购什么时候能挂');
+  add('grow', '老客怎么带新客');
+  add('copy', '帮我写条朋友圈');
+  add('copy', '问价格的评论怎么回');
+  return out;
 }
 
 export function advisorCard(k: string) {

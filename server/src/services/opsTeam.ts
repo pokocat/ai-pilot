@@ -61,7 +61,11 @@ export async function applyOpsSettings(input: z.infer<typeof opsSettingsSchema>)
     if ((input.openingId && row.openingId && input.openingId !== row.openingId) || (input.identityUid && input.identityUid !== row.identityUid)) {
       throw new OpsPlanError('开通编号或用户和这笔开通对不上', 409, 'OPS_PLAN_ORDER_CONFLICT');
     }
-    const next = { reminderTime: input.settings.reminderTime ?? null, permissions: input.settings.permissions };
+    const next = {
+      reminderTime: input.settings.reminderTime ?? null, permissions: input.settings.permissions,
+      // 只在带了才存：老的设置通知原样重放仍判「已应用」。
+      ...(input.settings.channels?.length ? { channels: input.settings.channels } : {}),
+    };
     if (input.settingsRevision <= row.settingsRevision) {
       const same = input.settingsRevision === row.settingsRevision && canon(next) === canon(row.settingsJson);
       return { status: same ? 'applied' as const : 'stale' as const, settingsRevision: row.settingsRevision };
@@ -134,7 +138,7 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
   const monday = mondayOf(today);
   const sunday = addDays(monday, 6);
 
-  const session = await prisma.session.findFirst({ where: { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId }, select: { id: true } });
+  const session = await prisma.session.findFirst({ where: { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId }, select: { id: true, activeGenerationId: true } });
   const since = new Date(`${monday}T00:00:00+08:00`);
   const msgs = session ? await prisma.message.findMany({
     where: { sessionId: session.id, role: 'assistant' }, orderBy: { createdAt: 'desc' }, take: 300,
@@ -157,6 +161,8 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
   const reviews = await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id, generatedAt: { gte: since } }, select: { week: true, generatedAt: true } });
   for (const r of reviews) log.get('jun')!.push({ at: r.generatedAt!.toISOString(), text: `生成第 ${r.week} 周复盘` });
 
+  const progress = await progressOf(session?.activeGenerationId ?? null, replies, tasks, today, Math.max(1, weekOf(startDate, today)), log);
+
   const advisors = OPS_CORE_ADVISORS.map((k) => {
     const d = OPS_ADVISORS[k];
     const s = settings.get(k)!;
@@ -167,6 +173,7 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
       key: k as OpsAdvisorKey, name: d.name, role: d.role,
       state: (p ? '待你处理' : mine.length ? '已完成' : '空闲') as '待你处理' | '已完成' | '空闲',
       doing: latest ? firstLine(latest.c.text ?? '') : null,
+      progress: progress.get(k) ?? null,
       pending: p,
       watch: d.watch ?? [],
       log: mine.slice(0, 5),
@@ -194,6 +201,53 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
 }
 
 type Task = Awaited<ReturnType<typeof grantTasks>>['tasks'][number];
+type Progress = NonNullable<OpsTeamView['advisors'][number]['progress']>;
+
+/**
+ * 参谋团进展（画板 3.1 / 3.2 右栏）：每位一句状态，只从真实状态推，推不出就是 null。
+ * 先后：正在回你 → 正在做的动作 → 等你确认 → 计划里在等的事（易谋：制作中 / 待上传素材 / 待出选题；诸葛：本周排期） → 本周做完的最后一件。
+ */
+async function progressOf(
+  activeJobId: string | null, replies: { at: Date; c: ChatReply }[], tasks: Task[], today: string, week: number,
+  log: Map<string, { at: string; text: string }[]>,
+): Promise<Map<string, Progress>> {
+  const out = new Map<string, Progress>();
+  const set = (k: string, p: Progress) => { if (!out.has(k)) out.set(k, p); };
+  if (activeJobId) {
+    const job = await prisma.generationJob.findUnique({ where: { id: activeJobId }, select: { status: true, requestJson: true } });
+    const req = job?.requestJson as { text?: string; ops?: { advisor?: string } } | null;
+    if (job && req?.ops?.advisor && !['completed', 'truncated', 'failed', 'cancelled'].includes(job.status)) {
+      set(req.ops.advisor, { kind: 'think', label: '写回复中', text: req.text ? `回你的「${firstLine(req.text, 20)}」` : '回你刚才的问题' });
+    }
+  }
+  for (const r of replies) {
+    const a = r.c.ops!.action;
+    if (a?.state === 'running') set(r.c.ops!.advisor, { kind: 'work', label: '处理中', text: a.label });
+  }
+  for (const r of replies) {
+    const a = r.c.ops!.action;
+    if (a?.mode === 'confirm' && a.state === 'pending') set(r.c.ops!.advisor, { kind: 'wait', label: '待你确认', text: a.label });
+  }
+  const name = (t: Task) => (t.title ? `《${t.title}》` : t.contentLabel);
+  const soon = tasks.filter((t) => t.date >= today && t.date <= addDays(today, 6));
+  const making = soon.find((t) => t.status === 'making');
+  if (making) set('bian', { kind: 'work', label: '制作中', text: `${name(making)}交给 Agent 制作中` });
+  const shoot = soon.find((t) => t.material === 'shoot' && t.topicState === 'ready' && (t.status === 'scheduled' || t.status === 'returned'));
+  if (shoot) set('bian', { kind: 'wait', label: '待上传素材', text: `${name(shoot)}等你拍${shoot.shootHint ? `：${shoot.shootHint}` : ''}` });
+  const noTopic = soon.filter((t) => t.topicState === 'pending' && (t.status === 'scheduled' || t.status === 'returned'));
+  if (noTopic.length) set('bian', { kind: 'wait', label: '待出选题', text: `接下来 7 天还有 ${noTopic.length} 条没出选题` });
+  const thisWeek = tasks.filter((t) => t.week === week);
+  if (thisWeek.length) {
+    const counts = new Map<string, number>();
+    thisWeek.forEach((t) => counts.set(t.contentLabel, (counts.get(t.contentLabel) ?? 0) + 1));
+    set('jun', { kind: 'done', label: '已排期', text: `第 ${week} 周：${[...counts].map(([l, n]) => `${l} ${n}`).join('、')}` });
+  }
+  for (const [k, list] of log) {
+    const last = [...list].sort((a, b) => b.at.localeCompare(a.at))[0];
+    if (last) set(k, { kind: 'done', label: '已完成', text: last.text });
+  }
+  return out;
+}
 
 /** 接下来 7 天：由计划推出来（制作、每天的安排提醒、周六提醒回填、回填后的复盘）。 */
 async function upcomingOf(row: OpsPlanGrant, tasks: Task[], today: string): Promise<OpsTeamView['upcoming']> {
