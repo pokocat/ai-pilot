@@ -34,9 +34,17 @@ export function scriptText(script: OpsPlanTask['script']): string | null {
   return script.shots.map((s, i) => `${i + 1}. 画面：${s.visual}\n口播：${s.line}（${s.seconds} 秒）`).join('\n');
 }
 
-/** 一条任务登记成什么（同声量AI 前端 toRegisterTasks）；还没出选题的不登记。 */
+/** 声量AI 登记时的校验（OpsPlanProductionService.clean）：一条不合格整批拒，所以发之前先按同样的规则筛掉。 */
+const TASK_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
+const KINDS = new Set(['persona', 'knowledge', 'story', 'seeding', 'ad']);
+
+/** 一条任务登记成什么（同声量AI 前端 toRegisterTasks）；还没出选题的不登记；声量AI 会拒的不登记（记日志）。 */
 export function registerTaskOf(t: OpsPlanTask): RegisterTask | null {
   if (t.topicState !== 'ready' || !t.title) return null;
+  if (!TASK_ID.test(t.id) || !KINDS.has(t.contentType) || !t.title.trim()) {
+    console.error('[ops-plan] 任务不合声量AI 登记规则，跳过', t.id, t.contentType);
+    return null;
+  }
   return {
     taskId: t.id, kind: t.contentType, title: t.title, form: t.format || t.form, durationSec: t.durationSec,
     script: scriptText(t.script), points: t.points, publishAt: t.publishAt,

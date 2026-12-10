@@ -581,6 +581,20 @@ describe('登记制作记录（§5.3）', () => {
       try { await flushOpsOutbox(); } finally { __setOpsOutboxSenderForTest(null); }
       row = await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: row.id } });
       assert.equal(row.status, 'failed');
+      // 整批被拒（400 OPS_PLAN_TASK_INVALID）：拆成单条重排，好的照常登记，坏的那条单独失败。
+      const two = ready.slice(0, 2).map((o) => o.id);
+      const batch = await prisma.opsPlanOutbox.create({ data: { grantId: g.grantId, kind: 'register', requestId: `register_${g.grantId}_x`, payloadJson: { grantId: g.grantId, taskIds: two }, nextAttemptAt: new Date(0) } });
+      const singles: string[][] = [];
+      __setOpsOutboxSenderForTest(async (_path, b: any) => {
+        if (b.tasks.length > 1 || b.tasks[0].taskId === two[1]) throw new OutboxSendError('声量AI 返回 400 OPS_PLAN_TASK_INVALID', true, 'OPS_PLAN_TASK_INVALID');
+        singles.push(b.tasks.map((x: any) => x.taskId));
+        return { success: true };
+      });
+      try { await flushOpsOutbox(50); await flushOpsOutbox(50); } finally { __setOpsOutboxSenderForTest(null); }
+      assert.equal((await prisma.opsPlanOutbox.findUniqueOrThrow({ where: { id: batch.id } })).status, 'split');
+      const parts = await prisma.opsPlanOutbox.findMany({ where: { requestId: { startsWith: `register_${g.grantId}_x_` } }, orderBy: { requestId: 'asc' } });
+      assert.deepEqual(parts.map((x) => [(x.payloadJson as any).taskIds[0], x.status]), [[two[0], 'sent'], [two[1], 'failed']]);
+      assert.deepEqual(singles, [[two[0]]]);
       // 开关关着：不排。
       await prisma.casefileOrder.updateMany({ where: { opsGrantId: g.grantId }, data: { opsRegisteredHash: null } });
       await setFeatureFlag('ops-plan', false);

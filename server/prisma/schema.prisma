@@ -1221,7 +1221,7 @@ model OpsPlanOutbox {
   week          Int? // reopen：被调整的那一周
   requestId     String    @unique // reopen_<grantId>_<week>_<序号> / register_<grantId>_<序号>（声量AI 只收字母数字 _ -，≤64）；reopen 声量AI 按它幂等，register 声量AI 按任务 id 幂等
   payloadJson   Json
-  status        String    @default("pending") // pending | sent | failed
+  status        String    @default("pending") // pending | sent | failed | split（register 整批被拒后拆成单条重排）
   attempts      Int       @default(0)
   nextAttemptAt DateTime  @default(now())
   lastError     String?

@@ -31,12 +31,14 @@ export type ReopenResult = z.infer<typeof ResultSchema>;
 
 /** 永久失败（4xx 里除 408/429，如 409 OPS_PLAN_NOT_ACTIVE）不再重试；其余按退避重试。 */
 export class OutboxSendError extends Error {
-  constructor(message: string, readonly permanent: boolean) { super(message); }
+  constructor(message: string, readonly permanent: boolean, readonly code: string | null = null) { super(message); }
 }
 
 export type OutboxSender = (path: string, body: unknown) => Promise<unknown>;
 
 export const REOPEN_PATH = '/api/s2s/ops-plan/plan-adjustments';
+/** 声量AI 登记时整批拒绝的错误码（一条不合格，这一批都不登记）。 */
+const TASK_INVALID = 'OPS_PLAN_TASK_INVALID';
 
 export function studioOpsConfigured(): boolean {
   return !!process.env.OPS_STUDIO_API_BASE?.trim() && !!process.env.OPS_STUDIO_S2S_TOKEN?.trim();
@@ -51,7 +53,7 @@ const defaultSender: OutboxSender = async (path, body) => {
     body: JSON.stringify(body), signal: AbortSignal.timeout(15_000),
   });
   const data = await res.json().catch(() => null) as { code?: string } | null;
-  if (!res.ok) throw new OutboxSendError(`声量AI 返回 ${res.status}${data?.code ? ` ${data.code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
+  if (!res.ok) throw new OutboxSendError(`声量AI 返回 ${res.status}${data?.code ? ` ${data.code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429, data?.code ?? null);
   return data;
 };
 let sender: OutboxSender = defaultSender;
@@ -111,6 +113,20 @@ async function sendItems(due: Awaited<ReturnType<typeof prisma.opsPlanOutbox.fin
     } catch (error) {
       const attempts = item.attempts + 1;
       const permanent = error instanceof OutboxSendError && error.permanent;
+      // 登记整批被拒（有一条编号/类型/标题不合格，声量AI 一条都不登记）：拆成单条各排一条，好的照常登记，坏的那条单独失败并告警。
+      const taskIds = item.kind === 'register' ? (item.payloadJson as unknown as RegisterPayload).taskIds : [];
+      if (permanent && (error as OutboxSendError).code === TASK_INVALID && taskIds.length > 1) {
+        const p = item.payloadJson as unknown as RegisterPayload;
+        await prisma.$transaction([
+          prisma.opsPlanOutbox.update({ where: { id: item.id }, data: { attempts, lastError: (error as Error).message.slice(0, 300), status: 'split' } }),
+          ...taskIds.map((taskId, i) => prisma.opsPlanOutbox.create({ data: {
+            grantId: item.grantId, kind: 'register', requestId: `${item.requestId}_${i + 1}`.slice(0, 64),
+            payloadJson: { grantId: p.grantId, taskIds: [taskId] } satisfies RegisterPayload as object, nextAttemptAt: now(), createdAt: now(),
+          } })),
+        ]);
+        continue;
+      }
+      if (permanent && item.kind === 'register') console.error('[ops-plan] 登记制作记录被声量AI 拒绝，需人工处理', item.grantId, taskIds.join(','), (error as Error).message);
       await prisma.opsPlanOutbox.update({
         where: { id: item.id },
         data: {
