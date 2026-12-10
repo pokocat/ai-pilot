@@ -117,12 +117,27 @@ async function reserveTopicRun(grantId: string): Promise<void> {
 
 // —— 给模型看的 ——
 
+/**
+ * 老板在这份开通的对话里自己发的话（含开通前跟诸葛说的，开通时并进来了），最近 10 条、每条 120 字。
+ * 2026-12-09 三边联调：老板只在对话里说过做美甲，资料行业是「美业」，选题写成了美发。
+ */
+export async function bossSaid(user: Actor, grantId: string): Promise<string[]> {
+  const session = await prisma.session.findFirst({ where: { userId: user.id, tenantId: user.tenantId, opsGrantId: grantId }, select: { id: true } });
+  if (!session) return [];
+  const rows = await prisma.message.findMany({
+    where: { sessionId: session.id, role: 'user' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 10, select: { contentJson: true },
+  });
+  return rows.reverse()
+    .map((r) => ((r.contentJson as { text?: string } | null)?.text ?? '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean).map((t) => (t.length > 120 ? `${t.slice(0, 120)}…` : t));
+}
+
 export interface TopicDirection { contentType: OpsContentType; title: string; desc: string }
 
 function buildPrompt(args: {
   grant: OpsPlanGrant; ev: Evidence; missing: string[]; stageName: string; stageMetrics: { key: string; threshold: number | null }[];
   rules: string[]; targets: OrderRow[]; lastWeek: { title: string | null; type: string; m: Record<string, unknown> | null }[];
-  usedTitles: string[]; directions: TopicDirection[];
+  usedTitles: string[]; directions: TopicDirection[]; bossSaid?: string[];
 }): string {
   const L: string[] = ['【企业资料】'];
   if (!args.ev.items.size) L.push('（还没有）');
@@ -133,6 +148,9 @@ function buildPrompt(args: {
   L.push('', '【对话】');
   if (!args.ev.sessions.size) L.push('（还没有）');
   for (const [id, s] of args.ev.sessions) L.push(`- ${id}：${s.title}`);
+  L.push('', '【老板在对话里说过的】（开通前和参谋团对话里老板自己发的，旧的在前）');
+  if (!args.bossSaid?.length) L.push('（没有）');
+  args.bossSaid?.forEach((t) => L.push(`- ${t}`));
   L.push('', '【还缺的资料】', args.missing.length ? args.missing.join('、') : '（没有）');
   L.push('', '【方案】', `${args.grant.planName}｜本周所在阶段：${args.stageName}`);
   L.push(`阶段指标：${args.stageMetrics.map((m) => `${OPS_METRIC_LABELS[m.key] ?? m.key}${m.threshold == null ? '' : ` ≥ ${m.threshold}`}`).join('；') || '（没有）'}`);
@@ -201,6 +219,7 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
     user: buildPrompt({
       grant: row, ev, missing, stageName: stages[stageIdx]?.name ?? '', stageMetrics: stages[stageIdx]?.metrics ?? [],
       rules: rulesFor(snapshot.rules ?? [], types), targets, lastWeek, usedTitles, directions: opts.directions ?? [],
+      bossSaid: await bossSaid(user, row.id),
     }),
   });
   if (!out.live) throw new OpsPlanError('出选题的服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');

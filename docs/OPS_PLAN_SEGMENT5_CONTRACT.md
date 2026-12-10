@@ -51,7 +51,7 @@ interface OpsChatMessage {
   quote: string | null;                // 可以直接复制的一段（评论回复、朋友圈文案）
   tool: { name: string; input: string; output: string } | null;       // 本段恒为 null（第 9 节第 4 条）
   action: OpsChatAction | null;        // 2.4
-  asks?: ChatAsk[]; truncated?: boolean;   // 现有对话的字段照旧
+  asks?: ChatAsk[]; truncated?: boolean;   // 现有对话的字段照旧。追问除 ```ask 外，模型偶尔写成 <ask>{…}</ask>，服务端一并解析进 asks、从正文去掉（`opsAsks`）；流式时前端从 `<ask>` 开始也不显示
 }
 ```
 

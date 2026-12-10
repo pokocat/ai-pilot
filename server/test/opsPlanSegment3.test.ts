@@ -490,6 +490,15 @@ describe('周复盘与下周调整', () => {
     const back = await s2s(R, receipt(g, made.id, 'pdmk:4', 'produced', new Date(Date.now() + 10), { reason: 'plan_adjusted' }));
     assert.equal(back.status, 200, JSON.stringify(back.body));
     assert.equal(back.body.taskStatus, 'review');
+    const reasonOf = async () => ((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: made.id }, select: { opsProductionJson: true } })).opsProductionJson as any).reason;
+    assert.equal(await reasonOf(), 'plan_adjusted');
+    // 用户提修改 → 修改没做成：produced + revision_failed，回到上一版待确认，记下原因（前端据此不提醒新成片）。
+    assert.equal((await s2s(R, receipt(g, made.id, 'pdmk:5', 'production_started', new Date(Date.now() + 20)))).body.taskStatus, 'making');
+    const failedRevision = await s2s(R, receipt(g, made.id, 'pdmk:6', 'produced', new Date(Date.now() + 30), { reason: 'revision_failed', revisionsLeft: 2 }));
+    assert.equal(failedRevision.status, 200, JSON.stringify(failedRevision.body));
+    assert.equal(failedRevision.body.taskStatus, 'review');
+    assert.equal(await reasonOf(), 'revision_failed');
+    assert.equal((await s2s(R, receipt(g, made.id, 'pdmk:7', 'produced', new Date(Date.now() + 40), { reason: 'nope' }))).status, 400);
     // 再采纳一次：幂等，不调模型。
     topicCalls = 0;
     const again = await api('POST', `${base}/review/apply`, { token, body: { adjustmentIds: [adj.id] } });

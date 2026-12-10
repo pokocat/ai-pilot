@@ -6,6 +6,14 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案三边联调的两处修正：<ask> 标签追问；选题看老板在对话里说过的 · 影响面：参谋团对话和开通前的诸葛对话的追问解析；出选题给模型的材料多一段
+
+- 联调（deepseek-v4.1-flash）里模型学着 `<ops>` 把追问写成 `<ask>{"q":…,"options":[…]}</ask>`，原样进了正文、asks 为空。参谋团和开通前对话改用 `opsAsks`：```ask 照旧，`<ask>` 标签（单个对象、数组或 `{asks}`）一并解析，标签（含没写完的尾巴）一律从正文去掉；提示词写明用 ```ask。原军师对话的 `extractAsks` 不变。
+- 老板只在开通前对话里说过做美甲、资料行业是「美业」，第 1 周干货写成了美发。出选题的材料加【老板在对话里说过的】（这份开通对话里老板最近 10 条，含开通前并进来的），提示词要求先看资料再看对话，只有大类时停在大类、不自己挑细分。
+- 制作回执 `produced` 多一个 `reason:'revision_failed'`（声量AI 13ac4b284 加）：修改没做成、回到上一版待确认。原来 `reason` 只认 `plan_adjusted`，这种回执会 400；现在照收、状态改回 `review`，`production.reason` 记下，前端据此不提醒「有内容待确认」。军师对 `produced` 本来不发提醒。第三段契约 §5.1 / §5.2。
+- 第 2 周第一次只出 1/7、第二次 7/7：已知，靠定时补，150 秒问题已进 `docs/RELEASE_SOP.md` §5 第 6 条。
+- 守卫 `test/opsPlanSegment5.test.ts`。选题的改动没再跑真实模型，联调时复测。
+
 ### 2026-12-09 · 运营方案：前端对画板要的字段（话题、发布平台、参谋团进展、快捷问题）；按条回填的咨询数进合计 · 影响面：`OpsPlanTask.topics/channels`、`OpsTeamView.advisors[].progress`、`OpsChatView.quickAsks`、SETTINGS 可带 `settings.channels`、线索来源多一种 `posts`；出选题提示词多要 topics
 
 - 3.3 话题：选题和话题同一次模型调用出（`server/prompts/ops-plan-topics.md` 加 topics：2–4 个、不带 #、不编店名品牌），存进选题，去 #、去重、每个 ≤15 字、最多 5 个；早先出的选题为 null。

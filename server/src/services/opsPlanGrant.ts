@@ -404,7 +404,7 @@ export function taskOf(o: OrderRow, stages: OpsPlanStageView[], ctx: { startDate
     status, statusAt: o.opsStatusAt?.toISOString() ?? null,
     statusLabel: material === 'shoot' && OPS_OPEN_STATUSES.includes(status) ? OPS_AWAITING_MATERIAL_LABEL : OPS_STATUS_LABELS[status],
     advisor: status === 'making' || (material === 'shoot' && OPS_OPEN_STATUSES.includes(status)) ? 'director' : 'lead',
-    production: (o.opsProductionJson as OpsPlanTask['production']) ?? null,
+    production: o.opsProductionJson ? { reason: null, ...(o.opsProductionJson as object) } as OpsPlanTask['production'] : null,
     swap: swapWith ? { deadline: shootDeadline(o.date), postponeTo: swapWith.date, pullForward: { taskId: swapWith.id, title: ctx.titles.get(swapWith.id) ?? null } } : null,
     metrics: (o.opsMetricsJson as OpsPostMetrics | null) ?? null,
     adjustedBy: adjust ? { reviewWeek: adjust.reviewWeek, title: adjust.title } : null,

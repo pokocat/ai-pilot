@@ -4360,7 +4360,11 @@ export interface OpsPlanTask {
   metrics: OpsPostMetrics | null;
   adjustedBy: { reviewWeek: number; title: string } | null;
   /** 声量AI 最近一次制作回执带来的。 */
-  production: { workId: string | null; revisionsLeft: number | null; channels: string[] | null } | null;
+  /**
+   * reason：最近一次回执带的。plan_adjusted = 计划调整后放回待确认；revision_failed = 修改没做成、仍是上一版待确认
+   * （不是新成片，前端不提醒「有内容待确认」，可写「这次修改没做成，仍是上一版」）；其余为 null。
+   */
+  production: { workId: string | null; revisionsLeft: number | null; channels: string[] | null; reason: 'plan_adjusted' | 'revision_failed' | null } | null;
 }
 export interface OpsPlanStageView {
   index: number;

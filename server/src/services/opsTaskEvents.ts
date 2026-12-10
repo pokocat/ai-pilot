@@ -26,8 +26,11 @@ export const receiptSchema = z.object({
   workId: z.string().max(64).nullish(),
   revisionsLeft: z.number().int().min(0).max(99).nullish(),
   channels: z.array(z.string().max(20)).max(10).nullish(),
-  /** 只加不改：produced 可带 plan_adjusted = 计划调整后把已做好的内容放回待确认（第三段契约 §6）。 */
-  reason: z.enum(['plan_adjusted']).nullish(),
+  /**
+   * 只加不改：produced 可带 plan_adjusted = 计划调整后把已做好的内容放回待确认（第三段契约 §6）；
+   * revision_failed = 用户提的修改没做成，回到上一版待确认，成片没变、修改次数已还回（2026-12-09 声量AI 加）。
+   */
+  reason: z.enum(['plan_adjusted', 'revision_failed']).nullish(),
 });
 export type ReceiptInput = z.infer<typeof receiptSchema>;
 
@@ -55,7 +58,7 @@ export async function recordReceipt(input: ReceiptInput, rawBody: unknown): Prom
       taskStatus = OPS_STATUS_BY_EVENT[input.event];
       const data: Prisma.CasefileOrderUpdateInput = {
         opsStatus: taskStatus, opsStatusAt: at,
-        opsProductionJson: { workId: input.workId ?? null, revisionsLeft: input.revisionsLeft ?? null, channels: input.channels ?? null },
+        opsProductionJson: { workId: input.workId ?? null, revisionsLeft: input.revisionsLeft ?? null, channels: input.channels ?? null, reason: input.reason ?? null },
       };
       if (OPS_OPEN_STATUSES.includes(taskStatus)) {
         // 退回：清掉选题，同一个任务重出，之后可以重新开始制作。

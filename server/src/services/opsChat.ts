@@ -4,12 +4,12 @@
 import { Prisma, type OpsPlanGrant, type Session } from '@prisma/client';
 import { z } from 'zod';
 import type {
-  ChatReply, OpsAdvisorKey, OpsChatAction, OpsChatMessage, OpsChatView, OpsPlanStageView, OpsPlanTask, OpsReplyMeta,
+  ChatAsk, ChatReply, OpsAdvisorKey, OpsChatAction, OpsChatMessage, OpsChatView, OpsPlanStageView, OpsPlanTask, OpsReplyMeta,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
 import { coerceJson, structured } from '../llm/gateway.js';
-import { extractAsks } from '../llm/schema.js';
+import { asksFromLoose, extractAsks } from '../llm/schema.js';
 import { featureFlagPayload } from './featureFlag.js';
 import {
   OPS_ADVISORS, OPS_CHAT_DAILY_DEFAULT, OPS_CORE_ADVISORS, OPS_RELAY_MAX, OPS_ROUTE_KEYWORDS,
@@ -260,6 +260,20 @@ const BlockSchema = z.object({
 type Block = z.infer<typeof BlockSchema>;
 
 /** 去掉末尾的 <ops>…</ops>（没写完的尾巴也去掉）。解析不出只要正文。 */
+/**
+ * 追问：标准 ```ask 照旧（extractAsks）；另收模型学着 <ops> 写成的 <ask>…</ask>（2026-12-09 三边联调，deepseek-v4.1-flash），
+ * 标签一律从正文去掉（没写完的尾巴也去掉），能解析的并进 asks，最多 4 个。只在运营方案的对话里用，原军师对话不变。
+ */
+export function opsAsks(text: string): { text: string; asks?: ChatAsk[] } {
+  const tagged: ChatAsk[] = [];
+  let body = text.replace(/<ask>([\s\S]*?)<\/ask>/g, (_m, json: string) => { tagged.push(...(asksFromLoose(json.trim()) ?? [])); return ''; });
+  const open = body.lastIndexOf('<ask>');
+  if (open >= 0) { tagged.push(...(asksFromLoose(body.slice(open + 5).trim()) ?? [])); body = body.slice(0, open); }
+  const a = extractAsks(body.replace(/\n{3,}/g, '\n\n').trim());
+  const asks = [...(a.asks ?? []), ...tagged].slice(0, 4);
+  return { text: a.text, ...(asks.length ? { asks } : {}) };
+}
+
 export function splitOpsBlock(text: string): { text: string; block: Block | null } {
   const at = text.lastIndexOf('<ops>');
   if (at < 0) return { text, block: null };
@@ -338,7 +352,7 @@ export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatRepl
   const { text, block } = splitOpsBlock(reply.text ?? '');
   if (isLobbyTurn(turn)) {
     // 开通前只有诸葛，没有接话、可复制的一段和动作；模型万一写了协议块也只去掉。
-    const a = extractAsks(text);
+    const a = opsAsks(text);
     return {
       ...reply, text: a.text, ...(a.asks?.length ? { asks: a.asks } : {}),
       ops: { advisor: 'jun', to: null, handoff: null, relay: [], quote: null, tool: null, action: null },
@@ -360,7 +374,7 @@ export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatRepl
     action: row && settings ? await checkAction(row, turn.advisor, block?.action, settings).catch(() => null) : null,
   };
   // 模型有时把 ```ask 写在协议块前面：网关只剥末尾的那段，协议块去掉后它才到末尾（2026-12-09 真实模型验证，正文里漏出原始 JSON）。
-  const a = extractAsks(text);
+  const a = opsAsks(text);
   return { ...reply, text: a.text, ...(a.asks?.length ? { asks: a.asks } : {}), ops };
 }
 

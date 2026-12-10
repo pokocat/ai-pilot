@@ -47,7 +47,7 @@ interface OpsPlanTask {
   metrics: OpsPostMetrics | null;     // 已回填的这条数据（第 6 节）
   adjustedBy: { reviewWeek: number; title: string } | null;   // 被哪次周调整改过
   statusLabel: string;                // 显示用：需要拍、还没开始制作时是「待上传素材」
-  production: { workId; revisionsLeft; channels } | null;   // 最近一次制作回执带来的
+  production: { workId; revisionsLeft; channels; reason } | null;   // 最近一次制作回执带来的；reason 见 §5.2
 }
 type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned' | 'failed';
 ```
@@ -169,7 +169,7 @@ interface OpsPlanReceiptRequest {
   workId?: string | null;   // 声量AI 制作记录 id
   revisionsLeft?: number | null;
   channels?: string[] | null;   // 只在 published 时带
-  reason?: 'plan_adjusted' | null;   // 2026-12-09 加（只加不改）：produced 带它 = 计划调整后放回待确认（§6.5）
+  reason?: 'plan_adjusted' | 'revision_failed' | null;   // 只加不改，都只跟 produced：plan_adjusted = 计划调整后放回待确认（§6.5）；revision_failed = 修改没做成、回到上一版待确认（2026-12-09 加）
 }
 ```
 
@@ -180,7 +180,7 @@ interface OpsPlanReceiptRequest {
 | event | 任务状态 | 其它 |
 |---|---|---|
 | `production_started` | `making` | 记开始制作的时间。从此这条任务不被周调整、顺延改动 |
-| `produced` | `review` | |
+| `produced` | `review` | 带 `reason:'revision_failed'`：用户提的修改没做成（AI 视频任务停了），回到上一版待确认，成片没变、修改次数已由声量AI 还回。状态照样改回 `review`，任务的 `production.reason` 记下它；这不是新成片，前端不提醒「有内容待确认」，可写「这次修改没做成，仍是上一版」。军师这边对 `produced` 不发任何提醒 |
 | `approved` | `approved` | |
 | `returned` | `returned` | 清掉选题和开始制作的时间，下一轮出选题时重出，同一个 `taskId`；声量AI 重新登记后再发 `production_started` |
 | `published` | `published` | 同时标 `done=true`、`doneAt=at`：小程序案卷、复盘照常统计 |

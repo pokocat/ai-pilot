@@ -15,7 +15,7 @@ import { ORDER_SELECT, grantTasks, type StoredTopic } from '../src/services/opsP
 import { __setOpsTopicsModelForTest, cleanTags, type TopicsModel } from '../src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest } from '../src/services/opsWeekly.js';
 import {
-  __setOpsRouteModelForTest, finishOpsReply, keywordAdvisors, opsChatSession, opsSystemBlock, routeAdvisor, runOpsAutoAction, splitOpsBlock,
+  __setOpsRouteModelForTest, finishOpsReply, keywordAdvisors, opsAsks, opsChatSession, opsSystemBlock, routeAdvisor, runOpsAutoAction, splitOpsBlock,
 } from '../src/services/opsChat.js';
 import { tickGenerationWorker } from '../src/services/generationWorker.js';
 import { confirmedOpsBiz } from '../src/services/opsBiz.js';
@@ -332,6 +332,13 @@ describe('开通前的诸葛对话（§11）', () => {
     const blocked = await sendLobby(token, { text: '还有呢', clientRequestId: 'lb-2' });
     assert.equal(blocked.status, 409);
     assert.equal(JSON.parse(blocked.text).code, 'OPS_PLAN_ALREADY_ACTIVE');
+
+    // 出选题时看得到老板在对话里说过的（含开通前跟诸葛说的）：资料只写「美业」时靠它知道做美甲（2026-12-09 三边联调）。
+    let seen = '';
+    const base = topics('选题');
+    __setOpsTopicsModelForTest(async (args) => { seen = args.user; return base(args); });
+    assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/topics`, { token, body: { week: 1 } })).status, 200);
+    assert.ok(seen.includes('【老板在对话里说过的】') && seen.includes('- 为什么先不挂团购'), seen.slice(0, 1500));
   });
 
   test('每天条数到了 429；参数不合法 400；开关关着 404', async () => {
@@ -411,6 +418,17 @@ describe('动作：按权限直接做 / 先问你', () => {
     const { content } = await reply(ctx, 'ip', '你更愿意哪种？\n\n```ask\n[{"q":"哪种出镜方式？","options":["边干边讲","有人提问我来答"]}]\n```\n<ops>{"relay":[]}</ops>');
     assert.equal(content.text, '你更愿意哪种？');
     assert.deepEqual(content.asks, [{ q: '哪种出镜方式？', options: ['边干边讲', '有人提问我来答'] }]);
+  });
+
+  test('追问写成 <ask> 标签（2026-12-09 三边联调）：标签去掉，能解析的并进选项；原来的 ```ask 照旧', async () => {
+    const ctx = await setup();
+    const { content } = await reply(ctx, 'jun', '先问你两件事。\n<ask>{"q":"下周想多接哪类客人？","options":["新客","老客带新客"]}</ask>\n<ask>[{"q":"每周能拍几次？","options":["1 次","2 到 3 次"]}]</ask>\n<ops>{"relay":[]}</ops>');
+    assert.equal(content.text, '先问你两件事。');
+    assert.deepEqual(content.asks, [{ q: '下周想多接哪类客人？', options: ['新客', '老客带新客'] }, { q: '每周能拍几次？', options: ['1 次', '2 到 3 次'] }]);
+    // 没写完的标签、解析不出的标签：都从正文去掉。
+    assert.deepEqual(opsAsks('好的。\n<ask>{"q":"半'), { text: '好的。' });
+    assert.deepEqual(opsAsks('好的。<ask>不是 JSON</ask>'), { text: '好的。' });
+    assert.deepEqual(opsAsks('哪种？\n\n```ask\n[{"q":"哪种？","options":["甲","乙"]}]\n```').asks, [{ q: '哪种？', options: ['甲', '乙'] }]);
   });
 
   test('易谋换选题默认先问你：点确认才换；拒绝后再点 409；谁能提、参数照材料，不合规的丢掉', async () => {
