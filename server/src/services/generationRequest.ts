@@ -15,6 +15,7 @@ import {
   type GraceKind,
 } from './tokenQuota.js';
 import { createGenerationJob, type CreatedGenerationJob } from './generationJobs.js';
+import { planGateState, PlanRequiredError } from './planGate.js';
 import { resolveRequestedOutput } from './outputIntent.js';
 import {
   classifyGenerationJob,
@@ -39,6 +40,33 @@ export interface DurableGenerationBody {
   parentGenerationId?: string;
   studioLoginCode?: string;
   studioIntentTicket?: string;
+}
+
+/**
+ * 运营方案参谋团的一轮（第五段，docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2）。只由 routes/opsPlan.ts 传入，
+ * 不从 /generate 的请求体读：客户端不能自己声明「这是参谋团对话」来绕开军师套餐与 token 额度。
+ */
+export interface OpsLobbyPlan {
+  id: string; name: string; kind: 'official' | 'creator' | null; cycleDays: number | null;
+  priceYuan: number | null; contentCount: number | null; intro: string | null; stages: { name: string; days: number }[];
+}
+export interface OpsTurn {
+  grantId: string;
+  /** 用户 @ 的参谋；null = 发给全部。 */
+  to: string | null;
+  /** 回答的参谋（建单时由代码定好，Worker 不重算）。 */
+  advisor: string;
+  handoff: { from: 'jun'; to: string; text: string } | null;
+  /**
+   * 收费规则开关（运营开关 ops-plan 的 payload.advisorRequireJunshiPlan，建单时冻结）：
+   * false（默认，统筹定的 A）= 不要求军师套餐、不扣军师 token 额度；true（B）= 照军师对话的规则要套餐、扣额度。
+   */
+  billJunshi?: boolean;
+  /**
+   * 开通前的诸葛对话（运营方案左栏，画板 1.1–2.3，第五段契约 §11）：有值时 grantId 是 `lobby:<userId>`，
+   * 只有诸葛、没有动作；页面和页面上的方案摘要在建单时冻结。
+   */
+  lobby?: { page: string | null; plans: OpsLobbyPlan[] };
 }
 
 export interface DurableGenerationCreated extends CreatedGenerationJob {
@@ -92,6 +120,7 @@ export async function enqueueDurableGeneration(
   body: DurableGenerationBody,
   forcedStage?: ForcedDeliveryStage,
   studioSession?: { user: User; personalToken: string | undefined; delegation?: StudioDelegation; sourceMessageId?: string; plan?: StudioDraftPlan },
+  ops?: OpsTurn,
 ): Promise<DurableGenerationCreated> {
   const text = (body.text || '').trim();
   if (!text) throw Object.assign(new Error('empty text'), { statusCode: 400, code: 'EMPTY_TEXT' });
@@ -111,27 +140,40 @@ export async function enqueueDurableGeneration(
     ? await prisma.session.findFirst({ where: { id: body.sessionId, userId: user.id } })
     : null;
   if (body.sessionId && !session) throw Object.assign(new Error('session not found'), { statusCode: 404, code: 'SESSION_NOT_FOUND' });
+  // 参谋团对话只走运营方案的入口；反过来运营方案的入口也只能写它自己那份开通的对话。
+  if ((session?.opsGrantId ?? null) !== (ops?.grantId ?? null) || (ops && !session)) {
+    throw Object.assign(new Error('session not found'), { statusCode: 404, code: 'SESSION_NOT_FOUND' });
+  }
   const agentKey = session?.agentKey ?? body.agentKey ?? KEY2AGENT[text] ?? 'general';
   const projectId = await resolveProjectId(user.tenantId, body.projectId, session?.projectId);
   const effective = await resolveEffectiveAgent(agentKey);
   if (!effective) throw Object.assign(new Error('agent not found'), { statusCode: 404, code: 'AGENT_NOT_FOUND' });
 
-  await assertPlanActive(user.id);
-  await assertAgentAccess(user.id, { key: effective.key, billing: effective.billing });
+  // 参谋团对话算运营方案自带（每份开通每天限条数，由入口扣），不要求军师套餐、不扣军师 token 额度。
+  const billJunshi = !ops || ops.billJunshi === true;
+  if (ops?.billJunshi) {
+    // B：运营方案入口绕过了套餐禁写闸，这里补上同一道判断。
+    const state = await planGateState(user.id);
+    if (state === 'none') throw Object.assign(new PlanRequiredError(), { statusCode: 403 });
+  }
+  if (billJunshi) {
+    await assertPlanActive(user.id);
+    await assertAgentAccess(user.id, { key: effective.key, billing: effective.billing });
+  }
   // 对话轴恒走 token（2026-08-13 计费改造，见 routes/sessions.ts 里那段完整说明）：
   // meterUnit 不再参与计费判定，钻石只在产出物那条链路上按「技能×规格」结算。
   const ratio = effective.billingRatio || 1;
   const creditCost = 0;
   const reviewIntent = /^帮我做 \d{4}-\d{2}-\d{2} 的执行复盘/.test(text);
   const grace: GraceKind | undefined = reviewIntent ? 'review' : undefined;
-  const reserveTokens = await generationQuotaReserveTokens({
+  const reserveTokens = !billJunshi ? undefined : await generationQuotaReserveTokens({
     forceLive: effective.providerMode === 'openai',
     model: effective.providerMode === 'openai' ? effective.apiModel : null,
   });
   const isDeliverable = !!effective.deliverableKey;
   const onDemand = isDeliverable
     && (effective.skillsConfig as { deliverableMode?: string } | null)?.deliverableMode === 'on-demand';
-  const studioSkillOn = !forcedStage && studioBridgeEnabled() && hasStudioDraftSkill(agentKey, effective.skillsConfig);
+  const studioSkillOn = !ops && !forcedStage && studioBridgeEnabled() && hasStudioDraftSkill(agentKey, effective.skillsConfig);
   if (body.studioIntentTicket !== undefined && (!studioSkillOn || !studioSession || typeof body.studioIntentTicket !== 'string')) {
     throw new StudioBridgeError('当前对话的草稿制作暂不可用。');
   }
@@ -164,8 +206,8 @@ export async function enqueueDurableGeneration(
     }
   }
   const writingStudioScript = studioSkillOn && onDemand && studioScriptWritingIntent(text);
-  const requestedOutput = wantsStudio || writingStudioScript ? 'chat' : forcedStage?.requestedOutput ?? resolveRequestedOutput(text);
-  const kind: 'chat' | 'report' = wantsStudio ? 'chat' : forcedStage
+  const requestedOutput = ops || wantsStudio || writingStudioScript ? 'chat' : forcedStage?.requestedOutput ?? resolveRequestedOutput(text);
+  const kind: 'chat' | 'report' = ops || wantsStudio ? 'chat' : forcedStage
     ? 'report'
     : isDeliverable && (!onDemand || requestedOutput === 'report') ? 'report' : 'chat';
   const prefilter = forcedStage || requestedOutput === 'chat'
@@ -214,6 +256,7 @@ export async function enqueueDurableGeneration(
     requestMeta: {
       effectiveVersionId: effective.versionId,
       effectiveVersionNumber: effective.versionNumber,
+      ...(ops ? { ops } : {}),
     },
   });
   if (classificationRequired && created.job.classificationStatus === 'pending') {

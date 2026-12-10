@@ -52,7 +52,7 @@ export async function searchRoutes(app: FastifyInstance) {
 
     // 2) 会话：本人会话 title 命中，按更新时间倒序取 5 条。snippet = 最近一条消息预览，缺则用标题。
     const sessions = await prisma.session.findMany({
-      where: { tenantId: user.tenantId, userId: user.id, title: { contains: q, mode: 'insensitive' } },
+      where: { tenantId: user.tenantId, userId: user.id, opsGrantId: null, title: { contains: q, mode: 'insensitive' } },
       orderBy: { updatedAt: 'desc' },
       take: PER_KIND,
       include: { messages: { orderBy: { createdAt: 'desc' }, take: 1 } },

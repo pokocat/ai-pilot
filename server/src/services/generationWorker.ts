@@ -1,3 +1,5 @@
+import { finishOpsReply, opsSystemBlock, runOpsAutoAction } from './opsChat.js';
+import type { OpsTurn } from './generationRequest.js';
 import { prepareStudioDraft, type StudioGeneration } from './studioDraft.js';
 import { randomUUID } from 'node:crypto';
 import { GenerationKind, Prisma, type GenerationJob } from '@prisma/client';
@@ -68,6 +70,8 @@ type RequestData = {
   chapterGapHours?: number | null;
   studio?: StudioGeneration;
   studioPlan?: import('./studioAiRecall.js').StudioDraftPlan;
+  /** 运营方案参谋团的一轮（建单时冻结，见 generationRequest.ts 的 OpsTurn）。 */
+  ops?: OpsTurn;
 };
 
 type FrozenContext = {
@@ -140,12 +144,13 @@ async function loadOrBuildContext(job: GenerationJob): Promise<FrozenContext> {
     userMessageId: job.userMessageId,
     text: request.text,
   });
-  const { intent, persist } = resolveMode(request.text, session.mode);
+  const { intent, persist } = request.ops ? { intent: { mode: 'ops' } as unknown as ReturnType<typeof resolveMode>['intent'], persist: undefined } : resolveMode(request.text, session.mode);
   if (persist !== undefined) await prisma.session.update({ where: { id: session.id }, data: { mode: persist } });
   if (intent.mode === 'review' && intent.reviewLayer) {
     await recordReview({ tenantId: job.tenantId, userId: job.userId, layer: intent.reviewLayer });
   }
-  if (job.agentKey === 'general' && intent.mode === 'strategy' && !isBriefInterviewRequest(request.text)) {
+  // 参谋团对话不推进军师诊断轮次，也不用军师的模式导引（下面换成参谋的身份与材料）。
+  if (!request.ops && job.agentKey === 'general' && intent.mode === 'strategy' && !isBriefInterviewRequest(request.text)) {
     await bumpDiagRound({ tenantId: job.tenantId, userId: job.userId, sessionId: job.sessionId });
   }
 
@@ -187,6 +192,7 @@ async function loadOrBuildContext(job: GenerationJob): Promise<FrozenContext> {
   const routing = generationSummary(job);
   const currentStage = routing.delivery?.stages.find((stage) => stage.key === routing.delivery?.currentStageKey);
   if (routing.delivery && currentStage) built.ctx.deliveryLine = stageInstruction(currentStage, routing.delivery.stages);
+  if (request.ops) built.ctx.modeLine = await opsSystemBlock({ id: job.userId, tenantId: job.tenantId }, request.ops);
   built.ctx.contextTrace = {
     ...(built.ctx.contextTrace ?? { recallIntent: false, history: { recentMessages: 0, carryoverMessages: 0, totalChars: 0 }, memories: [] }),
     continuity: {
@@ -666,6 +672,9 @@ async function processJob(job: GenerationJob): Promise<void> {
       ...(thoughtSummary ? { thoughtSummary } : {}),
       truncated: true,
     };
+    // 参谋团：去掉回答末尾的协议块，挂上参谋、交接、接话、动作（docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2.4）。
+    const opsTurn = requestOf(job).ops;
+    if (opsTurn) finalReply = await finishOpsReply({ id: job.userId, tenantId: job.tenantId }, opsTurn, finalReply);
     // provider done 的 text 是去重、清理推荐块后的权威正文；快照最终以它替换，不拼接。
     accumulated = finalReply.text || accumulated;
     const measured = conservativeUsage(providerUsage, frozen.ctx, accumulated, providerInvoked);
@@ -702,6 +711,11 @@ async function processJob(job: GenerationJob): Promise<void> {
       effectKeys: cancelled ? [] : postEffectKeys(job),
     });
     if (!cancelled) void runPostEffects(job, frozen, finalReply);
+    // 权限是「直接做」的动作：正文和收尾都落库之后再做，免得后面的落库把动作状态盖回去。
+    if (opsTurn && !cancelled && finalReply.ops?.action?.mode === 'auto') {
+      void runOpsAutoAction({ id: job.userId, tenantId: job.tenantId }, opsTurn, resultMessageId)
+        .catch((e) => console.warn('[ops-chat] 动作执行失败', (e as Error).message));
+    }
   } catch (error) {
     if (error instanceof GenerationLeaseLostError) return;
     const frozen = frozenContext ?? (job.contextJson && typeof job.contextJson === 'object'

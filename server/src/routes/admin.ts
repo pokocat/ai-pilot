@@ -1,5 +1,6 @@
 // 运营后台 API（《投产开发指导》§7）：概览看板 / 每日献策 / 智能体（提示词+记忆）/ 问卷 / 套餐。
 // 鉴权：本插件内所有 /admin/* 路由统一走 requireAdmin 前置校验（共享密钥 ADMIN_TOKEN 或 role=admin 账号）。
+import { opsChatUsage } from '../services/opsChat.js';
 import type { FastifyInstance } from 'fastify';
 import {
   PRODUCT, isProductCode, productCodes, productLedgerSlices,
@@ -353,6 +354,9 @@ function runtimeData(rt?: AgentRuntimeUpdate): Prisma.AgentUpdateInput {
 export async function adminRoutes(app: FastifyInstance) {
   // 鉴权：拦截本插件内全部 /admin/* 路由（adminRoutes 为独立封装上下文，不影响其它路由）。
   app.addHook('preHandler', requireAdmin);
+
+  // 运营方案参谋团对话的模型用量（按开通汇总，供定价；docs/OPS_PLAN_SEGMENT5_CONTRACT.md §10）。
+  app.get<{ Params: { id: string } }>('/admin/ops-plan/grants/:id/chat-usage', async (req) => opsChatUsage(req.params.id));
 
   // —— 知识库视图 + 存量维度体检/重嵌（嵌入来源变更后存量会维度不匹配、向量召回静默失效）——
   app.get('/admin/knowledge', async () => knowledgeView());

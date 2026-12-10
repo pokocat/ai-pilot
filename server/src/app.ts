@@ -1,5 +1,6 @@
 // 应用工厂：构建并注册所有路由的 Fastify 实例（不监听端口）。
 // index.ts 用它来 listen；集成测试用它来 app.inject(...) 免端口直测。
+import { hasActiveOpsGrant } from './services/opsPlanGrant.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { serviceProfile, shouldRegister, shouldRunJunshiWorkers } from './serviceProfile.js';
 import cors from '@fastify/cors';
@@ -16,6 +17,7 @@ import { quickscanRoutes } from './routes/quickscan.js';
 import { journeyRoutes } from './routes/journey.js';
 import { prescriptionRoutes } from './routes/prescriptions.js';
 import { brandKitRoutes } from './routes/brandKit.js';
+import { businessProfileRoutes } from './routes/businessProfile.js';
 import { creativeRoutes } from './routes/creative.js';
 import { bizMetricRoutes } from './routes/bizMetrics.js';
 import { sayingRoutes } from './routes/sayings.js';
@@ -61,6 +63,7 @@ import { attachIdentityUser, identifyRequest } from './services/identityProvisio
 import { isCorsOriginAllowed } from './services/cors.js';
 import { studioWebRoutes } from './routes/studioWeb.js';
 import { s2sRoutes } from './routes/s2s.js';
+import { opsPlanRoutes } from './routes/opsPlan.js';
 import { planGateState, PlanRequiredError } from './services/planGate.js';
 import { PlanExpiredError } from './services/tokenQuota.js';
 import {
@@ -241,8 +244,11 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       'PUT /api/profile',
       'POST /api/quickscan',
     ]);
+    // 运营方案 · 企业资料与建档：填资料是开通前就要能做的事（同 PUT /api/profile），无套餐放行；已过期照常拦。
+    const ALLOW_NONE_PREFIX = ['/api/business-profile'];
     // 注销是法定退出能力，不属于商业写权限；无套餐与已过期账号都必须可用。
-    const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel']);
+    // 运营方案开通前的诸葛对话：给还没开通的人问诊断和方案，不卖也不要求军师套餐，次数由运营开关限（第五段契约 §11）。
+    const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel', 'POST /api/ops-plan/lobby/chat']);
     app.addHook('onRequest', async (req, reply) => {
       if (!WRITE_METHODS.has(req.method)) return;
       if (!req.url.startsWith('/api/')) return;
@@ -267,8 +273,12 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       // 限流、各路由自身的 401/403 全都照常。
       if (path.startsWith('/api/video/') && identity.aud.includes(QUICKREEL_AUDIENCE)) return;
       const state = await planGateState(userId);
+      // 运营方案（声量AI 卖的）和军师套餐分开：只买了运营方案、没有军师套餐（或军师套餐过期）的用户，
+      // 运营方案自己的写接口（回填、选题、参谋团对话……）照常可用。docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2.2。
+      if (state !== 'active' && path.startsWith('/api/ops-plan/') && await hasActiveOpsGrant(userId)) return;
       if (state === 'none') {
         if (ALLOW_NONE_ONLY.has(`${req.method} ${path}`)) return;
+        if (ALLOW_NONE_PREFIX.some((p) => path === p || path.startsWith(`${p}/`))) return;
         notePlanGateBlocked('none');
         const e = new PlanRequiredError();
         return reply.code(403).send({ error: e.message, code: e.code });
@@ -300,6 +310,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   if (allProfile) await app.register(quickscanRoutes, { prefix: '/api' }); // 3 问速诊（WO-06：获客入口 → 初诊卡）
   if (allProfile) await app.register(journeyRoutes, { prefix: '/api' }); // 用户 journey 状态机（WO-07：全 tab「下一步」卡）
   if (allProfile) await app.register(prescriptionRoutes, { prefix: '/api' }); // 处方引擎（WO-12：诊断结论 → 生态工具的结构化桥）
+  if (allProfile) await app.register(businessProfileRoutes, { prefix: '/api' }); // 运营方案 · 企业资料汇总与可跳过建档
   if (allProfile) await app.register(brandKitRoutes, { prefix: '/api' }); // 品牌资产包（WO-13：档案 → 数字人/短剧预填输入）
   if (allProfile) await app.register(creativeRoutes, { prefix: '/api' }); // 海报成品图（canvas_design：产物型技能 kind='artifact'）
   if (shouldRegister('video')) await app.register(videoRoutes, { prefix: '/api' }); // 快出片 BFF：军师鉴权/钻石账/审核 → aidrama clip
@@ -310,6 +321,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   if (allProfile) await app.register(studioRoutes, { prefix: '/api' });
   if (allProfile) await app.register(studioWebRoutes, { prefix: '/api' }); // 声量AI 网页直连（账号中心 Bearer）
   if (allProfile) await app.register(s2sRoutes, { prefix: '/api' }); // 服务间：声量AI 代售套餐开通/对账（机器令牌）
+  if (allProfile) await app.register(opsPlanRoutes, { prefix: '/api' }); // 运营方案第二段：诊断、开通通知、今天/计划页（FeatureFlag ops-plan，缺省关）
   if (allProfile) await app.register(libraryRoutes, { prefix: '/api' });
   if (allProfile) await app.register(casefileRoutes, { prefix: '/api' }); // 战略案卷（执行闭环：军令/回填）
   if (allProfile) await app.register(battleRoutes, { prefix: '/api' }); // V7-04：三势刷新 + 认可判断一键生成军令与报告

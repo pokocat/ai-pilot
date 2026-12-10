@@ -12,6 +12,8 @@ import type {
   UserFactView,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
+import { BIZ_FACT_PREFIX, bizItemDefByFactKey } from '../data/businessProfile.js';
+import { isFeatureEnabled } from './featureFlag.js';
 
 const ACTIVE_HARD = [UserFactStatus.asserted, UserFactStatus.confirmed] as const;
 const ACTIVE_ANY = [UserFactStatus.asserted, UserFactStatus.confirmed, UserFactStatus.pending] as const;
@@ -314,6 +316,8 @@ export async function resolveFactConfirmation(args: {
 }): Promise<FactConfirmationResult | null> {
   const pending = await prisma.userFact.findFirst({ where: { id: args.factId, tenantId: args.tenantId, userId: args.userId } });
   if (!pending || pending.status !== UserFactStatus.pending) return null;
+  // 企业资料（biz.*）的待确认只经 /business-profile 确认，这里当作已处理，不让两处各改一半。
+  if (pending.factKey.startsWith(BIZ_FACT_PREFIX)) return null;
   return prisma.$transaction((tx) => withFactLock(tx, args.userId, pending.factKey, async () => {
     const fresh = await tx.userFact.findUnique({ where: { id: pending.id } });
     if (!fresh || fresh.status !== UserFactStatus.pending) return null;
@@ -358,9 +362,19 @@ export async function resolveFactConfirmation(args: {
   }));
 }
 
+/** 企业资料里用现有列当真值的三项，其 biz.* 记录只是来源日志，永不注入（列值另由档案块注入）。 */
+const BIZ_COLUMN_LOG_KEYS = ['biz.company_name', 'biz.industry', 'biz.top_problem'];
+
 export async function activeUserFactsBlock(userId: string, maxChars = 2_000): Promise<string | null> {
+  // 企业资料（biz.*）注入默认关：运营开 FeatureFlag `biz-profile-context` 后才进上下文，
+  // 关着时与这批数据出现之前逐字一致（契约 docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §2.6）。
+  const withBiz = await isFeatureEnabled('biz-profile-context', false);
   const rows = await prisma.userFact.findMany({
-    where: { userId, status: { in: [...ACTIVE_HARD] } },
+    where: {
+      userId,
+      status: { in: [...ACTIVE_HARD] },
+      NOT: withBiz ? { factKey: { in: BIZ_COLUMN_LOG_KEYS } } : { factKey: { startsWith: BIZ_FACT_PREFIX } },
+    },
     orderBy: [{ status: 'desc' }, { updatedAt: 'desc' }],
     take: 60,
   });
@@ -368,7 +382,8 @@ export async function activeUserFactsBlock(userId: string, maxChars = 2_000): Pr
   const lines: string[] = [];
   let used = 0;
   for (const row of rows) {
-    const line = `- [${row.status === UserFactStatus.confirmed ? '已确认' : '用户已陈述'}] ${row.valueText}`;
+    const label = row.factKey.startsWith(BIZ_FACT_PREFIX) ? bizItemDefByFactKey(row.factKey)?.label : null;
+    const line = `- [${row.status === UserFactStatus.confirmed ? '已确认' : '用户已陈述'}] ${label ? `${label}：` : ''}${row.valueText}`;
     if (lines.length && used + line.length > maxChars) break;
     lines.push(line);
     used += line.length;

@@ -190,6 +190,9 @@ sudo -u junshi bash -lc "cd /opt/junshi/server && node /tmp/abt/run.mjs"
    一条明规则「这是清单不是模板，不许把空字符串交回来」。
 5. **同一份素材上的两处上限方向要一致**。曾经 `loadConversationText` 按「结论在末尾」取尾部 6000 字，
    而 `structured()` 内部 `slice(0, maxChars)` 取头部 1200 字——外层把内层刚保下来的结尾又切掉了。
+6. **运营方案选题在请求里同步生成，上限 150s（nginx 180s）**。2026-12-09 用思考型便宜模型实测一周 7 条连脚本
+   20–190 秒，约五分之一超过 150s 会失败（`docs/OPS_PLAN_REALMODEL_CHECK_2026-12-09.md`）。上线前在预发用**正式模型、
+   关掉思考**重测：`POST /api/ops-plan/grants/:id/topics` 至少 5 次，记下耗时，最慢的要明显低于 150s；做不到就先别开 `ops-plan` 开关。
 
 ---
 

@@ -1239,6 +1239,8 @@ export async function structuredMetered<S extends z.ZodTypeAny>(
      * 假的 model 名去反向关掉它（那样还会覆盖运营在后台配的模型）。
      */
     allowAux?: boolean;
+    /** 随请求发的图片（运营方案截图识别用）；缺省不传 = 纯文本，既有调用零变化。 */
+    images?: { mediaType: string; base64: string }[];
   },
 ): Promise<StructuredOutcome<z.output<S>>> {
   let attempts = 0;
@@ -1261,15 +1263,16 @@ export async function structuredMetered<S extends z.ZodTypeAny>(
     attempts++;
     const mt = o.maxTokens ? { maxTokens: o.maxTokens } : {};
     const allowAux = o.allowAux ?? !o.model;
+    const im = o.images?.length ? { images: o.images } : {};
     const first = coerceJson(schema, await rawText(cfg, lp, o.system, user, {
-      allowAux, ...mt, signal: o.signal, usageMeta: o.usageMeta,
+      allowAux, ...mt, signal: o.signal, usageMeta: o.usageMeta, ...im,
     }));
     if (first.ok) return { data: first.data, attempts, live };
     // 一轮修复：把校验错误回喂，要求只输出合规 JSON。
     const repairSys = `${o.system}\n\n【纠错】上次输出无法通过校验：${first.error}。请只输出严格符合要求的 JSON，不要任何解释或多余文字。`;
     attempts++;
     const second = coerceJson(schema, await rawText(cfg, lp, repairSys, user, {
-      allowAux, ...mt, signal: o.signal, usageMeta: o.usageMeta,
+      allowAux, ...mt, signal: o.signal, usageMeta: o.usageMeta, ...im,
     }));
     return { data: second.ok ? second.data : null, attempts, live };
   } catch (err) {

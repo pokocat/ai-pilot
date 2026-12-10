@@ -1280,6 +1280,8 @@ export interface ChatReply {
    * 「还没写完」呈现并给「继续」入口，不能当失败气泡，也不能丢弃。
    */
   truncated?: boolean;
+  /** 运营方案参谋团对话的一条回答（docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2）；只在参谋团对话里有。 */
+  ops?: OpsReplyMeta;
 }
 export interface ReplyTemplate { t: string; points: string[]; acts: [string, string][]; }
 
@@ -3970,3 +3972,788 @@ export interface ClipTemplateFromProject {
 
 // Unified identity lifecycle metadata (UID tombstones, event cursor, token version)
 // stays internal to the server; public LoginResult/User contracts are unchanged.
+
+// 契约全文：docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md（接口在 server/src/routes/businessProfile.ts）。
+/* ────────────── 运营方案 · 企业资料与建档（第一段） ────────────── */
+
+/** 经营形态（与声量AI 后端 OpsBusinessForm 同一组 key）。 */
+export type BusinessFormKey = 'local_store' | 'factory' | 'wholesale' | 'ecommerce' | 'pro_service' | 'personal_ip';
+
+export type BizProfileSectionKey = 'basic' | 'product' | 'boss' | 'goal';
+
+export type BizProfileItemKey =
+  | 'company_name' | 'industry' | 'business_forms' | 'location' | 'scale' | 'operating_years'
+  | 'main_offer' | 'price_range' | 'selling_points' | 'customer_type' | 'acquisition_channels' | 'close_method' | 'sales_cycle'
+  | 'presenter' | 'persona' | 'catchphrase' | 'on_camera_style' | 'reply_tone' | 'taboos'
+  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time' | 'publish_channels';
+
+export type BizProfileItemStatus = 'confirmed' | 'pending';
+
+export type BizProfileSourceKind = 'user' | 'chat' | 'document' | 'synced' | 'brand_kit' | 'casefile';
+
+export interface BizProfileSource {
+  kind: BizProfileSourceKind;
+  /** kind=user：替换了更早的值（画板「你改的」）。 */
+  edited?: boolean;
+  /** kind=user：建档时答的（画板「你填的 · 诊断时」）。 */
+  via?: 'onboarding' | null;
+  /** kind=chat */
+  sessionId?: string | null;
+  agentKey?: string | null;
+  agentName?: string | null;
+  /** kind=document */
+  documentId?: string | null;
+  documentName?: string | null;
+  /** 记下 / 填写 / 同步的时间；取不到为 null。 */
+  at: string | null;
+}
+
+export interface BizProfileItem {
+  key: BizProfileItemKey;
+  label: string;                 // 画板叫法，如「所在地和服务范围」
+  section: BizProfileSectionKey;
+  required: boolean;
+  /** 显示文字；老用户确认列表里没值的项为 null。 */
+  value: string | null;
+  /** business_forms：经营形态 key；industry：[行业 key]；acquisition_channels：叫法数组。其余不给。 */
+  values?: string[];
+  status: BizProfileItemStatus;
+  source: BizProfileSource;
+  updatedAt: string | null;
+  /** 当前显示的那条记录，确认 / 删除时原样带回，用来发现并发改动。 */
+  ref: string;
+  /** 显示的是待确认新值时，原来的已确认值。 */
+  replaces?: { value: string; updatedAt: string | null } | null;
+}
+
+export interface BizProfileSection {
+  key: BizProfileSectionKey;
+  title: string;                 // 基本信息 / 产品与客户 / 老板与出镜 / 目标与约束
+  items: BizProfileItem[];       // 只含有值的项，按 §2.1 顺序
+  pendingCount: number;
+}
+
+export interface BizProfileMissingItem {
+  key: BizProfileItemKey;
+  label: string;
+  section: BizProfileSectionKey;
+  placeholder: string;           // 「例如：麦香烘焙」
+}
+
+export type BizLibraryFileState = 'new' | 'organizing' | 'pending' | 'done' | 'failed';
+
+export interface BizLibraryFile {
+  id: string;                    // KnowledgeItem.id
+  fileName: string;
+  ext: string;                   // 'PDF' | 'DOC' | 'XLS' | 'JPG' …，按文件名 / fileType 归一成大写
+  category: string;              // bizCategories key；未整理为 'unknown'
+  categoryLabel: string;
+  state: BizLibraryFileState;
+  /** 画板「提取 N 条」。口径待定（§8 第 9 条），定之前恒为 null。 */
+  extractedCount: number | null;
+  batchId: string | null;
+  error?: string | null;         // state=failed
+  createdAt: string;
+}
+
+export interface BizLibraryView {
+  steps: { new: number; organizing: number; pending: number; done: number };
+  categories: { key: string; label: string; count: number }[];  // 固定 8 类
+  files: BizLibraryFile[];
+  quota: { usedDocs: number; freeDocs: number; usedBytes: number; freeBytes: number };
+  pendingCount: number;          // = steps.pending
+}
+
+export interface BizMemoEntry {
+  id: string;                    // Memory.id；战略档案带出的为 sp-mc / sp-pos / sp-track / sp-stage
+  text: string;
+  status: BizProfileItemStatus;
+  source: BizProfileSource;
+}
+
+export interface BizMemoGroup {
+  category: MemoryCategoryKey;
+  fill: MemoryFillLevel;         // 直接取 buildMemoryLibrary
+  entries: BizMemoEntry[];
+}
+
+export interface BizMemoView {
+  total: number;
+  groups: BizMemoGroup[];        // 固定 6 组、固定顺序
+  updatedAt: string | null;
+  pendingCount: number;
+}
+
+export interface BusinessProfileView {
+  companyName: string | null;    // 页头；没填为 null，前端显示「企业名称未填写」
+  sections: BizProfileSection[]; // 固定 4 块
+  missing: BizProfileMissingItem[];
+  library: BizLibraryView;
+  memo: BizMemoView;
+  /** 六块的待确认数之和（页头「N 项待确认」）。 */
+  pendingTotal: number;
+  /** 能否生成诊断（经营形态和行业都有已确认值）。 */
+  canDiagnose: boolean;
+}
+
+/* —— 写 —— */
+
+export interface BizProfileItemWriteRequest {
+  /** 多选项可以传数组（经营形态传 key，客户从哪来传叫法）；也可以传「、」连接的文字。 */
+  value: string | string[];
+  /** 缺省 'user'（直接算已确认）。'chat' = 记成待确认，必须带本人的 sessionId。 */
+  origin?: 'user' | 'chat';
+  sessionId?: string;
+}
+export interface BizProfileItemRefRequest { ref: string; }
+export interface BizMemoEditRequest { text: string; }
+
+/* —— 建档 —— */
+
+export type BizOnboardingQuestionKey = 'biz_type' | 'acquisition' | 'top_problem' | 'weekly_time' | 'channels';
+export type BizOnboardingQuestionState = 'unanswered' | 'answered' | 'skipped';
+export type BizOnboardingStatus = 'not_started' | 'in_progress' | 'completed' | 'skipped';
+
+export interface BizOnboardingAnswers {
+  businessForms: BusinessFormKey[];
+  industry: string | null;       // 行业 key
+  acquisition: string[];         // 选项叫法
+  topProblem: string | null;
+  weeklyTime: string | null;
+  publishChannels: string[];     // 主要在哪些平台发（选项叫法）；没答时运营计划按抖音排
+}
+
+export interface BizOnboardingCatalog {
+  businessForms: { key: BusinessFormKey; label: string }[];          // 6
+  industries: { key: string; label: string }[];                      // 14，label 为画板短名
+  acquisitionByForm: Record<BusinessFormKey, string[]>;
+  topProblemByForm: Record<BusinessFormKey, string[]>;
+  topProblemCommon: string[];                                        // ['不知道拍什么']，选了经营形态才追加
+  weeklyTime: string[];                                              // 3
+  publishChannels: string[];                                         // 发布平台的选项
+}
+
+export interface BizOnboardingView {
+  mode: 'new' | 'returning';
+  status: BizOnboardingStatus;
+  questions: { key: BizOnboardingQuestionKey; state: BizOnboardingQuestionState }[];
+  answers: BizOnboardingAnswers; // 从资料里读出的当前值
+  known: BizProfileItem[] | null;// mode=returning 时的 7 项
+  canDiagnose: boolean;
+  marketTipDismissed: boolean;
+  catalog: BizOnboardingCatalog;
+}
+
+export interface BizOnboardingUpdateRequest {
+  /** 只传要写的题；某个字段传 null / [] 表示清空这一题的答案。 */
+  answers?: Partial<BizOnboardingAnswers>;
+  skip?: BizOnboardingQuestionKey[];
+  unskip?: BizOnboardingQuestionKey[];
+  /** 用户点了「查看诊断结果」/「查看方案」。 */
+  done?: boolean;
+}
+
+export interface BizOnboardingConfirmKnownRequest {
+  /** 只放改过的项。 */
+  edits?: Partial<Record<BizProfileItemKey, string | string[]>>;
+}
+
+export interface BizOnboardingParseTextRequest { text: string; }
+
+export interface BizOnboardingSuggestion {
+  answers: Partial<BizOnboardingAnswers>;
+  /** 没识别出来的题里的项：'business_forms' | 'industry' | 'acquisition' | 'top_problem' | 'weekly_time'。 */
+  missing: Array<'business_forms' | 'industry' | 'acquisition' | 'top_problem' | 'weekly_time'>;
+  /** 上传时的文件名（画板「已读取《企业介绍.pdf》」）。 */
+  fileName?: string | null;
+}
+
+// ── 运营方案第二段：诊断、开通、排任务（docs/OPS_PLAN_SEGMENT2_CONTRACT.md） ──
+
+/** 配比五格，key 与声量AI ops-plan-system-design.md §12.1 一致。 */
+export type OpsContentType = 'persona' | 'knowledge' | 'story' | 'seeding' | 'ad';
+
+/** 网页随诊断 / 排序请求带来的方案目录摘要：只用来排序和写理由，价格与内容不信客户端。 */
+export interface OpsPlanSummary {
+  id: string;
+  name: string;
+  kind: 'official' | 'creator';
+  cycleDays: number | null;
+  businessForms: BusinessFormKey[];
+  /** 行业包 key（含 generic）。 */
+  industries: string[];
+}
+
+export type BizDiagnosisBasisKind = 'evidence' | 'general';
+export interface BizDiagnosisBasis {
+  /** evidence = 至少指到一条真实记录；general = 按行业一般情况。 */
+  kind: BizDiagnosisBasisKind;
+  items: { key: BizProfileItemKey; label: string }[];
+  files: { id: string; fileName: string }[];
+  sessions: { id: string; title: string; agentName: string | null; at: string }[];
+}
+export interface BizDiagnosisFinding { text: string; basis: BizDiagnosisBasis; }
+export type BizDiagnosisCrewRole = 'director' | 'ip' | 'growth' | 'copy';
+export interface OpsPlanRankItem { planId: string; score: number; matchedForm: boolean; matchedIndustry: boolean; }
+export interface BizDiagnosis {
+  id: string;
+  createdAt: string;
+  mainProblem: string;
+  findings: BizDiagnosisFinding[];
+  firstStep: { title: string; detail: string; basis: BizDiagnosisBasis };
+  /** Onboard 1.2 参谋团四位各一句。 */
+  crew: { role: BizDiagnosisCrewRole; text: string }[];
+  /** 「用到的企业资料」，画板顺序，有值的才列。 */
+  usedItems: { key: BizProfileItemKey; label: string; value: string }[];
+  missing: BizProfileMissingItem[];
+  /** 经营形态或行业没填：整份按行业一般情况。 */
+  general: boolean;
+  recommendation: { planId: string; planName: string; reason: string | null } | null;
+  ranking: OpsPlanRankItem[];
+}
+export interface BizDiagnosisRequest { plans?: OpsPlanSummary[]; }
+export interface BizDiagnosisState { diagnosis: BizDiagnosis | null; canRunToday: boolean; }
+export interface OpsPlanRankRequest { plans: OpsPlanSummary[]; }
+export interface OpsPlanRankResult { ranking: OpsPlanRankItem[]; recommendedPlanId: string | null; }
+
+/** 开通时锁定的方案版本快照（= 声量AI OpsPlanContent 去掉价格、介绍、案例）。 */
+export interface OpsPlanVersionSnapshot {
+  name: string;
+  cycleDays: number | null;
+  businessForms: BusinessFormKey[];
+  industries: string[];
+  stages: {
+    name: string;
+    days: number;
+    mix: Record<OpsContentType, number>;
+    adCapPercent: number | null;
+    metrics: { key: string; threshold: number | null }[];
+  }[];
+  rules: { text: string; scope: string; source: string }[];
+}
+/** 声量AI → 军师 POST /api/s2s/ops-plan-openings（声量AI ops-plan-system-design.md §13.3）。 */
+export interface OpsPlanGrantRequest {
+  source: 'studio';
+  /** 防重键之一（source + orderNo）。 */
+  orderNo: string;
+  openingId: string;
+  identityUid: string;
+  planId: string;
+  planKind: 'official' | 'creator';
+  versionId: string;
+  versionNumber: number;
+  planName: string;
+  startsAt: string;
+  expiresAt: string;
+  quota: { contentCount: number; revisionsPerItem: number };
+  settings?: { reminderTime?: string | null; permissions?: Record<string, 'auto' | 'confirm' | 'off'> } | null;
+  /** 实付（分），只留档。 */
+  amount?: number | null;
+  /** 这个版本的完整内容（声量AI OpsPlanContent）；军师只存阶段、规则等，价格、介绍、案例不存。 */
+  content: OpsPlanVersionSnapshot & { priceCents?: number; contentCount?: number; revisionsPerItem?: number; intro?: string; cases?: unknown[] };
+}
+export interface OpsPlanGrantRevokeRequest {
+  source: 'studio';
+  orderNo: string;
+  openingId?: string | null;
+  identityUid?: string | null;
+  reason?: string | null;
+  revokedAt?: string | null;
+}
+/** applied = 已落到用户身上并排好任务。 */
+export type OpsPlanGrantStatus = 'applied' | 'pending' | 'revoked';
+export interface OpsPlanGrantView {
+  grantId: string;
+  source: 'studio';
+  orderNo: string;
+  openingId: string;
+  identityUid: string;
+  planId: string;
+  versionId: string;
+  planVersion: number;
+  planName: string;
+  status: OpsPlanGrantStatus;
+  startAt: string | null;
+  endAt: string | null;
+  contentCount: number;
+  scheduledCount: number;
+  createdAt: string;
+  appliedAt: string | null;
+  revokedAt: string | null;
+  /** 只在开通接口的返回里：这次是重放。 */
+  replay?: boolean;
+}
+
+export interface OpsPlanGrantSummary {
+  id: string;
+  planId: string;
+  planVersion: number;
+  planName: string;
+  status: 'active' | 'revoked';
+  startDate: string;
+  endDate: string;
+  contentCount: number;
+  revisionsPerItem: number;
+}
+/** 任务状态，由声量AI 制作回执推动（声量AI ops-plan-system-design.md §14.4）。 */
+export type OpsTaskStatus = 'scheduled' | 'making' | 'review' | 'approved' | 'published' | 'returned' | 'failed';
+/** 易谋写的脚本：按镜头。shoot = 这一镜要老板自己拍。 */
+export interface OpsTaskScript { shots: { visual: string; line: string; seconds: number; shoot: boolean }[]; }
+/** 一条内容的回填数据（比例按百分数，0–100）。 */
+export interface OpsPostMetrics {
+  plays?: number;
+  completionRate?: number;
+  /** 点赞、评论、转发合计（次）。 */
+  interactions?: number;
+  localShare?: number;
+  followersGained?: number;
+  engagementRate?: number;
+  profileVisits?: number;
+  /** 这条内容带来的第一步线索（叫法按经营形态：咨询 / 询盘 / 进店 / 留资）。 */
+  leads?: number;
+  /** 第三段的写法，写入时照收并存成 leads；读出不再给。 */
+  consults?: number;
+}
+export interface OpsPlanTask {
+  id: string;
+  date: string;
+  contentType: OpsContentType;
+  contentLabel: string;
+  stageIndex: number;
+  stageName: string;
+  done: boolean;
+  // —— 第三段（docs/OPS_PLAN_SEGMENT3_CONTRACT.md §1） ——
+  /** 第 1 周 = 开始日所在的自然周。 */
+  week: number;
+  /** pending = 待出选题。 */
+  topicState: 'pending' | 'ready';
+  title: string | null;
+  /** 排期原因。 */
+  why: string | null;
+  /** 内容要点。 */
+  points: string[];
+  basis: BizDiagnosisBasis | null;
+  /** 出选题时企业资料还缺的必填项叫法。 */
+  missing: string[];
+  material: 'shoot' | 'ai';
+  materialLabel: string;
+  shootHint: string | null;
+  /** 声量AI 登记任务用：要不要用户拍（= material === 'shoot'）。 */
+  needsMaterial: boolean;
+  /** 素材一栏：要拍的写拍什么，不用拍的照画板写 Agent 用什么做。 */
+  materialHint: string | null;
+  script: OpsTaskScript | null;
+  /** 「30 秒竖屏视频」。 */
+  format: string;
+  form: string;
+  durationSec: number;
+  /** 计划发布时间（北京时间）：任务日期 + 当天几点，默认 19:00，可用 PUT …/tasks/:taskId/publish-time 在当天内改。 */
+  publishAt: string;
+  /** 话题（不带 #），和选题一起出；还没出选题或早先出的选题没有时为 null。 */
+  topics: string[] | null;
+  /** 发布平台（中文名）：已发布的是回执里实际发到的；没发布的归军师从企业资料排，企业资料这一期没有这一项，为 null（「发布账号」上线再接）。 */
+  channels: string[] | null;
+  status: OpsTaskStatus;
+  /** 显示用：需要拍、还没开始制作时是「待上传素材」，其余同 statusLabels。 */
+  statusLabel: string;
+  statusAt: string | null;
+  advisor: 'lead' | 'director';
+  swap: { deadline: string; postponeTo: string; pullForward: { taskId: string; title: string | null } } | null;
+  metrics: OpsPostMetrics | null;
+  adjustedBy: { reviewWeek: number; title: string } | null;
+  /** 声量AI 最近一次制作回执带来的。 */
+  /**
+   * reason：最近一次回执带的。plan_adjusted = 计划调整后放回待确认；revision_failed = 修改没做成、仍是上一版待确认
+   * （不是新成片，前端不提醒「有内容待确认」，可写「这次修改没做成，仍是上一版」）；其余为 null。
+   */
+  production: { workId: string | null; revisionsLeft: number | null; channels: string[] | null; reason: 'plan_adjusted' | 'revision_failed' | null } | null;
+}
+export interface OpsPlanStageView {
+  index: number;
+  name: string;
+  startDate: string;
+  endDate: string;
+  mix: Record<OpsContentType, number>;
+  adCapPercent: number | null;
+  metrics: { key: string; threshold: number | null }[];
+  taskCount: number;
+}
+export interface OpsPlanTodayView {
+  grant: OpsPlanGrantSummary;
+  today: string;
+  /** 第几天，从 1 起；开始前为 0。 */
+  dayIndex: number;
+  stage: OpsPlanStageView | null;
+  nextStage: OpsPlanStageView | null;
+  todayTasks: OpsPlanTask[];
+  /** 今天所在的周一到周日。 */
+  week: { date: string; tasks: OpsPlanTask[] }[];
+  doneCount: number;
+  missing: BizProfileMissingItem[];
+  needsBusiness: boolean;
+  contentTypes: { key: OpsContentType; label: string }[];
+  statusLabels: Record<OpsTaskStatus, string>;
+  /** 第五段：诊断接口有没有结果（不看有没有案卷）。 */
+  diagnosed: boolean;
+  /** 第五段：左侧对话要不要卖「开通军师」；有生效中的运营方案时为 false。 */
+  sellJunshiPlan: boolean;
+}
+/** GET /ops-plan/current 没有生效中的开通时。 */
+export interface OpsPlanCurrentNone { grant: null; diagnosed: boolean; sellJunshiPlan: true; }
+export interface OpsPlanWeekSummary {
+  week: number;
+  startDate: string;
+  endDate: string;
+  stageIndex: number;
+  taskCount: number;
+  published: number;
+  topicPending: number;
+  reviewed: boolean;
+}
+export interface OpsPlanScheduleView {
+  grant: OpsPlanGrantSummary;
+  today: string;
+  stages: (OpsPlanStageView & { tasks: OpsPlanTask[] })[];
+  weeks: OpsPlanWeekSummary[];
+  contentTypes: { key: OpsContentType; label: string }[];
+  statusLabels: Record<OpsTaskStatus, string>;
+}
+
+// —— 第三段：选题、周复盘、制作回执 ——
+
+export interface OpsPlanTopicsRequest { week?: number; }
+export interface OpsPlanTopicsResult { week: number; generated: number; pending: number; tasks: OpsPlanTask[]; }
+
+export interface OpsWeekBackfillRequest {
+  /** 周末的粉丝总数。 */
+  followers?: number | null;
+  posts: ({ taskId: string } & OpsPostMetrics)[];
+}
+export type OpsTargetState = 'met' | 'unmet' | 'nodata';
+export interface OpsWeekAdjustment {
+  id: string;
+  contentType: OpsContentType;
+  title: string;
+  desc: string;
+  taskIds: string[];
+  applied: boolean;
+}
+export interface OpsWeekReviewView {
+  week: number;
+  startDate: string;
+  endDate: string;
+  stageIndex: number;
+  stageName: string;
+  summary: {
+    planned: number; published: number; plays: number;
+    completionRate: number | null; localShare: number | null; engagementRate: number | null;
+    followersGained: number; followers: number | null;
+    leads: number; consults: number; deals: number;
+  };
+  targets: { key: string; label: string; value: number | null; threshold: number | null; state: OpsTargetState }[];
+  metCount: number;
+  posts: { taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null; status: OpsTaskStatus; metrics: OpsPostMetrics | null }[];
+  /** 没生成过为 null。 */
+  judgments: { kind: 'effective' | 'improve' | 'hold'; text: string }[] | null;
+  adjustments: OpsWeekAdjustment[] | null;
+  /** reopened = 这条已做好、还没发布，改了选题后放回待确认（第三段契约 §6）。 */
+  applied: { adjustmentId: string; taskId: string; before: { title: string | null }; after: { title: string | null }; at: string; reopened: boolean }[];
+  /** 通知声量AI 放回待确认的记录（这一次复盘调整的是下一周）。pending = 还没发出去（失败会重试）。 */
+  reopen: { requestId: string; taskIds: string[]; status: 'pending' | 'sent' | 'failed' }[];
+  generatedAt: string | null;
+  canGenerate: boolean;
+  /** 第四段：已发布但没有任何回填的内容（复盘不拦，照实写缺哪几条）。 */
+  missing: { taskId: string; title: string | null; date: string }[];
+  missingFollowers: boolean;
+  /** 线索三步的叫法（按经营形态）。 */
+  funnelLabels: [string, string, string];
+}
+export interface OpsWeekApplyRequest { adjustmentIds: string[]; }
+
+/* —— 运营方案第四段：回填、截图识别、数据页（docs/OPS_PLAN_SEGMENT4_CONTRACT.md） —— */
+
+export type OpsPlatform = 'douyin' | 'shipinhao' | 'xiaohongshu' | 'kuaishou' | 'other';
+export type OpsMetricSourceKind = 'manual' | 'screenshot';
+export type OpsPostMetricKey = 'plays' | 'completionRate' | 'interactions' | 'engagementRate' | 'localShare' | 'followersGained' | 'profileVisits' | 'leads';
+
+export interface OpsTaskMetricsWrite {
+  platform: OpsPlatform;
+  metrics: OpsPostMetrics;
+  recognitionId?: string | null;
+}
+export interface OpsTaskMetricsView {
+  taskId: string;
+  fields: { key: OpsPostMetricKey; label: string; unit: string }[];
+  platforms: {
+    platform: OpsPlatform; label: string;
+    current: OpsPostMetrics;
+    source: OpsMetricSourceKind;
+    at: string;
+    history: { metrics: OpsPostMetrics; source: OpsMetricSourceKind; at: string }[];
+  }[];
+  total: OpsPostMetrics | null;
+}
+export interface OpsMetricRecognition {
+  recognitionId: string;
+  platform: OpsPlatform | null;
+  period: string | null;
+  fields: { key: OpsPostMetricKey | 'followers'; label: string; value: number | null }[];
+  readCount: number;
+}
+export type OpsDataSourceState = { kind: OpsMetricSourceKind | 'mixed' | 'none'; at: string | null };
+export interface OpsBenchRow {
+  key: string; label: string; unit: string;
+  you: number | null;
+  /** null = 暂无对比。 */
+  median: number | null;
+  gap: number | null;
+  basis: 'peers' | 'industry_benchmark' | null;
+  basisText: string;
+}
+export interface OpsDataView {
+  range: 'week' | 'stage' | 'all';
+  rangeLabel: string;
+  startDate: string;
+  endDate: string;
+  companyLine: string | null;
+  verdict: { text: string; week: number } | null;
+  nextBackfillDate: string;
+  kpis: {
+    key: string; label: string; value: number | null; unit: string;
+    sub: string | null;
+    state: OpsTargetState | null;
+    trend: (number | null)[];
+    source: OpsDataSourceState;
+  }[];
+  posts: {
+    taskId: string; date: string; contentType: OpsContentType; contentLabel: string; title: string | null;
+    metrics: OpsPostMetrics | null; platforms: OpsPlatform[];
+    source: OpsDataSourceState;
+    /** 画板 4.3「诸葛的点评」：只在这条有回填、且点评是按当前数字写的时候有；数字改了就过期（null，commentPending=true）。 */
+    comment: OpsPostComment | null;
+    /** 有回填、还没有按当前数字写的点评：前端可调 POST …/comments 生成。 */
+    commentPending: boolean;
+  }[];
+  funnel: {
+    labels: [string, string, string];
+    form: string | null;
+    /** source：week = 按周回填（MFill）填的，以它为准；daily = 按「今天」页每天填的合计；null = 都没有。 */
+    /** source=posts：这周没按周填、也没每天填，第一步线索用按条回填的合计。 */
+    weeks: { week: number; label: string; leads: number | null; consults: number | null; deals: number | null; filledDays: number; source: 'week' | 'daily' | 'posts' | null; at: string | null }[];
+  };
+  /** 经营数据（画板 4.3）：叫法按经营形态，每项带已确认 / 待确认。 */
+  business: OpsBizRow[];
+  bench: OpsBenchRow[];
+  /** busy = 有表格在「AI 整理中」（画板「《11 月流水.xlsx》AI 整理中」，挂在财务经营上），file 是文件名。 */
+  sources: { key: string; label: string; covers: string; state: 'has' | 'none' | 'busy'; at: string | null; file: string | null }[];
+}
+
+/** 每条内容的点评：模型只写话，里面的数字都来自这条的回填和阶段达标线。 */
+export interface OpsPostComment { text: string; by: string; at: string }
+/** POST /api/ops-plan/grants/:id/comments 的结果。skipped.reason：no_metrics 没回填 / fresh 已是最新 / unchecked 写出了回填里没有的数字，丢掉不出。 */
+export interface OpsCommentsResult {
+  comments: { taskId: string; comment: OpsPostComment }[];
+  skipped: { taskId: string; reason: 'no_metrics' | 'fresh' | 'unchecked' }[];
+}
+
+/** 经营数据一项（第四段补）。 */
+export interface OpsBizRow {
+  key: string;
+  label: string;          // 按经营形态：营业额 / 出货额 / 销售额…
+  unit: string;
+  periodLabel: string | null; // 「11 月」「第 3 周」；null = 当前值
+  value: number | null;
+  status: 'confirmed' | 'pending' | null; // pending = 参谋从对话 / 文件里记下的，等用户确认
+  source: { kind: 'manual' | 'screenshot' | 'chat' | 'document' | 'none'; ref: string | null; at: string | null };
+  ref: string | null;     // 确认时带回，防止确认到已被改过的值
+}
+/** 经营数据表格导入（xlsx / csv）。POST /api/ops-plan/biz/imports（multipart file）、GET …/imports、GET …/imports/:id。 */
+export interface OpsBizImportView {
+  id: string;
+  fileName: string;
+  status: 'processing' | 'done' | 'failed';   // processing =「AI 整理中」
+  /** 读出来、已记成待确认的项；cell 是在表里的位置，如「Sheet1!C5」「Sheet1!B2:B31」（一列加起来）。 */
+  read: { key: string; label: string; unit: string; value: number; periodLabel: string | null; cell: string }[];
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+}
+/** PUT /api/ops-plan/biz/:key。origin=chat 时必须带本人的 sessionId，记成待确认。 */
+export interface OpsBizWrite { value: number; month?: string | null; origin?: 'user' | 'chat'; sessionId?: string }
+
+/** 画板 3.7 MFill：按账号填整周。GET/PUT /api/ops-plan/grants/:id/weeks/:week/fill。 */
+export interface OpsWeekFillView {
+  week: number;
+  startDate: string;
+  endDate: string;
+  formLine: string | null;
+  content: {
+    /** 播放、完播率、互动、粉丝，加方案用到的同城占比 / 主页访问 / 互动率。粉丝是账号粉丝总数。 */
+    fields: { key: string; label: string; unit: string }[];
+    /** 账号整周数，每个平台一份（当前值）。 */
+    platforms: { platform: OpsPlatform; label: string; values: OpsPostMetrics; source: OpsMetricSourceKind; at: string }[];
+    followers: number | null;
+    /** 这一周按条回填加起来的合计；账号整周没填的项按它算。 */
+    fromPosts: OpsPostMetrics | null;
+    /** 这一周的合计（账号整周有的项覆盖按条加起来的，两种粒度不相加）。 */
+    total: OpsPostMetrics | null;
+  };
+  /** 线索三步：value = 这周采用的数（按周填 → 每天填 → 第一步才有的按条回填合计 posts）；daily = 「今天」里每天填的合计（预填用）。 */
+  funnel: { key: 'leads' | 'consults' | 'deals'; label: string; value: number | null; source: 'week' | 'daily' | 'posts' | null; daily: number | null }[];
+  /** 本周营业额（叫法按经营形态），选填。 */
+  revenue: OpsBizRow;
+}
+export interface OpsWeekFillWrite {
+  platform?: OpsPlatform;                    // content 必带；缺省 other
+  content?: Partial<Record<'plays' | 'completionRate' | 'interactions' | 'engagementRate' | 'localShare' | 'followersGained' | 'profileVisits', number>>;
+  followers?: number | null;
+  funnel?: Partial<Record<'leads' | 'consults' | 'deals', number | null>>; // null = 不用按周的数，回到每天合计
+  revenue?: number | null;                   // null 不改
+  recognitionId?: string | null;
+}
+
+/** 声量AI → 军师 POST /api/s2s/ops-plan-receipts（声量AI ops-plan-system-design.md §14.4）。 */
+export interface OpsPlanReceiptRequest {
+  source: 'studio';
+  /** 防重键之一（source + receiptId），声量AI 写成「制作记录 id:序号」。 */
+  receiptId: string;
+  orderNo: string;
+  taskId: string;
+  event: 'production_started' | 'produced' | 'approved' | 'returned' | 'published' | 'production_failed';
+  at: string;
+  workId?: string | null;
+  revisionsLeft?: number | null;
+  /** 只在 published 时带。 */
+  channels?: string[] | null;
+  /** 2026-12-09 加（只加不改）：produced 带 plan_adjusted = 计划调整后把已做好的内容放回待确认。 */
+  reason?: 'plan_adjusted' | null;
+}
+export interface OpsPlanReceiptResult { status: 'recorded'; taskStatus: OpsTaskStatus; stale?: boolean; }
+
+/* —— 运营方案第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） —— */
+export type OpsAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy' | 'strat' | 'ops' | 'poster' | 'promo' | 'brand' | 'model' | 'fund' | 'org';
+/** 参谋团常驻的五位（诸葛和四位参谋）。 */
+export type OpsCoreAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+export interface OpsAdvisorCard { key: OpsAdvisorKey; name: string; role: string; title: string; skills: string; duty: string; tier: 'core' | 'plus'; }
+export interface OpsSpecialistCard {
+  key: OpsAdvisorKey; name: string; title: string; skills: string; duty: string;
+  /** 「战略体检」。 */
+  out: string;
+  /** false = 暂未开放。 */
+  open: boolean;
+  /** 每次积分；没开放为 null。 */
+  points: number | null;
+}
+export interface OpsChatAction {
+  type: 'retopic' | 'apply_week' | 'revise' | 'record_profile' | 'record_biz';
+  label: string;
+  params: Record<string, unknown>;
+  /** running = 正在做（服务端在执行）。 */
+  state: 'pending' | 'running' | 'done' | 'rejected' | 'failed';
+  /** auto = 按权限直接做；confirm = 等你点。 */
+  mode: 'auto' | 'confirm';
+  result: string | null;
+}
+export interface OpsReplyMeta {
+  advisor: OpsAdvisorKey;
+  to: OpsAdvisorKey | null;
+  handoff: { from: 'jun'; to: OpsAdvisorKey; text: string } | null;
+  relay: { advisor: OpsAdvisorKey; text: string }[];
+  quote: string | null;
+  /** 本段恒为 null（契约第 9 节第 4 条）。 */
+  tool: { name: string; input: string; output: string } | null;
+  action: OpsChatAction | null;
+}
+export interface OpsChatMessage {
+  id: string; at: string;
+  mine: boolean;
+  /** 用户 @ 的参谋；null = 发给全部。 */
+  to: OpsAdvisorKey | null;
+  /** 回答的参谋；用户消息为 null。 */
+  advisor: OpsAdvisorKey | null;
+  text: string;
+  handoff: OpsReplyMeta['handoff'];
+  relay: OpsReplyMeta['relay'];
+  quote: string | null;
+  tool: OpsReplyMeta['tool'];
+  action: OpsChatAction | null;
+  asks?: ChatAsk[];
+  truncated?: boolean;
+}
+export interface OpsChatView {
+  sessionId: string;
+  header: { planName: string; stageLine: string | null; diagnosed: boolean; sellJunshiPlan: boolean };
+  advisors: (OpsAdvisorCard & { pending: number })[];
+  specialists: OpsSpecialistCard[];
+  generating: { generationId: string; advisor: OpsAdvisorKey } | null;
+  /** 旧的在前。 */
+  messages: OpsChatMessage[];
+  hasMore: boolean;
+  dailyLeft: number;
+  /** 输入框上方的快捷问题（画板 6.1）：每位最多 2 条，按 advisor 筛选显示；点了就当老板发了这句。 */
+  quickAsks: { advisor: OpsCoreAdvisorKey; text: string }[];
+}
+export interface OpsChatSend {
+  text: string;
+  clientRequestId: string;
+  refs?: MessageRef[];
+  /** 只能是 core 五位；不带 = 发给全部，由诸葛分配。 */
+  to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+}
+export interface OpsChatDecision { decision: 'accept' | 'reject'; result?: string; }
+/** 开通前的诸葛对话（网页左栏，画板 1.1–2.3）：GET/POST /api/ops-plan/lobby/chat。第五段契约 §11。 */
+export type OpsLobbyPage = 'welcome' | 'onboard' | 'diagnose' | 'market' | 'market_skip' | 'plan' | 'checkout';
+export interface OpsLobbyPlanInput {
+  id: string; name: string; kind?: 'official' | 'creator' | null; cycleDays?: number | null;
+  /** 页面上显示的价格（元）；只当对话上下文，诸葛照抄不估。 */
+  priceYuan?: number | null; contentCount?: number | null; intro?: string | null;
+  stages?: { name: string; days: number }[] | null;
+}
+export interface OpsLobbySend {
+  text: string;
+  clientRequestId: string;
+  /** 老板正在看的页面（决定诸葛按什么情况回答）。 */
+  page?: OpsLobbyPage | null;
+  /** 页面上的方案摘要，最多 6 份（多的丢掉，不合法的丢掉不报错）。 */
+  plans?: OpsLobbyPlanInput[];
+}
+export interface OpsLobbyView {
+  /** 还没问过 = null。 */
+  sessionId: string | null;
+  /** 已有生效中的方案：前端改用参谋团对话（这份历史已并进去）。 */
+  grantId: string | null;
+  generating: { generationId: string } | null;
+  /** 旧的在前；回答的 advisor 恒为 'jun'，没有 relay / quote / action。 */
+  messages: OpsChatMessage[];
+  hasMore: boolean;
+  dailyLeft: number;
+}
+export type OpsAdvisorCadence = 'daily' | 'confirm_only' | 'paused';
+export interface OpsTeamView {
+  lead: { stageName: string; day: number; totalDays: number };
+  weekDone: number;
+  pending: number;
+  advisors: {
+    key: OpsAdvisorKey; name: string; role: string;
+    state: '待你处理' | '已完成' | '空闲';
+    doing: string | null;
+    /**
+     * 参谋团进展（画板 3.1 / 3.2 右栏）：think = 正在回你（转圈）、work = 在做、wait = 等你或等前一步、done = 做完了。
+     * label 是一句话状态（写回复中 / 处理中 / 待你确认 / 制作中 / 待上传素材 / 待出选题 / 已排期 / 已完成），text 是在做的事。
+     * 只从真实状态推，推不出为 null。
+     */
+    progress: { kind: 'think' | 'work' | 'wait' | 'done'; label: string; text: string } | null;
+    pending: number;
+    watch: string[];
+    log: { at: string; text: string }[];
+    grants: { key: string; label: string; mode: 'auto' | 'confirm' }[];
+    cadence: OpsAdvisorCadence;
+  }[];
+  /** 今天的协作；最后一项 advisor=null 表示「待你处理」。 */
+  chain: { advisor: OpsAdvisorKey | null; at: string; text: string }[];
+  upcoming: { key: string; at: string; advisor: OpsAdvisorKey; text: string; paused: boolean }[];
+  specialists: OpsSpecialistCard[];
+  dataAdvisors: { key: string; name: string; role: string; duty: string; needs: string }[];
+}
+export interface OpsAdvisorSettingWrite { cadence?: OpsAdvisorCadence; grants?: Record<string, 'auto' | 'confirm'>; }
+export interface OpsUpcomingPauseWrite { key: string; paused: boolean; }

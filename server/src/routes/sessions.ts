@@ -242,7 +242,8 @@ export async function sessionRoutes(app: FastifyInstance) {
   app.get('/sessions', async (req) => {
     const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
     const sessions = await prisma.session.findMany({
-      where: { userId: user.id },
+      // 运营方案参谋团对话（opsGrantId 有值）只在运营方案页里出现，不进现有会话列表。
+      where: { userId: user.id, opsGrantId: null },
       orderBy: { updatedAt: 'desc' },
       include: { messages: { orderBy: { createdAt: 'desc' }, take: 1 }, agent: true, activeGeneration: true },
     });

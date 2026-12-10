@@ -34,6 +34,11 @@ import {
   setSchedulerMetricsEnabled,
 } from './metrics.js';
 import { shouldRunSchedulerJob, type JobOwner } from '../serviceProfile.js';
+import { scanOpsTopics } from './opsTopics.js';
+import { flushOpsOutbox } from './opsOutbox.js';
+import { scanOpsRegistrations } from './opsRegister.js';
+import { scanBizImports } from './opsBizImport.js';
+import { scanOpsSwaps } from './opsTaskEvents.js';
 
 export interface ScheduledJob {
   name: string;
@@ -413,6 +418,15 @@ registerJob({ name: 'review-gap-reminder', intervalMs: 6 * 3600_000, run: async 
 registerJob({ name: 'daily-review-reminder', intervalMs: 30 * 60_000, run: async () => { await scanDailyReviewReminders(); } });
 registerJob({ name: 'prophecy-due-scan', intervalMs: 6 * 3600_000, run: async () => { await scanDueProphecies(); } });
 // 套餐到期提醒：每 2 小时扫一轮（PLAN_EXPIRY_REMIND_HOUR 之前直接短路），按「用户×到期日×档位」幂等。
+// 运营方案第三段（开关 ops-plan 关着时两个任务都直接返回）：自动出选题、没传素材就顺延。
+registerJob({ name: 'ops-plan-topics', intervalMs: 2 * 3600_000, run: async () => { await scanOpsTopics(); } });
+registerJob({ name: 'ops-plan-swap', intervalMs: 30 * 60_000, run: async () => { await scanOpsSwaps(); } });
+// 军师 → 声量AI 的通知（计划调整后放回待确认）；没配 OPS_STUDIO_API_BASE 时只排队不发。
+registerJob({ name: 'ops-plan-outbox', intervalMs: 5 * 60_000, run: async () => { await flushOpsOutbox(); } });
+// 接下来 8 天出好选题的任务登记给声量AI（内容变了才再排，进上面的发件箱发）。出选题、调整、换题时也会顺手排一次。
+registerJob({ name: 'ops-plan-register', intervalMs: 10 * 60_000, run: async () => { await scanOpsRegistrations(); } });
+// 经营数据表格导入：卡在「AI 整理中」超过 5 分钟的接着做（上传后本来就在进程里直接做）。
+registerJob({ name: 'ops-plan-biz-import', intervalMs: 5 * 60_000, run: async () => { await scanBizImports(); } });
 registerJob({ name: 'plan-expiry-reminder', intervalMs: 2 * 3600_000, run: async () => { await scanPlanExpiryReminders(); } });
 registerJob({ name: 'prescription-followup-scan', intervalMs: 6 * 3600_000, run: async () => { await scanPrescriptionFollowup(); } });
 // 数字分身训练是石榴云端异步任务；用户离开小程序后由服务端继续轮询。

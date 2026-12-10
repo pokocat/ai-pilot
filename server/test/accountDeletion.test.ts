@@ -117,6 +117,50 @@ test('独占租户注销先进入 30 天隔离期，公开入口立即撤销，�
   assert.equal(job.externalOwnerId, null);
 });
 
+test('运营方案：到期后删经营数据、导入与识别记录和文件，开通记录保留但断开账号', async () => {
+  const token = await login(uniquePhone(), '运营方案用户');
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: token } });
+  const grant = await prisma.opsPlanGrant.create({
+    data: { source: 'studio', orderNo: `erase-ops-${Date.now()}`, identityUid: `uid-${user.id}`, userId: user.id, tenantId: user.tenantId, status: 'active' },
+  });
+  const own = { tenantId: user.tenantId, userId: user.id, grantId: grant.id };
+  await prisma.opsPostMetric.create({ data: { ...own, platform: 'douyin', metricsJson: { plays: 100 }, source: 'manual' } });
+  await prisma.opsBizMetric.create({
+    data: { tenantId: user.tenantId, userId: user.id, key: 'revenue', period: '', value: 1000, status: 'confirmed', sourceKind: 'manual' },
+  });
+  const imported = await prisma.opsBizImport.create({
+    data: { ...own, fileName: '经营数据.xlsx', fileKey: `opsbiz/${user.tenantId}/erase.xlsx`, fileType: 'xlsx', fileSize: 10 },
+  });
+  const shot = await prisma.opsMetricRecognition.create({ data: { ...own, imageKey: `opsmetric/${user.tenantId}/erase.png`, fieldsJson: [] } });
+  await prisma.opsPlanWeekReview.create({ data: { grantId: grant.id, week: 1, startDate: '2026-12-11', endDate: '2026-12-17' } });
+  await prisma.opsAdvisorSetting.create({ data: { grantId: grant.id, advisorKey: 'zhuge' } });
+  await prisma.opsUpcomingPause.create({ data: { grantId: grant.id, itemKey: 'backfill:1' } });
+
+  const deleted = await api('DELETE', '/api/me', { token });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+  const job = await prisma.dataErasureJob.findUniqueOrThrow({ where: { id: deleted.body.erasureJobId } });
+  const keys = job.objectKeys as string[];
+  assert.ok(keys.includes(imported.fileKey) && keys.includes(shot.imageKey), '导入的表格和识别的截图要进清理清单');
+  assert.equal(await prisma.opsBizMetric.count({ where: { userId: user.id } }), 1, '隔离期内不提前删');
+
+  await prisma.dataErasureJob.update({ where: { id: job.id }, data: { nextAttemptAt: new Date(Date.now() - 1000) } });
+  await prisma.user.update({ where: { id: user.id }, data: { purgeAfter: new Date(Date.now() - 1000) } });
+  assert.equal(await scanDataErasureJobs(), 1);
+
+  assert.equal(await prisma.opsPostMetric.count({ where: { userId: user.id } }), 0);
+  assert.equal(await prisma.opsBizMetric.count({ where: { userId: user.id } }), 0);
+  assert.equal(await prisma.opsBizImport.count({ where: { userId: user.id } }), 0);
+  assert.equal(await prisma.opsMetricRecognition.count({ where: { userId: user.id } }), 0);
+  assert.equal(await prisma.opsPlanWeekReview.count({ where: { grantId: grant.id } }), 0);
+  assert.equal(await prisma.opsAdvisorSetting.count({ where: { grantId: grant.id } }), 0);
+  assert.equal(await prisma.opsUpcomingPause.count({ where: { grantId: grant.id } }), 0);
+  const kept = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grant.id } });
+  assert.equal(kept.orderNo, grant.orderNo, '订单账保留，对账按订单号查得到');
+  assert.equal(kept.userId, null);
+  assert.equal(kept.tenantId, null);
+  assert.equal(kept.casefileId, null);
+});
+
 test('多人租户注销隔离本人、撤销本人公开页，不影响租户共享档案与其他成员', async () => {
   const ownerToken = await login(uniquePhone(), '企业主');
   const owner = await prisma.user.findUniqueOrThrow({ where: { id: ownerToken } });

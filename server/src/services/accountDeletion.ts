@@ -30,6 +30,9 @@ export const ACCOUNT_DELETION_POLICY = {
     'DecisionLog', 'ReviewLog', 'ProphecyLog', 'UserProgress', 'UserDataSource', 'UserModule',
     'ServiceAssignment', 'ActivationEvent', 'CreativeJob', 'CreativeAsset',
     'VideoCreditHold', 'VideoCloneHold', 'VideoStoragePack', 'ReportHtml',
+    // 运营方案（2026-12-10）：每条内容的数据、经营数据、表格导入、截图识别都是这个人的经营数据，到期删；
+    // 导入的表格和识别的截图文件在 eraseAccount 里进清理清单。
+    'OpsPostMetric', 'OpsBizMetric', 'OpsBizImport', 'OpsMetricRecognition',
   ],
   shared: ['Profile', 'GraphEntity', 'GraphRelation'],
   retain: [
@@ -44,6 +47,9 @@ export const ACCOUNT_DELETION_POLICY = {
     // 外部渠道代售订单（声量AI，2026-11-23）：对方的订单账，对账要按订单号查得到，保留行与金额，
     // purge 时只断开与本地账号的关联（见 redactRetained）。identityUid 是跨产品化名标识，对账必需。
     'ExternalPlanGrant',
+    // 声量AI 运营方案的开通（2026-12-10）：同上是对方的订单账，保留行、订单号与金额，purge 时断开本地账号；
+    // 跟着这份开通存的复盘、参谋设置、暂停项是这个人的经营数据与偏好，一并删（见 redactRetained）。
+    'OpsPlanGrant',
   ],
   identity: ['User', 'Tenant'],
 } as const;
@@ -55,6 +61,7 @@ const DELETE_ORDER = [
   'creativeAsset', 'creativeJob', 'studioOpenIntent',
   'generationJob', 'sessionContextSnapshot', 'deliverable', 'memory', 'userFact',
   'session', 'reportDoc', 'knowledgeItem', 'project',
+  'opsPostMetric', 'opsMetricRecognition', 'opsBizImport', 'opsBizMetric',
   'casefileOrder', 'casefileMetric', 'casefile',
   'userJourney', 'prescription', 'brandKit', 'bizMetricWeekly',
   'planEntitlement', 'monthlyCreditGrant', 'tokenQuotaAdjustment', 'skuEntitlement',
@@ -138,6 +145,16 @@ async function redactRetained(tx: Tx, userId: string, tenantId: string, deleteTe
     where: { userId },
     data: { userId: null, ...(deleteTenant ? { tenantId: null } : {}) },
   });
+  const opsGrantIds = (await tx.opsPlanGrant.findMany({ where: { userId }, select: { id: true } })).map((row) => row.id);
+  if (opsGrantIds.length) {
+    await tx.opsPlanWeekReview.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.opsAdvisorSetting.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.opsUpcomingPause.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+  }
+  await tx.opsPlanGrant.updateMany({
+    where: { userId },
+    data: { userId: null, casefileId: null, ...(deleteTenant ? { tenantId: null } : {}) },
+  });
   await tx.auditLog.updateMany({
     where: { userId },
     data: { userId: null, payloadJson: { retainedFor: 'security_audit', subjectHash: hash }, ...(deleteTenant ? { tenantId: null } : {}) },
@@ -166,13 +183,16 @@ export async function eraseAccount(userId: string): Promise<{ ok: true; erasureJ
   const deleteTenant = others === 0;
   const hash = subjectHash(user.id);
 
-  const [knowledge, assets, shares] = await Promise.all([
+  const owned = deleteTenant ? { tenantId: user.tenantId } : { userId: user.id };
+  const [knowledge, assets, shares, opsImports, opsShots] = await Promise.all([
     prisma.knowledgeItem.findMany({
       where: deleteTenant ? { tenantId: user.tenantId } : { userId: user.id },
       select: { fileKey: true, inferenceFileKey: true },
     }),
     prisma.creativeAsset.findMany({ where: deleteTenant ? { tenantId: user.tenantId } : { userId: user.id }, select: { ossKey: true } }),
     prisma.reportHtml.findMany({ where: deleteTenant ? { tenantId: user.tenantId } : { userId: user.id }, select: { id: true } }),
+    prisma.opsBizImport.findMany({ where: owned, select: { fileKey: true } }),
+    prisma.opsMetricRecognition.findMany({ where: owned, select: { imageKey: true } }),
   ]);
   const objectKeys = new Set<string>();
   const avatarKey = publicOssKey(user.avatarUrl);
@@ -182,6 +202,8 @@ export async function eraseAccount(userId: string): Promise<{ ok: true; erasureJ
     if (row.inferenceFileKey) objectKeys.add(row.inferenceFileKey);
   }
   for (const row of assets) objectKeys.add(row.ossKey);
+  for (const row of opsImports) objectKeys.add(row.fileKey);
+  for (const row of opsShots) objectKeys.add(row.imageKey);
   for (const row of shares) for (const key of reportObjectKeys(row.id)) objectKeys.add(key);
   const externalConfigured = !!(process.env.AIDRAMA_CLIP_BASE_URL?.trim() && process.env.AIDRAMA_CLIP_SERVICE_TOKEN?.trim());
   const deletedAt = new Date();

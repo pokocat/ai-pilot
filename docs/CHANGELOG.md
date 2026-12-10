@@ -6,6 +6,126 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案：军师在服务端登记制作记录给声量AI · 影响面：新定时任务 `ops-plan-register`；发件箱多一种 `register`；`casefile_order.opsRegisteredHash`（纯加法，需 `db push`）
+
+- 统筹定：制作记录不再等用户打开页面才登记。今天起 8 天内、出好选题、还没发布的任务，由军师调声量AI `POST /api/s2s/ops-plan/productions`（声量AI 2442d739d，§14.10）登记，周日 21:00 就能开周一的工。每条的写法照抄声量AI 前端 `toRegisterTasks`，两边发同一份内容。
+- 出选题（含退回后重出）、周调整采纳、参谋团换题、改当天发布时间、没传素材顺延之后马上排；定时 10 分钟兜底（进入 8 天窗口、马上排失败的）。声量AI ba2a2556e 起前端登记只补缺，已有记录的改动只认军师这条。改当天发布时间是同步的：返回前当场登记（前端随后重读声量AI），声量AI 失败时时间照改、接口照常 200、发件箱补发。内容指纹变了才再排；发件箱只存任务 id，发时现拼，失败退避、4xx 不重试。第三段契约 §5.3；守卫 `opsPlanSegment3.test.ts`「登记制作记录」。
+- 声量AI 的 400 `OPS_PLAN_TASK_INVALID` 整批拒：发前按它的规则先筛（标题照 Java `strip` 连控制字符一起去）；仍被拒就拆成单条重排，坏的那条单独失败、记错误日志，其余照常登记。错误码读 `error.code`（联调发现原来读顶层 `code` 永远为空、不拆）。
+- 发前就被筛掉的记 `skipped:<指纹>`：同一份内容只打一次错误日志，不再每轮扫描都打，内容变了再查。
+- 指纹只在登记成功后记：已在发件箱的不重复排，失败的下一轮定时再排，被永久拒绝的记 `rejected:<指纹>` 不反复发（联调发现原来排队就记，整批失败后好的那条要等内容再变才重排）。
+- 上线前要配好 `OPS_STUDIO_API_BASE` / `OPS_STUDIO_S2S_TOKEN`（同计划调整那把），否则只排队不发。
+
+### 2026-12-09 · 运营方案三边联调的两处修正：<ask> 标签追问；选题看老板在对话里说过的 · 影响面：参谋团对话和开通前的诸葛对话的追问解析；出选题给模型的材料多一段
+
+- 联调（deepseek-v4.1-flash）里模型学着 `<ops>` 把追问写成 `<ask>{"q":…,"options":[…]}</ask>`，原样进了正文、asks 为空。参谋团和开通前对话改用 `opsAsks`：```ask 照旧，`<ask>` 标签（单个对象、数组或 `{asks}`）一并解析，标签（含没写完的尾巴）一律从正文去掉；提示词写明用 ```ask。原军师对话的 `extractAsks` 不变。
+- 老板只在开通前对话里说过做美甲、资料行业是「美业」，第 1 周干货写成了美发。出选题的材料加【老板在对话里说过的】（这份开通对话里老板最近 10 条，含开通前并进来的），提示词要求先看资料再看对话，只有大类时停在大类、不自己挑细分。
+- 制作回执 `produced` 多一个 `reason:'revision_failed'`（声量AI 13ac4b284 加）：修改没做成、回到上一版待确认。原来 `reason` 只认 `plan_adjusted`，这种回执会 400；现在照收、状态改回 `review`，`production.reason` 记下，前端据此不提醒「有内容待确认」。军师对 `produced` 本来不发提醒。第三段契约 §5.1 / §5.2。
+- 第 2 周第一次只出 1/7、第二次 7/7：已知，靠定时补，150 秒问题已进 `docs/RELEASE_SOP.md` §5 第 6 条。
+- 守卫 `test/opsPlanSegment5.test.ts`。选题的改动没再跑真实模型，联调时复测。
+
+### 2026-12-09 · 运营方案：前端对画板要的字段（话题、发布平台、参谋团进展、快捷问题）；按条回填的咨询数进合计 · 影响面：`OpsPlanTask.topics/channels`、`OpsTeamView.advisors[].progress`、`OpsChatView.quickAsks`、SETTINGS 可带 `settings.channels`、线索来源多一种 `posts`；出选题提示词多要 topics
+
+- 3.3 话题：选题和话题同一次模型调用出（`server/prompts/ops-plan-topics.md` 加 topics：2–4 个、不带 #、不编店名品牌），存进选题，去 #、去重、每个 ≤15 字、最多 5 个；早先出的选题为 null。
+- 3.3「计划发布到」、3.2「提醒你发布到抖音和视频号」：已发布的用回执里实际发到的。没发布的，统筹定归军师从企业资料读，声量AI 设置通知不带平台（`settings.channels` 只为兼容保留）。企业资料这一期没有发布平台这一项，所以为 null、前端不显示，等画板 2.3「发布账号」上线再接（分册 §13）。
+- 3.1 / 3.2 参谋团进展：`progress {kind, label, text}`，只从真实状态推（正在回你、动作执行中、待你确认、易谋的制作中 / 待上传素材 / 待出选题、诸葛本周排期、本周做完的最后一件），推不出为 null；鸣璋的人设状态等「选择人设」上线。
+- 6.1 快捷问题：按当前计划拼，每位最多 2 条，只用计划里真有的标题和阶段、不带数字，画板上的美甲示例不照抄。
+- 3.2「需要你填写咨询数」用第四段按条回填（`metrics.leads`）。核对时发现原来按条的咨询数不进合计：现在这周没按周填、也没每天填时，第一步线索用各条合计（`source:'posts'`），复盘、数据页、周回填预填、对比同一口径；三种不相加。周复盘给模型的数字里，没填的步骤逐项写进数据缺口，咨询只来自各条合计时另注一句（原来三步全没填才写一句）。
+- 契约：第三段 §1、第四段周回填与数据页、第五段 §2 / §3 / §3.1；守卫 `test/opsPlanSegment4.test.ts`、`test/opsPlanSegment5.test.ts`。
+
+### 2026-12-09 · 运营方案：开通前的诸葛对话；选题耗时进上线核查 · 影响面：新接口 `GET/POST /api/ops-plan/lobby/chat`；套餐禁写闸放行 `POST /api/ops-plan/lobby/chat`；开通落地时把开通前的对话并进参谋团对话；`docs/RELEASE_SOP.md` §5 第 6 条
+
+- 统筹定：网页开通前左栏（画板 1.1–2.3）照画板做诸葛引导。固定话术和按钮归前端；军师出老板自由提问的接口：只有诸葛，带企业资料、诊断、当前页面和页面上的方案做上下文，流式，同参谋团对话一套 SSE。未开通用户每天限条数（`ops-plan` 开关 `payload.lobbyDailyMessages`，缺省 20），不要求军师套餐、不扣 token 额度、不卖军师套餐。提示词 `server/prompts/ops-lobby.md`：不编数字和案例，价格照抄页面上的方案。
+- 存储：会话 `opsGrantId = lobby:<userId>`，不进现有会话列表；开通落地（通知或领取）同一事务改挂这份开通，开通后参谋团对话前面就是这段问答（画板 3.1）。开关关着两个接口 404，原军师对话不变。第五段契约 §11；守卫 `test/opsPlanSegment5.test.ts`。
+- 真实模型核对的遗留：选题超过 150 秒会失败，记进 `docs/RELEASE_SOP.md` §5 第 6 条，上线前用正式模型、关思考重测。
+
+### 2026-12-09 · 运营方案：改当天发布时间；参谋权限开通后归军师 · 影响面：新接口 `PUT /api/ops-plan/grants/:id/tasks/:taskId/publish-time`；`casefile_order` 加 `opsPublishTime`（纯加法，`db push`）；任务 `publishAt` 不再恒为 19:00
+
+- 统筹定：确认成片页「提醒时间 · 修改」只改这条当天几点，日期不动；换日期 409 `OPS_TASK_DATE_FIXED`，已发布、时间已过、方案已撤销都拒。改完前端照常重新登记到声量AI，军师不另发通知。第三段契约 §1.1；守卫 `test/opsPlanSegment3.test.ts`。
+- 统筹定：开通后参谋权限归军师参谋团页管，声量AI 的改设置只改提醒时间、显示权限读 `GET …/team`；军师的接收逻辑不变（只清掉和上一版不同的权限），写进第五段契约 §3.1。
+
+### 2026-12-09 · 运营方案：接收声量AI「改设置」通知 · 影响面：新接口 `POST /api/s2s/ops-plan-openings/settings`；`ops_plan_grant` 加 `settingsRevision`、`settingsAt`（纯加法，`db push`）
+
+- 统筹定方案 A：用户开通后在声量AI 改提醒时间和四个权限，声量AI 发整份设置带版本号；军师只收比已存大的版本，回 `applied` / `stale` / `revoked`（都是 200），对不上的开通 409、没有的 404。不追溯，之后的动作和下一次周复盘按新的走。
+- 四个权限在军师参谋团页也能改，哪边最后改算哪边：声量AI 这一版改动了的权限清掉军师页的对应改动。契约第五段 §3.1；守卫 `test/opsPlanSegment5.test.ts`。
+
+### 2026-12-09 · 运营方案：真实模型核对与据此的修正 · 影响面：选题超时、周复盘给模型的数字与判断校验、表格导入单位换算、参谋团材料与协议、企业资料识别提示词
+
+- 用 OneToken deepseek-v4.1-flash 把选题、脚本、下周调整、周复盘、每条点评、截图识别、表格识别、参谋团（谁接话、回答、@、交接）、几句话识别企业资料各真跑 5 次以上，记录 `docs/OPS_PLAN_REALMODEL_CHECK_2026-12-09.md`（只在这个模型上验过）。
+- 改：选题超时用 `CHAT_TIMEOUT_MS`（150s）、写明「共 N 条一条不能少」、不许编从业年限等；周复盘没填的整周漏斗写「-」、带经营形态、三类判断缺一走纠错；表格表头「万元 / 千元」由代码换算；参谋材料加【系统里记着的经营数据】、说「记下了」必须带动作、协议块前的 ```ask 剥掉；企业资料没说难处不填问题、只在网上卖货选电商。
+- 剩下的（OpenAI 协议关不掉思考、复盘视图没填显示 0、点评长度、截图账号级数字、选题漏条、参谋自拟价格）记在 §13 顶部。守卫 `test/opsPlanSegment4.test.ts`、`test/opsPlanSegment5.test.ts`。验证脚本 `server/scripts/ops-realmodel-check.ts` 只许连本机库，key 只从环境变量读。
+- 与声量AI 后端对齐：放回待确认的 `requestId` 截到 60 位（对方前面加 `pa-` 当操作编号，第三段契约 §6.5）；专项参谋扣积分接口按对方已实现的口径记进第五段契约 §6（402 只看状态码、未开放 503、180 分钟清理后 commit 409 当没收到钱、没有退款所以成功后才 commit），军师侧仍未接（`SPECIALIST_BILLING_READY=false`）。
+
+### 2026-12-09 · 运营方案：经营数据表格导入（xlsx / csv） · 影响面：新接口 `POST/GET /api/ops-plan/biz/imports[/:id]`；数据页 `sources[]` 加 `busy` 与 `file`；新表 `ops_biz_import`、定时任务 `ops-plan-biz-import`；`docParse` 的受限 Worker 多一种「读表」模式
+
+- 照画板 4.3「上传截图或表格」与「《11 月流水.xlsx》AI 整理中」：上传当场读表（类型、5MB、2000 行、50 列当场报错），原文件进私有存储，整理在后台跑。模型只回答每一项在哪个格子（总额类可以按一列加起来），数由代码从格子里取；读出的记成待确认、来源是文件，对不上的不写。与截图识别共用每天 20 次。契约第四段 §4.3；测试 `opsPlanSegment4.test.ts`。没用真实模型验过（见 13-todo）。
+
+### 2026-12-09 · 运营方案：计划调整改到已做好的内容放回待确认；两份经营数据谁为准 · 影响面：周复盘采纳 `…/review/apply` 的可改范围与返回（`applied[].reopened`、`reopen[]`）；制作回执加可选 `reason`；新表 `ops_plan_outbox` 与定时任务 `ops-plan-outbox`；对话上下文【经营序列】对有运营方案的用户改读运营方案已确认的经营数据
+
+- 统筹定：采纳下周调整时，被改到的任务里已做好、还没发布的（待确认 / 已确认）也改选题，内容不重做、不扣额度，通知声量AI 放回待确认；正在制作、已发布、制作失败的照旧不动。通知走发件箱（与改选题同一事务），定时任务 5 分钟发一次，失败退避重试，调声量AI `POST /api/s2s/ops-plan/plan-adjustments`（运营方案专用服务令牌 `OPS_STUDIO_S2S_TOKEN`）；没配 `OPS_STUDIO_API_BASE` / 令牌时只排队不发（第三段契约 §6.5）。声量AI 放回后发 `produced` 回执带 `reason: 'plan_adjusted'`（只加不改），军师照现有先后规则改回待确认。
+- 两份经营数据这一期不合表：有生效中运营方案的用户，对话上下文以 `ops_biz_metric` 已确认的值为准，没有的项回落 `/biz-metrics` 周报；没有运营方案的用户、小程序一字不改，不双写（第四段契约 §4.1）。测试 `opsPlanSegment3.test.ts`、`opsPlanSegment5.test.ts`。
+
+### 2026-12-09 · 运营方案第五段：参谋团对话与参谋团页（军师后端） · 影响面：新接口 `/api/ops-plan/grants/:id/chat*`、`/team*`、`/specialists/:key/requests`；`/api/ops-plan/current` 加 `diagnosed/sellJunshiPlan`；套餐禁写闸对 `/api/ops-plan/` 放行有生效中开通的用户；`session.opsGrantId`、两张新表；全在开关 `ops-plan` 后
+
+- 照画板 6.1 / 6.2：一份开通一个参谋团对话，复用现有持久生成链路和 SSE（`no-transform`），多一个 `advisor` 事件。一次只有一位参谋在想；用户能 @ 五位核心参谋；没 @ 时代码定谁接（关键词只命中一位才算，否则一次辅助档模型，失败由诸葛接），不是诸葛接时带交接说明；结果在建单时冻结。消息带参谋，能按人筛选。
+- 参谋的人设和说话方式在 `server/prompts/ops-advisor-*.md`（五位核心 + 八位专项 + 分配 + 回答协议），名字、职责、权限项在 `server/src/data/opsAdvisors.ts`。参谋能读企业资料、诊断、方案阶段、本周和下周任务、回填和复盘；回答末尾的 `<ops>` 协议块由服务端解析成接话、可复制的一段、动作。动作只有换选题、采纳复盘调整、提交修改意见、记企业资料、记经营数据五种，走已有服务，不碰钱和额度；按参谋团页的权限决定直接做还是先问你。
+- 参谋团页：每位两项权限（开通时的四个权限作初值）、通知频率、本周做完的事、今天的协作、接下来 7 天（可暂停）。诸葛「你回填后生成周复盘」是直接做时，按周回填保存后接着生成复盘。
+- 计费照统筹定的 A：方案在期内不要求军师套餐、不扣军师 token 额度（有军师套餐的在参谋团里也不扣），每份开通每天 `payload.advisorDailyMessages` 条（缺省 50），到上限说「明天 0 点恢复」、不引导买套餐；`payload.advisorRequireJunshiPlan: true` 切到 B（要套餐、扣额度），建单时冻结。套餐禁写闸放行有生效中开通的用户写 `/api/ops-plan/`。参谋团对话的模型用量按开通汇总：`GET /api/admin/ops-plan/grants/:id/chat-usage`。
+- 现有会话列表和搜索不显示参谋团对话；`/generate` 不能往参谋团对话里写。契约 `docs/OPS_PLAN_SEGMENT5_CONTRACT.md`；测试 `server/test/opsPlanSegment5.test.ts`。
+
+### 2026-12-09 · 运营方案第四段补：按账号填整周（MFill）、每条点评、经营数据待确认 · 影响面：`/api/ops-plan/grants/:id/weeks/:week/fill`、`/comments`、`/api/ops-plan/biz*`；数据页 `posts/funnel/business` 字段变化；全在开关 `ops-plan` 后
+
+- 照画板 3.7 支持按账号填整周，和按条回填并存，同表 `ops_post_metric` 用 `scope` 标粒度。一周里账号整周数有的项覆盖按条加起来的，两者不相加；数据页、复盘、行业对比同一条规则。线索三步预填「今天」每天的合计，用户改了以按周的为准（`ops_plan_week_review.funnelJson`）。
+- 画板 4.3「诸葛的点评」：模型只写话，依据是这条的回填、同周平均和阶段达标线；点评里有依据之外的数字就丢掉不出；回填改了旧点评不再显示。每天 5 次，提示词 `server/prompts/ops-plan-post-comment.md`。
+- 经营数据照画板按经营形态出几项，带已确认 / 待确认（新表 `ops_biz_metric`）；对话里记下的是待确认，确认要带 ref。数据页不再读 `/biz-metrics`，那个接口本身不动。
+- 测试：`opsPlanSegment4.test.ts` 新增 6 条。点评的真实模型效果未验。
+
+### 2026-12-09 · 运营方案第四段：回填、截图识别、数据页、行业对比、复盘接回填 · 影响面：`/api/ops-plan/grants/:id/tasks/:taskId/metrics`、`/metrics/recognize`、`/data`；周回填与复盘视图；`structuredMetered` 可带图片；全在开关 `ops-plan` 后，小程序接口不变
+
+- 每条内容、每个平台各一份回填，每次填写追加一条（新表 `ops_post_metric`），没传的项沿用上一条；任务上的 `opsMetricsJson` 改为各平台合计的缓存（计数相加、比例按播放加权）。第三段周回填写进同一张表（不带平台记为「未分平台」），`consults` 照收存成 `leads`。
+- 截图识别：图存现有私有对象存储、库里存 key（新表 `ops_metric_recognition`），模型只读看得见的数字，读不出为 null、单位不对的当没读出；结果不入库，用户确认后带 `recognitionId` 走回填才入库。没接真实模型 503、一项没读出 502、每份开通每天 20 次。提示词 `server/prompts/ops-plan-metrics-recognize.md`。`structuredMetered` 加可选 `images`，不传时行为不变。
+- 数据页 `GET …/data?range=week|stage|all`：卡片（含本周达标、比上周、近 5 周趋势、来源）、每条、线索三步（叫法按经营形态，取「今天」页每天填的合计）、经营数据（现有经营周报，只读）、行业对比、六类数据来源、最近一份复盘的第一句判断。数字全由代码算，不调模型。
+- 行业对比只有两种来源：同行业同经营形态的其他开通用户近 4 周的中位数（至少 10 人），或运营录入的 `IndustryBenchmark`；都没有就是「暂无对比」并写明原因。方案达标线不当行业中位数用。
+- 复盘：阶段指标里按经营形态写的 key（`local_store.leads` 等）按对应一步判断、叫法按经营形态（第三段漏了）；视图加 `missing / missingFollowers / funnelLabels`，提示词照实写缺哪几条，不拦复盘。通用三步叫法改为线索 / 跟进 / 成交（同声量AI 取值表）。
+- 资料页（4.2）沿用第一段接口，不加接口。
+- 测试：`opsPlanSegment4.test.ts` 新增 7 条；相关 5 个文件 71 条全过；截图识别与复盘的真实模型效果未验。契约 `docs/OPS_PLAN_SEGMENT4_CONTRACT.md`。
+
+### 2026-12-09 · 运营方案制作回执定稿为 receipts 版（统筹最终拍板） · 影响面：`/api/s2s/ops-plan-receipts`；`/api/s2s/ops-plan-productions` 不再存在
+
+- 统筹最终定为声量AI §14.4 的 receipts 版：`receiptId + event`，含 `production_failed`，之后不再改。8e08785d（回到 productions 版）整体撤回，代码与文档回到 9db9b549。中间来回是两边与统筹的消息交错，没有别的原因。
+
+### 2026-12-09 · 运营方案第二段本地三边联调通过（军师 587a63c0） · 影响面：无代码改动
+
+- 联调环境：声量AI 前端和后端、本地账号中心、军师（模型 OneToken deepseek-v4.1-flash）。
+- 换票、建档、跳一题诊断都通过，诊断由真实模型出结果，3 条结论里 2 条有据、1 条按一般情况。方案排序和文字识别正常。
+- 开通通知三单都生效，每单排 78 条，第一条在第 3 天。军师重启期间，声量AI 第 3 次重试送达。
+- 退款撤销后开通变为已撤销，未来任务清空。今天页的「补资料」提示、准备期、本周任务和页面对得上。
+- 第三段（选题、周复盘、制作回执）没在这一轮里，真实模型也还没验。
+
+### 2026-12-09 · 运营方案第三段：选题、素材标记、计划页、每周调整、制作回执（军师后端） · 影响面：新增 `/api/ops-plan/grants/:id/{topics,weeks/:week/*}`、`/api/s2s/ops-plan-receipts`，两个定时任务 `ops-plan-topics`/`ops-plan-swap`，新表 `ops_plan_receipt`/`ops_plan_week_review`，`casefile_order` 加九列、`ops_plan_grant` 加三列；`/ops-plan/current`、`/schedule` 的任务字段扩展
+
+- 契约 `docs/OPS_PLAN_SEGMENT3_CONTRACT.md`（照统筹定的方向直接实现，对不上的列在第 9 节）。全部在 FeatureFlag `ops-plan` 后面，关着时用户接口 404、服务间 503、两个定时任务直接返回；小程序现有接口不变（回归同一串 27 个请求逐字一致）。
+- 选题：一周一次模型调用（`server/prompts/ops-plan-topics.md`），方法规则按 `scope` 拼进去；条数、日期、类型、素材由代码定，模型只写标题、排期原因、要点、拍摄要求。失败不写、不合格的那条保持「待出选题」，只写还没开始制作的任务；同一份开通每天最多调 5 次。定时每 2 小时补本周、周末 18 点后出下周，每周每天最多自动试一次。
+- 素材：开通排任务时按类型标 `shoot`/`ai`（照 Plan 画板），声量AI 据此决定自动制作还是等素材；拍摄要求由模型写。没传素材到发布前一天 20:00，与同阶段之后最近的 ai 任务对调日期，每条一次，记审计。
+- 周复盘：网页按条回填数据，数字和达标与否由代码算（按播放加权、没数据不算未达标），模型只写三句判断和至多 3 条「某类内容的选题方向怎么改」；采纳时重出下周这类、还没开始制作的任务的选题，条数日期类型不变，留改前改后记录，幂等，模型失败整批不改。
+- 制作回执（与声量AI §14.4 一致）：`POST /api/s2s/ops-plan-receipts`，事件 production_started / produced / approved / returned / published / production_failed；`(source, receiptId)` 防重、同号不同内容 409，按 `at` 判先后（旧的只存档），撤销是一条更晚的回执照改（离开已发布时取消完成）；退回清掉选题、同一个任务重出；同一任务的回执串行。
+- 任务给声量AI 登记用的字段补齐：`script`（易谋的分镜脚本，和选题同一次模型调用出）、`form/durationSec`、`publishAt`（默认 19:00）、`needsMaterial/materialHint`。
+- 守卫 `server/test/opsPlanSegment3.test.ts`（规则、权限、并发）。选题和周复盘**没有用真实模型验过**，见 `docs/agents/13-todo.md`。
+
+### 2026-12-09 · 运营方案第二段：诊断标依据、接收开通通知、按方案排任务（军师后端） · 影响面：新增 `/api/business-profile/{diagnosis,plan-rank}`、`/api/ops-plan/*`、`/api/s2s/ops-plan-openings*`，新表 `ops_plan_grant`，`casefile_order` 加三列、`user_journey` 加一列，小程序案卷视图不列未来的方案任务
+
+- 契约 `docs/OPS_PLAN_SEGMENT2_CONTRACT.md`（照统筹定的方向直接实现，对不上的列在第 9 节）。全部新入口在 FeatureFlag `ops-plan` 后面，缺省关：用户接口 404、服务间 503。
+- 诊断：调一次模型（提示词 `server/prompts/ops-plan-diagnosis.md`），每条结论的依据由服务端核对，只留真实的企业资料项 / 本人上传文件 / 本人会话，什么都不剩标 `general`（按行业一般情况）；每人每个北京时间自然日一次，失败不算。方案目录由网页带摘要，排序代码算，模型只从前 5 个候选挑一个写理由，不信客户端价格。
+- 开通通知：机器令牌同代售套餐，`(source, orderNo)` 防重、同单号不同内容 409、同一 uid 已有在用方案 409、没进过军师挂起首登领取；撤销删掉未做完的未来任务、今天及以前和做完的保留，撤销先到也不再排。落地按快照代码排任务（阶段按天数、类型按配比最大余数法取整、广告上限、交错、第一阶段前留 2 天），合计恒等于方案条数，写进现有案卷，没有就按方案建一份。不改军师套餐。
+- 小程序：`GET /casefile` 不再列日期晚于今天的方案任务；没有开通的用户返回与改动前一致。
+- 验证：Mini 上 tsc 0；新测试 `test/opsPlan.test.ts` 11/11（含「同一开通通知发两次只排一次」「撤销后不再排新任务」「配比取整后总条数等于方案条数」400 组随机样例），相关 10 个测试文件 112 通过 0 失败（独立库 `junshi_test_ops_plan`）。小程序回归：开关打开、同一组 27 个请求（第一段 21 个 + 案卷认可 / 读 / 标完成 / 日报卡）与第一段提交相比，返回逐字相同。**未验**：真实模型出的诊断质量（本机 key 是占位）。开通通知字段已照声量AI §13.3 对齐。
+
+### 2026-12-09 · 运营方案第一段：企业资料汇总与可跳过的建档（军师后端） · 影响面：新增 `/api/business-profile/*`、`user_journey`/`memory` 各加一列、`/facts` 与客户硬事实块
+
+- 按已确认的契约 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md`（第 8 节全部按建议）实现。企业资料一个读接口拼出六块；逐项填、改、确认、删；建档四题按经营形态出选项，每题可跳过、可补答，老用户带出已有七项确认；「用几句话说明 / 上传介绍」经模型网关识别成建议，不落库，没模型或失败明确报错。
+- 不新建资料表：名称、行业、最想先解决的问题写现有列（与 `PUT /api/me`、`PUT /api/profile` 同一处），其余写 `UserFact`（`biz.*`）；品牌资产包、案卷目标、营收段只读带出。数据库两列纯加法：`UserJourney.bizOnboardingJson`、`Memory.confirmedAt`，发布前先在预发 `db push`。
+- 行业包加 `shortLabel`（画板短名），小程序问卷选项不变。建档类写接口加进套餐闸的无套餐放行，过期照拦。`GET /api/facts` 过滤 `biz.*`，`/facts/:id/confirm` 不处理它们；`biz.*` 进对话由 FeatureFlag `biz-profile-context` 控制，缺省关，关着时注入内容与改动前一致。
+- 验证：Mini 上 tsc 0；新测试 22/22，相关 12 个测试文件 212 通过 2 跳过 0 失败（独立库 `junshi_test_ops_plan`）。小程序回归：同一组 21 个请求（`/survey`、`/profile` 读写、`/quickscan` mock、`/facts`、`/me/memory-library`、`/knowledge/pipeline`、无套餐与无 token）改动前后去掉 id 与时间后逐字相同。**未验**：真实模型识别（本机模型 key 是占位，见 `docs/agents/13-todo.md`）。
+
 ### 2026-11-25 · 声量AI 接军师正式上线（军师侧） · 影响面：正式 RDS、军师 A/B、小程序开发版
 
 - 正式 RDS `junshi_prod` 新建 `external_plan_grant` 与三个索引（`deploy/sql/2026-11-24-external-plan-grant.sql`，临时迁移账号执行，属主 `aibuzz`，`junshi_app` 读写，临时账号已删除）；执行前核对最近全量快照成功、日志备份开启。

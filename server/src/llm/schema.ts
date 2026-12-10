@@ -776,6 +776,15 @@ function asksFromPayload(parsed: unknown): ChatAsk[] | undefined {
   return normalizeAsks(parsed);
 }
 
+/** 运营方案的对话用：解析 `<ask>` 标签里的 JSON（数组、{ asks }、或单个 { q, options }）。 */
+export function asksFromLoose(source: string): ChatAsk[] | undefined {
+  try {
+    const parsed = JSON.parse(source) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !('asks' in parsed)) return normalizeAsks([parsed]);
+    return asksFromPayload(parsed);
+  } catch { return undefined; }
+}
+
 function parseAskPayload(source: string): ChatAsk[] | undefined {
   try { return asksFromPayload(JSON.parse(source)); } catch { return undefined; }
 }
