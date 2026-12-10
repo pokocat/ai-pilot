@@ -20,6 +20,7 @@ import {
 import { tickGenerationWorker } from '../src/services/generationWorker.js';
 import { confirmedOpsBiz } from '../src/services/opsBiz.js';
 import { advisorSettings, permOf } from '../src/services/opsTeam.js';
+import { lobbyPlans } from '../src/services/opsLobby.js';
 import { bizMetricBlock } from '../src/services/bizMetric.js';
 import type { ChatReply } from '../../shared/contracts';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from './helpers.js';
@@ -268,6 +269,83 @@ describe('参谋团对话', () => {
     const sp = await api('POST', `/api/ops-plan/grants/${g.grantId}/specialists/strat/requests`, { token, body: { text: '做个体检', clientRequestId: 'sp-1' } });
     assert.equal(sp.status, 409);
     assert.equal(sp.body.code, 'OPS_SPECIALIST_CLOSED');
+  });
+});
+
+describe('开通前的诸葛对话（§11）', () => {
+  async function sendLobby(token: string, body: Record<string, unknown>) {
+    const app = await getApp();
+    const p = app.inject({ method: 'POST', url: '/api/ops-plan/lobby/chat', headers: { 'content-type': 'application/json', 'x-user-id': token }, payload: body });
+    for (let i = 0; i < 100; i++) {
+      const done = await Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 20))]);
+      if (done) break;
+      await tickGenerationWorker();
+    }
+    const res = await p;
+    return { status: res.statusCode, text: res.body };
+  }
+
+  test('没开通、没军师套餐也能问；只有诸葛；页面和方案进材料；不进会话列表；开通后并进参谋团对话', async () => {
+    const { token, uid } = await newUser({ junshiPlan: false });
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: token }, select: { id: true, tenantId: true } });
+    const empty = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
+    assert.deepEqual(empty, { sessionId: null, grantId: null, generating: null, messages: [], hasMore: false, dailyLeft: 20 });
+
+    const plans = [
+      { id: 'p90', name: '官方 90 天方案', kind: 'official', cycleDays: 90, priceYuan: 2999, contentCount: 78, stages: [{ name: '定位期', days: 30 }] },
+      { id: '', name: '不合法的丢掉' },
+    ];
+    const r = await sendLobby(token, { text: '为什么先不挂团购', clientRequestId: 'lb-1', page: 'diagnose', plans });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(events(r.text).find((e) => e.ev === 'advisor')?.data, { advisor: 'jun', to: null, handoff: null });
+    const view = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
+    assert.deepEqual(view.messages.map((m: any) => [m.mine, m.advisor, m.action]), [[true, null, null], [false, 'jun', null]]);
+    assert.ok(view.messages[1].text.length > 0);
+    assert.equal(view.dailyLeft, 19);
+    // 同一 clientRequestId 重发接回原来那轮，不多算。
+    assert.equal((await sendLobby(token, { text: '为什么先不挂团购', clientRequestId: 'lb-1' })).status, 200);
+    assert.equal((await api('GET', '/api/ops-plan/lobby/chat', { token })).body.dailyLeft, 19);
+
+    // 不扣军师 token 额度；材料里有页面、页面上的方案（照抄价格），没有参谋团的动作清单。
+    const job = await prisma.generationJob.findFirstOrThrow({ where: { userId: user.id, clientRequestId: 'lb-1' } });
+    assert.equal(job.quotaReserved, 0);
+    const turn = (job.requestJson as any).ops;
+    assert.equal(turn.grantId, `lobby:${user.id}`);
+    assert.equal(turn.lobby.plans.length, 1);
+    const sys = await opsSystemBlock(user, turn);
+    assert.ok(sys.includes('【老板现在在看的页面】\n诊断结果'), sys.slice(-800));
+    assert.ok(sys.includes('- 官方 90 天方案｜官方方案｜90 天｜¥2999｜78 条｜-｜定位期 30 天'), sys.slice(-800));
+    assert.ok(sys.includes('（还没做诊断）') && !sys.includes('【可以记的企业资料】') && !sys.includes('<ops>'));
+
+    // 不进现有会话列表，/generate 也写不进去。
+    assert.equal((await api('GET', '/api/sessions', { token })).body.length, 0);
+    assert.ok([403, 404].includes((await api('POST', '/api/generate', { token, body: { text: 'x', sessionId: view.sessionId, clientRequestId: 'lb-x' } })).status));
+
+    // 开通：这段历史并进参谋团对话；之后开通前的入口 409。
+    const g = await openGrant(uid, shanghai(mondayOf(dateKey()), 0));
+    const after = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
+    assert.equal(after.grantId, g.grantId);
+    assert.equal(after.sessionId, null);
+    const chat = (await api('GET', `/api/ops-plan/grants/${g.grantId}/chat`, { token })).body;
+    assert.equal(chat.sessionId, view.sessionId);
+    assert.deepEqual(chat.messages.map((m: any) => [m.mine, m.advisor]), [[true, null], [false, 'jun']]);
+    const blocked = await sendLobby(token, { text: '还有呢', clientRequestId: 'lb-2' });
+    assert.equal(blocked.status, 409);
+    assert.equal(JSON.parse(blocked.text).code, 'OPS_PLAN_ALREADY_ACTIVE');
+  });
+
+  test('每天条数到了 429；参数不合法 400；开关关着 404', async () => {
+    const { token } = await newUser({ junshiPlan: false });
+    await setFeatureFlagPayload('ops-plan', { lobbyDailyMessages: 1 });
+    assert.equal((await sendLobby(token, { text: '哪个方案适合我', clientRequestId: 'lq-1', page: 'market' })).status, 200);
+    const over = await sendLobby(token, { text: '还有呢', clientRequestId: 'lq-2' });
+    assert.equal(over.status, 429);
+    assert.equal(JSON.parse(over.text).code, 'OPS_LOBBY_DAILY_LIMIT');
+    assert.equal((await sendLobby(token, { text: '', clientRequestId: 'lq-3' })).status, 400);
+    assert.equal((await sendLobby(token, { text: 'x', clientRequestId: 'lq-4', page: 'nowhere' })).status, 400);
+    assert.equal(lobbyPlans([{ id: 'a', name: 'A', priceYuan: -1 }, { id: 'b', name: 'B' }, { id: 'b', name: 'B2' }]).map((p) => p.id).join(), 'b');
+    await setFeatureFlag('ops-plan', false);
+    assert.equal((await api('GET', '/api/ops-plan/lobby/chat', { token })).status, 404);
   });
 });
 

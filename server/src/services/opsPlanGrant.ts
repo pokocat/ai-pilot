@@ -146,7 +146,13 @@ export function snapshotOf(row: OpsPlanGrant): OpsPlanVersionSnapshot {
   return row.snapshotJson as unknown as OpsPlanVersionSnapshot;
 }
 
+/** 开通前诸葛对话的会话标记：`session.opsGrantId = lobby:<userId>`（现有会话列表按 opsGrantId 为空过滤，天然不出现）。 */
+export const LOBBY_PREFIX = 'lobby:';
+export const lobbyKey = (userId: string) => `${LOBBY_PREFIX}${userId}`;
+
 async function applyInTx(tx: Prisma.TransactionClient, grant: OpsPlanGrant, user: { id: string; tenantId: string }): Promise<OpsPlanGrant> {
+  // 开通前跟诸葛的对话并进这份开通的参谋团对话（画板 3.1：开通后接着在同一个对话里）。
+  await tx.session.updateMany({ where: { userId: user.id, opsGrantId: lobbyKey(user.id) }, data: { opsGrantId: grant.id, title: (grant.planName || '参谋团').slice(0, 18) } });
   const snapshot = snapshotOf(grant);
   const startDate = dateKey(grant.startAt!);
   const { tasks } = planSchedule(snapshot, grant.contentCount, startDate);

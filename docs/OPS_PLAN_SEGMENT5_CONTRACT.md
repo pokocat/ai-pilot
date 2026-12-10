@@ -267,3 +267,40 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
 3. **到上限**：429 `OPS_CHAT_DAILY_LIMIT`，文案「今天的 N 条已经用完，明天 0 点恢复」（北京时间自然日），不引导买军师套餐。
 4. **成本**：每条参谋团消息的模型用量照常记进 `token_usage`（按会话），一份开通一个对话，所以按开通加总：`GET /api/admin/ops-plan/grants/:id/chat-usage` → `{ grantId, sessionId, messages, inputTokens, outputTokens, totalTokens, costYuan }`（运营后台鉴权）。谁来接话的那次便宜调用不挂会话，不在内。
 2. 专项参谋的价格、方案内含次数（待用户定）；声量AI 冻结 / 结算 / 释放接口等声量AI 后端回复。
+
+## 11. 开通前的诸葛对话（网页左栏，画板 1.1、1.2、1.3、2.1、2.1b、2.2、2.3；2026-12-09 统筹定）
+
+**分工**：固定的话术和按钮由前端照画板写，不存、不调模型。包括开场白、六个经营形态快捷选项、诊断中的说明、诊断后的总结和三个去向按钮，以及方案市场、方案详情、开通页上诸葛的说明。军师只管老板在输入框里自由提问（「对诊断有疑问，直接问」「向诸葛提问，例如：哪个方案适合我」「有问题直接问」）。
+
+### 11.1 接口
+
+- `GET /api/ops-plan/lobby/chat?before=&limit=` → `OpsLobbyView`：`{ sessionId, grantId, generating, messages, hasMore, dailyLeft }`。`messages` 同参谋团对话的 `OpsChatMessage`，旧的在前；回答的 `advisor` 恒为 `'jun'`，没有 `relay`、`quote` 和 `action`。`grantId` 有值表示已有生效中的方案：前端改用参谋团对话，这段历史已经并进去了，此时 `sessionId` 为 null、`messages` 为空。
+- `POST /api/ops-plan/lobby/chat`，body `OpsLobbySend`：
+  ```ts
+  { text: string; clientRequestId: string;
+    page?: 'welcome' | 'onboard' | 'diagnose' | 'market' | 'market_skip' | 'plan' | 'checkout' | null;   // 老板正在看的页面
+    plans?: { id; name; kind?; cycleDays?; priceYuan?; contentCount?; intro?; stages?: { name; days }[] }[] }   // 页面上的方案摘要
+  ```
+  返回 SSE，和参谋团对话同一套事件（`generation` → `advisor`（恒为 `{ advisor:'jun', to:null, handoff:null }`）→ `meta` → 之后的正文和结束事件同参谋团对话，`no-transform`）。同一个 `clientRequestId` 重发，接回原来那一轮。
+- `plans` 只当对话上下文（老板自己页面上看到的东西）：不合法的丢掉、不报错，最多 6 份；诸葛说价格、周期、条数时照抄这里，不估、不算优惠。页面没给价格就说「以方案页写的为准」。
+- 错误：
+  - 已有生效中的方案：409 `OPS_PLAN_ALREADY_ACTIVE`。
+  - 今天的条数用完：429 `OPS_LOBBY_DAILY_LIMIT`（`今天的 N 条已经用完，明天 0 点恢复`）。
+  - 参数不对（空文本、`page` 不认识）：400。
+  - 开关 `ops-plan` 关着：404 `OPS_PLAN_DISABLED`。
+
+### 11.2 规则
+
+- **只有诸葛**，不分配、不交接、不提动作（协议块写了也去掉）。
+- **上下文**：企业资料（同参谋团）、最近一份诊断（主要问题、三条发现、第一步、推荐方案和理由、是否按一般情况写）、老板正在看的页面、页面上的方案。没做诊断的，诸葛先请他做一次免费诊断。
+- **不卖军师套餐**：不要求军师套餐，套餐禁写闸放行 `POST /api/ops-plan/lobby/chat`；不扣军师 token 额度；提示词禁止推销或提到军师套餐、会员、充值。
+- **提示词**：`server/prompts/ops-advisor-jun.md`（人设）加 `server/prompts/ops-lobby.md`（开通前的规矩：不编数字和案例，价格以页面上的方案为准，不承诺成交）。
+- **每天条数**：运营开关 `ops-plan` 的 `payload.lobbyDailyMessages`，缺省 20。按北京时间自然日数这个对话里老板发的条数。
+- **原军师对话不受影响**：开关关着时这两个接口 404，原来的军师对话逐字不变。
+
+### 11.3 存储与开通后的历史
+
+- 一位用户一个开通前的对话：`session.opsGrantId = "lobby:<userId>"`。现有会话列表和搜索按 `opsGrantId` 为空过滤，所以不会出现；`/generate` 也写不进去。
+- 每一轮的 `generation_job.requestJson.ops` 冻结 `{ grantId:'lobby:<userId>', advisor:'jun', lobby:{ page, plans } }`。
+- **开通时**（开通通知落地或挂起单领取，同一事务里），这个会话改成这份开通的参谋团对话：`opsGrantId` 改成开通 id，标题改成方案名。开通后 `GET …/grants/:id/chat` 的前面就是开通前的问答（画板 3.1：同一个对话接着往下）。画板 3.1 里第 1 天诸葛和参谋们的欢迎话不在这次范围。
+- 守卫 `test/opsPlanSegment5.test.ts`「开通前的诸葛对话」。

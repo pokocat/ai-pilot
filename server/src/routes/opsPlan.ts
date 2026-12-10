@@ -24,7 +24,8 @@ import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.
 import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
 import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
 import { applyOpsSettings, opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
-import { enqueueDurableGeneration } from '../services/generationRequest.js';
+import { enqueueDurableGeneration, type OpsTurn } from '../services/generationRequest.js';
+import { lobbySendSchema, lobbySession, lobbyView, prepareLobbyTurn } from '../services/opsLobby.js';
 import { GenerationJobError } from '../services/generationJobs.js';
 import { pipeGenerationSSE, setupGenerationSSE } from './generations.js';
 import { prisma } from '../db.js';
@@ -60,6 +61,38 @@ async function autoReviewAfterFill(user: { id: string; tenantId: string }, grant
   } catch { /* 复盘生成不了（还没到时候、模型不可用）不影响回填 */ }
 }
 
+
+/** 参谋团对话和开通前的诸葛对话共用：建单 → 同一套 SSE（多一个 advisor 事件）。onNew = 真建了新的一轮（重发接回原来那轮不算）。 */
+async function streamOpsTurn(
+  reply: FastifyReply, user: { id: string; tenantId: string }, sessionId: string,
+  msg: { text: string; clientRequestId: string; refs?: MessageRef[] }, turn: OpsTurn, onNew?: () => Promise<void>,
+): Promise<void> {
+  const created = await enqueueDurableGeneration(user, { text: msg.text, clientRequestId: msg.clientRequestId, sessionId, refs: msg.refs }, undefined, undefined, turn);
+  if (!created.attached && onNew) await onNew();
+  setupGenerationSSE(reply);
+  reply.raw.write(`event: generation\ndata: ${JSON.stringify({ generationId: created.job.id, sessionId: created.job.sessionId, attached: created.attached, status: created.job.status, phase: created.job.phase, snapshotVersion: created.job.snapshotVersion })}\n\n`);
+  reply.raw.write(`event: advisor\ndata: ${JSON.stringify({ advisor: turn.advisor, to: turn.to, handoff: turn.handoff })}\n\n`);
+  reply.raw.write(`event: meta\ndata: ${JSON.stringify({ kind: created.kind, refNotices: created.refNotices, generationId: created.job.id })}\n\n`);
+  await pipeGenerationSSE(reply, created.job.id, { compatibilityEvents: true });
+  if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+}
+
+function opsStreamFail(reply: FastifyReply, error: unknown) {
+  if (reply.raw.headersSent) {
+    const e = error as Error & { code?: string };
+    if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+      reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: e.message, code: e.code ?? 'INTERNAL' })}\n\n`);
+      reply.raw.end();
+    }
+    return;
+  }
+  if (error instanceof GenerationJobError) {
+    return reply.code(error.statusCode).send({ error: error.message, code: error.code, ...(error.generationId ? { generationId: error.generationId } : {}) });
+  }
+  const e = error as Error & { statusCode?: number; code?: string };
+  if (!(error instanceof OpsPlanError) && e.statusCode && e.code) return reply.code(e.statusCode).send({ error: e.message, code: e.code });
+  return fail(reply, error);
+}
 
 function fail(reply: FastifyReply, error: unknown) {
   if (error instanceof PlanGrantError || error instanceof OpsPlanError || error instanceof BizProfileError) {
@@ -359,6 +392,28 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     } catch (error) { return fail(reply, error); }
   });
 
+  // —— 开通前的诸葛对话（第五段契约 §11）：只有诸葛，不要求军师套餐、不扣 token 额度，每天限条数 ——
+
+  app.get<{ Querystring: { before?: string; limit?: string } }>('/ops-plan/lobby/chat', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await lobbyView(await userOf(req), req.query ?? {});
+    } catch (error) { return fail(reply, error); }
+  });
+
+  app.post('/ops-plan/lobby/chat', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const parsed = lobbySendSchema.safeParse(req.body ?? {});
+      if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
+      const session = await lobbySession(user);
+      const turn = await existingTurn(user.id, parsed.data.clientRequestId) ?? await prepareLobbyTurn(user, session, parsed.data);
+      await streamOpsTurn(reply, user, session.id, { text: parsed.data.text, clientRequestId: parsed.data.clientRequestId }, turn);
+      return;
+    } catch (error) { return opsStreamFail(reply, error); }
+  });
+
   // —— 第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） ——
 
   app.get<{ Params: { id: string }; Querystring: { advisor?: string; before?: string; limit?: string } }>('/ops-plan/grants/:id/chat', async (req, reply) => {
@@ -384,33 +439,9 @@ export async function opsPlanRoutes(app: FastifyInstance) {
         await assertChatLeft(row);
         turn = { ...await routeAdvisor(row.id, body.text, body.to ?? null), billJunshi: await requireJunshiPlan() };
       }
-      const created = await enqueueDurableGeneration(user, {
-        text: body.text, clientRequestId: body.clientRequestId, sessionId: session.id, refs: body.refs as MessageRef[] | undefined,
-      }, undefined, undefined, turn);
-      if (!created.attached) await countChat(row.id);
-      setupGenerationSSE(reply);
-      reply.raw.write(`event: generation\ndata: ${JSON.stringify({ generationId: created.job.id, sessionId: created.job.sessionId, attached: created.attached, status: created.job.status, phase: created.job.phase, snapshotVersion: created.job.snapshotVersion })}\n\n`);
-      reply.raw.write(`event: advisor\ndata: ${JSON.stringify({ advisor: turn.advisor, to: turn.to, handoff: turn.handoff })}\n\n`);
-      reply.raw.write(`event: meta\ndata: ${JSON.stringify({ kind: created.kind, refNotices: created.refNotices, generationId: created.job.id })}\n\n`);
-      await pipeGenerationSSE(reply, created.job.id, { compatibilityEvents: true });
-      if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
+      await streamOpsTurn(reply, user, session.id, { text: body.text, clientRequestId: body.clientRequestId, refs: body.refs as MessageRef[] | undefined }, turn, () => countChat(row.id));
       return;
-    } catch (error) {
-      if (reply.raw.headersSent) {
-        const e = error as Error & { code?: string };
-        if (!reply.raw.writableEnded && !reply.raw.destroyed) {
-          reply.raw.write(`event: error\ndata: ${JSON.stringify({ message: e.message, code: e.code ?? 'INTERNAL' })}\n\n`);
-          reply.raw.end();
-        }
-        return;
-      }
-      if (error instanceof GenerationJobError) {
-        return reply.code(error.statusCode).send({ error: error.message, code: error.code, ...(error.generationId ? { generationId: error.generationId } : {}) });
-      }
-      const e = error as Error & { statusCode?: number; code?: string };
-      if (!(error instanceof OpsPlanError) && e.statusCode && e.code) return reply.code(e.statusCode).send({ error: e.message, code: e.code });
-      return fail(reply, error);
-    }
+    } catch (error) { return opsStreamFail(reply, error); }
   });
 
   app.post<{ Params: { id: string; messageId: string } }>('/ops-plan/grants/:id/chat/actions/:messageId', async (req, reply) => {

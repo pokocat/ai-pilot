@@ -247,7 +247,8 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     // 运营方案 · 企业资料与建档：填资料是开通前就要能做的事（同 PUT /api/profile），无套餐放行；已过期照常拦。
     const ALLOW_NONE_PREFIX = ['/api/business-profile'];
     // 注销是法定退出能力，不属于商业写权限；无套餐与已过期账号都必须可用。
-    const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel']);
+    // 运营方案开通前的诸葛对话：给还没开通的人问诊断和方案，不卖也不要求军师套餐，次数由运营开关限（第五段契约 §11）。
+    const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel', 'POST /api/ops-plan/lobby/chat']);
     app.addHook('onRequest', async (req, reply) => {
       if (!WRITE_METHODS.has(req.method)) return;
       if (!req.url.startsWith('/api/')) return;

@@ -17,7 +17,7 @@ import {
 } from '../data/opsAdvisors.js';
 import { OPS_BIZ_METRICS, opsBizDefsFor, opsBizLabel } from '../data/opsPlan.js';
 import { BIZ_ITEMS, bizItemDef } from '../data/businessProfile.js';
-import { OpsPlanError, grantTasks, isOpen, userGrant, type StoredTopic } from './opsPlanGrant.js';
+import { LOBBY_PREFIX, OpsPlanError, grantTasks, isOpen, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf } from './opsSchedule.js';
 import { loadOpsPrompt, draftTopics, writeTopics } from './opsTopics.js';
 import { applyWeekAdjustments, weekReviewView } from './opsWeekly.js';
@@ -141,7 +141,59 @@ export async function opsChatUsage(grantId: string): Promise<{ grantId: string; 
 
 const MATERIAL_CHARS = 9000;
 
+/** 企业资料那几行（参谋团和开通前的诸葛共用）。 */
+async function profileLines(user: Actor): Promise<string[]> {
+  const state = await readOnboardingState(user.id);
+  const snap = await profileSnapshot(user, state.answerFactIds);
+  const M = ['【企业资料】'];
+  let any = false;
+  for (const d of BIZ_ITEMS) {
+    const it = snap.items.get(d.key);
+    if (!it?.value) continue;
+    any = true;
+    M.push(`- ${d.label}：${it.value}${it.status === 'confirmed' ? '' : '（待老板确认）'}`);
+  }
+  if (!any) M.push('（还没有）');
+  return M;
+}
+
+export const isLobbyTurn = (turn: OpsTurn) => turn.grantId.startsWith(LOBBY_PREFIX);
+const LOBBY_PAGE_LABEL: Record<string, string> = {
+  welcome: '首页（还没开始诊断）', onboard: '诊断中（在回答 4 个问题）', diagnose: '诊断结果', market: '方案市场',
+  market_skip: '方案市场（跳过了诊断）', plan: '方案详情', checkout: '开通页（确认提醒时间、参谋权限、付款）',
+};
+
+/** 开通前的诸葛：人设 + 开通前的规矩 + 企业资料、诊断、页面上的方案。 */
+async function lobbySystemBlock(user: Actor, turn: OpsTurn): Promise<string> {
+  const L = [
+    '【本轮你的身份】（以下人设优先于上面的角色设定。）',
+    loadOpsPrompt('ops-advisor-jun.md'),
+    '',
+    loadOpsPrompt('ops-lobby.md'),
+  ];
+  const M: string[] = ['', '======== 材料 ========', ...await profileLines(user)];
+  const diag = (await diagnosisState(user)).diagnosis;
+  if (diag) {
+    M.push('【诊断】', `主要问题：${diag.mainProblem}`);
+    diag.findings.forEach((f, i) => M.push(`发现 ${i + 1}：${f.text}`));
+    M.push(`第一步：${diag.firstStep.title}。${diag.firstStep.detail}`);
+    if (diag.recommendation) M.push(`推荐方案：${diag.recommendation.planName}${diag.recommendation.reason ? `（${diag.recommendation.reason}）` : ''}`);
+    if (diag.general) M.push('（经营形态或行业没填，这份诊断是按行业一般情况写的。）');
+  } else {
+    M.push('【诊断】', '（还没做诊断）');
+  }
+  const lobby = turn.lobby;
+  M.push('【老板现在在看的页面】', lobby?.page ? LOBBY_PAGE_LABEL[lobby.page] ?? lobby.page : '（没说）');
+  M.push('【页面上的方案】（名称｜类型｜周期｜价格｜内容条数｜介绍｜阶段）');
+  if (!lobby?.plans.length) M.push('（页面没给）');
+  for (const p of lobby?.plans ?? []) {
+    M.push(`- ${p.name}｜${p.kind === 'creator' ? '达人方案' : p.kind === 'official' ? '官方方案' : '-'}｜${p.cycleDays ? `${p.cycleDays} 天` : '-'}｜${p.priceYuan != null ? `¥${p.priceYuan}` : '页面没写价格'}｜${p.contentCount != null ? `${p.contentCount} 条` : '-'}｜${p.intro ?? '-'}｜${p.stages.length ? p.stages.map((s) => `${s.name} ${s.days} 天`).join('、') : '-'}`);
+  }
+  return `${L.join('\n')}\n${M.join('\n').slice(0, MATERIAL_CHARS)}`;
+}
+
 export async function opsSystemBlock(user: Actor, turn: OpsTurn): Promise<string> {
+  if (isLobbyTurn(turn)) return lobbySystemBlock(user, turn);
   const row = await userGrant(user, turn.grantId);
   const def = OPS_ADVISORS[turn.advisor];
   const settings = await advisorSettings(row);
@@ -158,18 +210,7 @@ export async function opsSystemBlock(user: Actor, turn: OpsTurn): Promise<string
   }
   L.push('', loadOpsPrompt('ops-advisor-protocol.md'));
 
-  const M: string[] = ['', '======== 材料 ========'];
-  const state = await readOnboardingState(user.id);
-  const snap = await profileSnapshot(user, state.answerFactIds);
-  M.push('【企业资料】');
-  let any = false;
-  for (const d of BIZ_ITEMS) {
-    const it = snap.items.get(d.key);
-    if (!it?.value) continue;
-    any = true;
-    M.push(`- ${d.label}：${it.value}${it.status === 'confirmed' ? '' : '（待老板确认）'}`);
-  }
-  if (!any) M.push('（还没有）');
+  const M: string[] = ['', '======== 材料 ========', ...await profileLines(user)];
   M.push('【可以记的企业资料】', BIZ_ITEMS.map((d) => `${d.key}（${d.label}）`).join('、'));
   const form = await userForm(user);
   M.push('【可以记的经营数据】', opsBizDefsFor(form).map((d) => `${d.key}（${opsBizLabel(d, form)}，${d.unit}）`).join('、'));
@@ -295,6 +336,14 @@ export async function checkAction(row: OpsPlanGrant, advisor: string, raw: Block
 /** Worker 落库前：去掉协议块，挂上参谋、交接、接话、可复制的一段、动作。 */
 export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatReply): Promise<ChatReply> {
   const { text, block } = splitOpsBlock(reply.text ?? '');
+  if (isLobbyTurn(turn)) {
+    // 开通前只有诸葛，没有接话、可复制的一段和动作；模型万一写了协议块也只去掉。
+    const a = extractAsks(text);
+    return {
+      ...reply, text: a.text, ...(a.asks?.length ? { asks: a.asks } : {}),
+      ops: { advisor: 'jun', to: null, handoff: null, relay: [], quote: null, tool: null, action: null },
+    };
+  }
   const row = await userGrant(user, turn.grantId).catch(() => null);
   const settings = row ? await advisorSettings(row).catch(() => null) : null;
   const relay = (block?.relay ?? [])
@@ -317,7 +366,7 @@ export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatRepl
 
 // —— 动作执行 ——
 
-const MESSAGE_SELECT = { id: true, sessionId: true, role: true, contentJson: true, createdAt: true } as const;
+export const MESSAGE_SELECT = { id: true, sessionId: true, role: true, contentJson: true, createdAt: true } as const;
 
 async function patchAction(messageId: string, fn: (a: OpsChatAction) => OpsChatAction | null): Promise<OpsChatAction | null> {
   return prisma.$transaction(async (tx) => {
@@ -428,7 +477,7 @@ export async function decideAction(user: Actor, grantId: string, messageId: stri
 
 type MessageRow = { id: string; role: string; contentJson: Prisma.JsonValue; createdAt: Date };
 
-function toChatMessage(m: MessageRow, turns: Map<string, OpsTurn>): OpsChatMessage {
+export function toChatMessage(m: MessageRow, turns: Map<string, OpsTurn>): OpsChatMessage {
   const c = (m.contentJson ?? {}) as unknown as ChatReply & { text?: string };
   if (m.role === 'user') {
     const t = turns.get(m.id);
@@ -452,7 +501,7 @@ function involves(m: OpsChatMessage, k: string, turn: OpsTurn | undefined): bool
   return m.advisor === k || m.handoff?.to === k || m.relay.some((r) => r.advisor === k);
 }
 
-const turnOf = (j: Prisma.JsonValue): OpsTurn | undefined => {
+export const turnOf = (j: Prisma.JsonValue): OpsTurn | undefined => {
   const t = (j as { ops?: OpsTurn } | null)?.ops;
   return t && typeof t.advisor === 'string' ? t : undefined;
 };

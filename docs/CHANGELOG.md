@@ -6,6 +6,12 @@
 
 ## 变更日志
 
+### 2026-12-09 · 运营方案：开通前的诸葛对话；选题耗时进上线核查 · 影响面：新接口 `GET/POST /api/ops-plan/lobby/chat`；套餐禁写闸放行 `POST /api/ops-plan/lobby/chat`；开通落地时把开通前的对话并进参谋团对话；`docs/RELEASE_SOP.md` §5 第 6 条
+
+- 统筹定：网页开通前左栏（画板 1.1–2.3）照画板做诸葛引导。固定话术和按钮归前端；军师出老板自由提问的接口：只有诸葛，带企业资料、诊断、当前页面和页面上的方案做上下文，流式，同参谋团对话一套 SSE。未开通用户每天限条数（`ops-plan` 开关 `payload.lobbyDailyMessages`，缺省 20），不要求军师套餐、不扣 token 额度、不卖军师套餐。提示词 `server/prompts/ops-lobby.md`：不编数字和案例，价格照抄页面上的方案。
+- 存储：会话 `opsGrantId = lobby:<userId>`，不进现有会话列表；开通落地（通知或领取）同一事务改挂这份开通，开通后参谋团对话前面就是这段问答（画板 3.1）。开关关着两个接口 404，原军师对话不变。第五段契约 §11；守卫 `test/opsPlanSegment5.test.ts`。
+- 真实模型核对的遗留：选题超过 150 秒会失败，记进 `docs/RELEASE_SOP.md` §5 第 6 条，上线前用正式模型、关思考重测。
+
 ### 2026-12-09 · 运营方案：改当天发布时间；参谋权限开通后归军师 · 影响面：新接口 `PUT /api/ops-plan/grants/:id/tasks/:taskId/publish-time`；`casefile_order` 加 `opsPublishTime`（纯加法，`db push`）；任务 `publishAt` 不再恒为 19:00
 
 - 统筹定：确认成片页「提醒时间 · 修改」只改这条当天几点，日期不动；换日期 409 `OPS_TASK_DATE_FIXED`，已发布、时间已过、方案已撤销都拒。改完前端照常重新登记到声量AI，军师不另发通知。第三段契约 §1.1；守卫 `test/opsPlanSegment3.test.ts`。

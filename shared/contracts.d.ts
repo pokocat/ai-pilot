@@ -4688,6 +4688,33 @@ export interface OpsChatSend {
   to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
 }
 export interface OpsChatDecision { decision: 'accept' | 'reject'; result?: string; }
+/** 开通前的诸葛对话（网页左栏，画板 1.1–2.3）：GET/POST /api/ops-plan/lobby/chat。第五段契约 §11。 */
+export type OpsLobbyPage = 'welcome' | 'onboard' | 'diagnose' | 'market' | 'market_skip' | 'plan' | 'checkout';
+export interface OpsLobbyPlanInput {
+  id: string; name: string; kind?: 'official' | 'creator' | null; cycleDays?: number | null;
+  /** 页面上显示的价格（元）；只当对话上下文，诸葛照抄不估。 */
+  priceYuan?: number | null; contentCount?: number | null; intro?: string | null;
+  stages?: { name: string; days: number }[] | null;
+}
+export interface OpsLobbySend {
+  text: string;
+  clientRequestId: string;
+  /** 老板正在看的页面（决定诸葛按什么情况回答）。 */
+  page?: OpsLobbyPage | null;
+  /** 页面上的方案摘要，最多 6 份（多的丢掉，不合法的丢掉不报错）。 */
+  plans?: OpsLobbyPlanInput[];
+}
+export interface OpsLobbyView {
+  /** 还没问过 = null。 */
+  sessionId: string | null;
+  /** 已有生效中的方案：前端改用参谋团对话（这份历史已并进去）。 */
+  grantId: string | null;
+  generating: { generationId: string } | null;
+  /** 旧的在前；回答的 advisor 恒为 'jun'，没有 relay / quote / action。 */
+  messages: OpsChatMessage[];
+  hasMore: boolean;
+  dailyLeft: number;
+}
 export type OpsAdvisorCadence = 'daily' | 'confirm_only' | 'paused';
 export interface OpsTeamView {
   lead: { stageName: string; day: number; totalDays: number };

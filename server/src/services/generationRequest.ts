@@ -46,6 +46,10 @@ export interface DurableGenerationBody {
  * 运营方案参谋团的一轮（第五段，docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2）。只由 routes/opsPlan.ts 传入，
  * 不从 /generate 的请求体读：客户端不能自己声明「这是参谋团对话」来绕开军师套餐与 token 额度。
  */
+export interface OpsLobbyPlan {
+  id: string; name: string; kind: 'official' | 'creator' | null; cycleDays: number | null;
+  priceYuan: number | null; contentCount: number | null; intro: string | null; stages: { name: string; days: number }[];
+}
 export interface OpsTurn {
   grantId: string;
   /** 用户 @ 的参谋；null = 发给全部。 */
@@ -58,6 +62,11 @@ export interface OpsTurn {
    * false（默认，统筹定的 A）= 不要求军师套餐、不扣军师 token 额度；true（B）= 照军师对话的规则要套餐、扣额度。
    */
   billJunshi?: boolean;
+  /**
+   * 开通前的诸葛对话（运营方案左栏，画板 1.1–2.3，第五段契约 §11）：有值时 grantId 是 `lobby:<userId>`，
+   * 只有诸葛、没有动作；页面和页面上的方案摘要在建单时冻结。
+   */
+  lobby?: { page: string | null; plans: OpsLobbyPlan[] };
 }
 
 export interface DurableGenerationCreated extends CreatedGenerationJob {
