@@ -146,6 +146,15 @@ export async function checkRoutePurpose(
       });
     }
   }
+  // 参谋运行时走 Agents SDK 的 Chat Completions（useResponses:false）+ 工具调用，只接 OpenAI 兼容端点。
+  if (purpose === 'advisor') {
+    for (const endpoint of endpointDrafts) {
+      const dialect = resolveDialect(endpoint).dialect;
+      if (dialect.protocol !== 'openai_chat') {
+        out.push({ level: 'error', code: 'ADVISOR_PROTOCOL_MISMATCH', message: `「${endpoint.label}」走 ${dialect.label}；参谋运行时只能用 OpenAI 兼容端点（要支持工具调用）` });
+      }
+    }
+  }
   if (purpose === 'embedding' || purpose === 'rerank') {
     const name = purpose === 'embedding' ? '向量嵌入' : '重排';
     for (const endpoint of endpointDrafts) {

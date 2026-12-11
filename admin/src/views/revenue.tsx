@@ -208,6 +208,7 @@ const INFRA_KIND_LABEL: Record<string, string> = {
   aux: '辅助抽取',
   probe: '端点探活',
   sandbox: '运营沙盒试跑',
+  advisor: '参谋运行时（诸葛 / 易谋）',
 };
 
 export function FunnelView() {

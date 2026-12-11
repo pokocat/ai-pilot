@@ -4763,3 +4763,78 @@ export interface OpsTeamView {
 }
 export interface OpsAdvisorSettingWrite { cadence?: OpsAdvisorCadence; grants?: Record<string, 'auto' | 'confirm'>; }
 export interface OpsUpcomingPauseWrite { key: string; paused: boolean; }
+
+/* —— 参谋运行时第一步：消息流、任务板、奏折（docs/agents/08-backend.md §8.5；只对 advisor-runtime 名单里的开通） —— */
+/** 谁说的：老板、诸葛、易谋、系统（状态行、批复记录）。 */
+export type AdvisorSpeaker = 'boss' | 'jun' | 'bian' | 'system';
+/** text 说话；dispatch 派活；handoff 移交；card 结果卡；memorial 奏折；decision 批复；status 状态行；error 没做成。 */
+export type AdvisorMessageKind = 'text' | 'dispatch' | 'handoff' | 'card' | 'memorial' | 'decision' | 'status' | 'error';
+/** 交接单五行。 */
+export interface AdvisorBrief { goal: string; basis: string; decided: string; deliver: string; returnTo: string; }
+/** 结果卡：一条脚本（写脚本 / 换选题）。 */
+export interface AdvisorScriptCard {
+  action: 'write' | 'swap';
+  orderId: string;
+  date: string;
+  contentLabel: string;
+  title: string;
+  why: string;
+  points: string[];
+  topics: string[];
+  shots: { visual: string; line: string; seconds: number; shoot: boolean }[];
+  /** 换选题：换掉的那个标题。 */
+  replaced?: string | null;
+}
+export type AdvisorMemorialStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+export interface AdvisorMemorialView {
+  id: string;
+  taskId: string;
+  advisor: 'bian';
+  tool: 'write_script' | 'swap_topic';
+  summary: string;
+  card: AdvisorScriptCard | null;
+  status: AdvisorMemorialStatus;
+  /** 驳回原因，≤ 60 字。 */
+  reason: string | null;
+  expiresAt: string;
+  decidedAt: string | null;
+}
+export interface AdvisorMessage {
+  /** 这份开通内从 1 往上编。 */
+  seq: number;
+  from: AdvisorSpeaker;
+  kind: AdvisorMessageKind;
+  text: string;
+  taskId: string | null;
+  at: string;
+  /** kind = card 时有。 */
+  card?: AdvisorScriptCard | null;
+  /** kind = memorial 时有，状态是读的时候的最新状态。 */
+  memorial?: AdvisorMemorialView | null;
+  /** kind = dispatch 时有。 */
+  brief?: AdvisorBrief | null;
+}
+/** GET …/advisor/messages?after=<seq>&limit=<n>：按序号读，after 缺省从头。 */
+export interface AdvisorMessagesView { messages: AdvisorMessage[]; lastSeq: number; }
+/** POST …/advisor/messages。同一 clientRequestId 重发返回原来那条（replay=true），不再记一次条数。 */
+export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: 'jun' | 'bian'; }
+export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; }
+/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。 */
+export interface AdvisorDecisionRequest { approve: boolean; reason?: string; }
+export type AdvisorTaskStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed';
+export interface AdvisorTaskView {
+  id: string;
+  source: 'schedule' | 'chat';
+  advisor: 'bian';
+  orderId: string | null;
+  title: string;
+  brief: AdvisorBrief;
+  status: AdvisorTaskStatus;
+  resultText: string | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  memorials: AdvisorMemorialView[];
+}
+export interface AdvisorTasksView { tasks: AdvisorTaskView[]; }

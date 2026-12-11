@@ -23,6 +23,7 @@ import { generateComments } from '../services/opsComments.js';
 import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.js';
 import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
 import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
+import { advisorMessagesView, advisorTasksView, decideAdvisor, sendAdvisorMessage } from '../services/advisorRuntime.js';
 import { applyOpsSettings, opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
 import { enqueueDurableGeneration, type OpsTurn } from '../services/generationRequest.js';
 import { lobbySendSchema, lobbySession, lobbyView, prepareLobbyTurn } from '../services/opsLobby.js';
@@ -453,6 +454,35 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const msg = await decideAction(user, req.params.id, req.params.messageId, req.body);
       await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.chataction', payload: { grantId: req.params.id, messageId: req.params.messageId, type: msg.action?.type ?? null, state: msg.action?.state ?? null } });
       return msg;
+    } catch (error) { return fail(reply, error); }
+  });
+
+  // —— 参谋运行时（第一步，只对 advisor-runtime 名单里的开通；docs/agents/08-backend.md §8.5） ——
+  app.post<{ Params: { id: string } }>('/ops-plan/grants/:id/advisor/messages', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await sendAdvisorMessage(await userOf(req), req.params.id, req.body);
+    } catch (error) { return fail(reply, error); }
+  });
+  app.get<{ Params: { id: string }; Querystring: { after?: string; limit?: string } }>('/ops-plan/grants/:id/advisor/messages', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await advisorMessagesView(await userOf(req), req.params.id, req.query ?? {});
+    } catch (error) { return fail(reply, error); }
+  });
+  app.post<{ Params: { id: string; memorialId: string } }>('/ops-plan/grants/:id/advisor/memorials/:memorialId/decision', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      const out = await decideAdvisor(user, req.params.id, req.params.memorialId, req.body);
+      if (out.changed) await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.advisor.decide', payload: { grantId: req.params.id, memorialId: req.params.memorialId, status: out.memorial.status } });
+      return out;
+    } catch (error) { return fail(reply, error); }
+  });
+  app.get<{ Params: { id: string } }>('/ops-plan/grants/:id/advisor/tasks', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await advisorTasksView(await userOf(req), req.params.id);
     } catch (error) { return fail(reply, error); }
   });
 

@@ -1234,6 +1234,77 @@ model OpsPlanOutbox {
   @@map("ops_plan_outbox")
 }
 
+/// 参谋运行时（第一步，2026-12-11）：一份开通的消息流。老板说的话、参谋说的话、派活和移交、奏折、批复、结果卡都在这一条流里。
+/// seq 每份开通从 1 往上编；dedupeKey 保证同一步重试不会写两遍（锁 advisormsg:<grantId>）。只追加，不改不删（注销时随开通一并删）。
+model AdvisorMessage {
+  id        String   @id @default(cuid())
+  grantId   String
+  seq       Int
+  dedupeKey String
+  from      String // boss | jun | bian | system
+  kind      String // text | dispatch | handoff | card | memorial | decision | status | error
+  text      String
+  taskId    String? // 属于哪件事（AdvisorTask.id）
+  metaJson  Json?
+  createdAt DateTime @default(now())
+
+  @@unique([grantId, seq])
+  @@unique([grantId, dedupeKey])
+  @@map("advisor_message")
+}
+
+/// 参谋运行时：任务板。一件事一条，对应一条 Temporal 流程（workflowId 唯一）；状态只由那条流程改。
+model AdvisorTask {
+  id           String    @id @default(cuid())
+  grantId      String
+  dedupeKey    String // 到点开工 make:<内容 id>:<日期>；对话派活 chat:<流程>:<工具调用>
+  source       String // schedule | chat
+  advisor      String // 交给谁（这一步只有 bian）
+  orderId      String? // 关联哪条内容（CasefileOrder.id）
+  title        String
+  briefJson    Json // 交接单五行：goal / basis / decided / deliver / returnTo
+  status       String    @default("queued") // queued | running | waiting | done | failed
+  workflowId   String    @unique
+  resultText   String?
+  error        String?
+  requests     Int       @default(0) // 这件事已经发给模型的请求数（上限见 advisor-runtime 开关）
+  inputTokens  Int       @default(0)
+  outputTokens Int       @default(0)
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([grantId, dedupeKey])
+  @@index([grantId, createdAt])
+  @@map("advisor_task")
+}
+
+/// 参谋运行时：奏折。需要老板批的一次工具调用；(workflowId, callId) 唯一。
+/// 批复只认 pending 且没到期的；过期（expired）和已处理（approved / rejected）的不能再批。
+model AdvisorMemorial {
+  id         String    @id @default(cuid())
+  grantId    String
+  taskId     String
+  workflowId String
+  callId     String
+  advisor    String
+  tool       String // write_script | swap_topic
+  orderId    String?
+  argsJson   Json
+  summary    String
+  itemHash   String? // 递奏折时那条内容的指纹：批准时变了就不执行
+  status     String    @default("pending") // pending | approved | rejected | expired
+  reason     String? // 驳回原因，≤ 60 字
+  expiresAt  DateTime
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([workflowId, callId])
+  @@index([grantId, status])
+  @@map("advisor_memorial")
+}
+
 /// 运营方案制作回执（声量AI → 军师，第三段，声量AI ops-plan-system-design.md §14.4）。防重 (source, receiptId)。
 model OpsPlanReceipt {
   id          String   @id @default(cuid())

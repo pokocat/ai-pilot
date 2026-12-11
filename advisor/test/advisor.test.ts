@@ -1,0 +1,456 @@
+// 参谋运行时（第一步）：假模型 + 本地 Temporal 开发服务 + 军师测试库。
+// 假模型不看「第几次被调」，只看请求里已经有哪些工具结果来决定下一步（无状态），所以重启 worker、几件事同时跑都不会乱。
+// 覆盖：对话移交、派活、批准、驳回（不执行、不登记）、重复批复、过期、等批时重启、干到一半重启、到点开工（含暂停）、
+// 模型失败显式失败、请求数上限、名单外走老路、Temporal 连不上回明确错误码。
+import { after, before, beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { TestWorkflowEnvironment } from '@temporalio/testing';
+import type { Worker } from '@temporalio/worker';
+import { Usage, type Model, type ModelRequest, type ModelResponse } from '@openai/agents-core';
+import { prisma } from '../../server/src/db.js';
+import { __clearFeatureCache, setFeatureFlag, setFeatureFlagPayload } from '../../server/src/services/featureFlag.js';
+import { __resetPlanGate } from '../../server/src/services/planGate.js';
+import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
+import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
+import { dateKey } from '../../server/src/services/clock.js';
+import { addDays } from '../../server/src/services/opsSchedule.js';
+import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
+import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
+import { __setAdvisorModelForTest } from '../src/model.js';
+import { tidy } from '../src/activities.js';
+
+const QUEUE = 'advisor-test';
+let env: TestWorkflowEnvironment;
+let worker: Worker;
+let running: Promise<void>;
+const plugin = advisorPlugin();
+
+async function startWorker(): Promise<void> {
+  worker = await createAdvisorWorker({ connection: env.nativeConnection, client: env.client, taskQueue: QUEUE, plugin });
+  running = worker.run();
+}
+async function restartWorker(): Promise<void> {
+  worker.shutdown();
+  await running;
+  await startWorker();
+}
+
+// —— 假模型 ——
+
+type Who = 'jun' | 'bian';
+type Brain = (req: ModelRequest, who: Who) => unknown[] | Promise<unknown[]>;
+let brain: Brain = () => say('（没有设脚本）');
+const calls: { who: Who; at: number }[] = [];
+const fake: Model = {
+  async getResponse(req: ModelRequest): Promise<ModelResponse> {
+    const who: Who = String(req.systemInstructions ?? '').startsWith('你是诸葛') ? 'jun' : 'bian';
+    calls.push({ who, at: Date.now() });
+    const output = await brain(req, who);
+    return { usage: new Usage({ requests: 1, inputTokens: 100, outputTokens: 20, totalTokens: 120 }), output: output as ModelResponse['output'], responseId: `r${calls.length}` };
+  },
+  getStreamedResponse() { throw new Error('不用流式'); },
+};
+const say = (text: string) => [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }];
+const call = (name: string, args: unknown, callId: string) => [{ type: 'function_call', callId, name, arguments: JSON.stringify(args), status: 'completed' }];
+const items = (req: ModelRequest): any[] => (Array.isArray(req.input) ? req.input as any[] : [{ role: 'user', content: String(req.input) }]);
+const all = (req: ModelRequest) => JSON.stringify(req.input);
+const called = (req: ModelRequest, name: string) => items(req).some((i) => i.type === 'function_call' && i.name === name);
+const resultOf = (req: ModelRequest, name: string) => {
+  const c = items(req).find((i) => i.type === 'function_call' && i.name === name);
+  const r = c && items(req).find((i) => i.type === 'function_call_result' && i.callId === c.callId);
+  return r ? JSON.stringify(r.output) : '';
+};
+const orderIdIn = (req: ModelRequest) => /orderId=([A-Za-z0-9_-]+)/.exec(all(req))?.[1] ?? '';
+const SCRIPT = (orderId: string) => ({
+  orderId, title: '冷萃为什么要泡 12 小时', why: '老板说过冷萃是头天晚上泡、第二天早上滤，讲清楚做法让人记住店',
+  points: ['泡 12 小时味道才出来', '第二天早上滤好就卖'], topics: ['冷萃', '咖啡做法'],
+  shots: [
+    { visual: '玻璃罐里的冷萃，晚上十点', line: '冷萃为什么要泡 12 小时？', seconds: 4, shoot: false },
+    { visual: '早上过滤的特写', line: '头天晚上泡，第二天早上滤。', seconds: 8, shoot: false },
+    { visual: '店门口出杯', line: '慢一点，才好喝。', seconds: 6, shoot: false },
+  ],
+});
+/** 易谋在一件事里：先读计划，再写脚本，最后交回（交回的话里带上写脚本的结果，好核对驳回、过期时他照实说了）。 */
+const bianTask = (req: ModelRequest): unknown[] => {
+  if (!called(req, 'read_plan')) return call('read_plan', {}, 'c-plan');
+  if (!called(req, 'write_script')) return call('write_script', SCRIPT(orderIdIn(req)), 'c-write');
+  const r = resultOf(req, 'write_script');
+  return say(r.includes('"ok":true') ? '写好了《冷萃为什么要泡 12 小时》，交给制作了。' : `这条没有执行：${r.slice(0, 80)}`);
+};
+const bianBrain: Brain = (req, who) => (who === 'bian' ? (all(req).includes('【交接单】') ? bianTask(req) : say('开头第一句直接问冷萃为什么要泡 12 小时。')) : say('无'));
+
+// —— 数据 ——
+
+const mix = (persona: number, knowledge: number, story: number, seeding: number, ad: number) => ({ persona, knowledge, story, seeding, ad });
+const PLAN = {
+  name: '90 天增长', cycleDays: 90, businessForms: ['local_store'], industries: ['beauty'],
+  stages: [
+    { name: '定位期', days: 30, mix: mix(35, 45, 20, 0, 0), adCapPercent: 0, metrics: [{ key: 'plays', threshold: 500 }] },
+    { name: '涨粉期', days: 30, mix: mix(30, 35, 20, 15, 0), adCapPercent: 0, metrics: [] },
+    { name: '转化期', days: 30, mix: mix(20, 30, 15, 25, 10), adCapPercent: 10, metrics: [] },
+  ],
+  rules: [{ text: '开头三秒说清楚给谁看', scope: 'all', source: '官方' }],
+};
+let n = 0;
+async function openGrant(): Promise<{ token: string; grantId: string }> {
+  const token = await login(uniquePhone(), '测试老板');
+  const uid = `uid-adv-${Date.now()}-${++n}`;
+  await prisma.user.update({ where: { id: token }, data: { identityUid: uid } });
+  const start = new Date();
+  const body = {
+    source: 'studio', orderNo: `ro-adv-${Date.now()}-${n}`, openingId: `opo_adv_${n}`, identityUid: uid,
+    planId: 'official-90d', planKind: 'official', versionId: `opv_adv_${n}`, versionNumber: 1, planName: '官方 90 天增长方案',
+    startsAt: start.toISOString(), expiresAt: new Date(start.getTime() + 90 * 86_400_000).toISOString(),
+    quota: { contentCount: 78, revisionsPerItem: 2 }, content: PLAN,
+  };
+  const { row } = await createOrReplayOpsGrant(opsGrantRequestSchema.parse(body), body);
+  assert.equal(row.status, 'active');
+  return { token, grantId: row.id };
+}
+async function allow(grantIds: string[], extra: Record<string, unknown> = {}): Promise<void> {
+  await setFeatureFlag('advisor-runtime', true);
+  await setFeatureFlagPayload('advisor-runtime', { grants: grantIds, idleMinutes: 1, ...extra });
+  __clearFeatureCache();
+}
+async function perm(grantId: string, grants: Record<string, 'auto' | 'confirm'>, cadence = 'daily'): Promise<void> {
+  await prisma.opsAdvisorSetting.upsert({
+    where: { grantId_advisorKey: { grantId, advisorKey: 'bian' } }, create: { grantId, advisorKey: 'bian', grantsJson: grants, cadence }, update: { grantsJson: grants, cadence },
+  });
+}
+/** 明天起、还没有选题的一条（不用拍的）。 */
+async function openOrder(grantId: string): Promise<string> {
+  const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+  const { tasks } = await grantTasks(g);
+  const t = tasks.find((x) => x.date > dateKey(new Date()) && x.material === 'ai' && x.topicState === 'pending');
+  assert.ok(t, '计划里要有一条明天起、不用拍、还没有选题的内容');
+  return t.id;
+}
+async function until<T>(fn: () => Promise<T | null | undefined | false>, what: string, ms = 60_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`等不到：${what}`);
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+const messages = (grantId: string) => prisma.advisorMessage.findMany({ where: { grantId }, orderBy: { seq: 'asc' } });
+const send = (token: string, grantId: string, text: string, crid: string, to?: string) =>
+  api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token, body: { text, clientRequestId: crid, ...(to ? { to } : {}) } });
+const decide = (token: string, grantId: string, id: string, body: unknown) =>
+  api('POST', `/api/ops-plan/grants/${grantId}/advisor/memorials/${id}/decision`, { token, body });
+const pendingMemorial = (grantId: string) => until(() => prisma.advisorMemorial.findFirst({ where: { grantId, status: 'pending' } }), '奏折');
+const doneTask = (grantId: string, count = 1) => until(async () => {
+  const ts = await prisma.advisorTask.findMany({ where: { grantId } });
+  return ts.length >= count && ts.every((t) => t.status === 'done' || t.status === 'failed') ? ts : null;
+}, '任务做完');
+const registered = (grantId: string) => prisma.opsPlanOutbox.count({ where: { grantId, kind: 'register' } });
+
+/** 诸葛：老板要写脚本就派活；派完说一句；系统通知回「无」。 */
+const junDispatch = (orderId: string): Brain => (req, who) => {
+  if (who === 'bian') return bianBrain(req, who);
+  if (all(req).includes('【系统通知')) return say('无');
+  if (!called(req, 'assign_to_bian')) {
+    return call('assign_to_bian', {
+      goal: '给冷萃那条写脚本', basis: '老板在对话里说要写', decided: '日期不改', deliver: `一条脚本（orderId=${orderId}）`, returnTo: '诸葛', orderId,
+    }, 'c-assign');
+  }
+  return say('交给易谋了，他写好会自己来说。');
+};
+
+before(async () => {
+  env = await TestWorkflowEnvironment.createLocal();
+  process.env.ADVISOR_TASK_QUEUE = QUEUE;
+  __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
+  __setAdvisorModelForTest(() => ({ model: fake, provider: 'test', name: 'fake-advisor' }));
+  await getApp();
+  await seedBaseline();
+  await startWorker();
+});
+
+after(async () => {
+  worker?.shutdown();
+  await running;
+  await env?.teardown();
+  __setAdvisorSignalerForTest(null);
+  __setAdvisorModelForTest(null);
+  await setFeatureFlagPayload('advisor-runtime', {});
+  await setFeatureFlag('advisor-runtime', false);
+  await setFeatureFlag('ops-plan', false);
+  await closeApp();
+});
+
+beforeEach(async () => {
+  await cleanBusiness();
+  process.env.TEST_DEFAULT_PLAN_NAME = '入门版';
+  __resetPlanGate();
+  __clearFeatureCache();
+  await setFeatureFlag('ops-plan', true);
+  calls.length = 0;
+  brain = bianBrain;
+});
+
+describe('文案收口（纯函数）', () => {
+  test('去掉 Markdown 记号、破折号和「您」', () => {
+    assert.equal(tidy('## 结论\n**您**好——这条先发'), '结论\n你好，这条先发');
+  });
+});
+
+describe('参谋运行时', () => {
+  test('对话：诸葛把易谋那一摊的问题移交给易谋，易谋直接回老板；同一条重发不再处理', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    brain = (req, who) => (who === 'jun' ? (called(req, 'transfer_to_bian') ? say('不该走到这里') : call('transfer_to_bian', {}, 'c-h')) : bianBrain(req, who));
+    const r = await send(token, grantId, '周五那条的开头钩子怎么改更抓人？', 'crid-handoff-1');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.message.seq, 1);
+    assert.equal(r.body.replay, false);
+    const ms = await until(async () => { const m = await messages(grantId); return m.some((x) => x.dedupeKey === 'reply:1') ? m : null; }, '回复');
+    assert.deepEqual(ms.map((m) => [m.seq, m.from, m.kind]), [[1, 'boss', 'text'], [2, 'jun', 'handoff'], [3, 'bian', 'text']]);
+    assert.match(ms[2].text, /冷萃/);
+    assert.equal(await prisma.advisorTask.count({ where: { grantId } }), 0, '移交不建任务');
+    const again = await send(token, grantId, '周五那条的开头钩子怎么改更抓人？', 'crid-handoff-1');
+    assert.equal(again.body.replay, true);
+    await new Promise((res) => setTimeout(res, 1500));
+    assert.equal((await messages(grantId)).length, 3, '重发不再处理');
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    assert.equal(g.chatCount, 1, '重发不再记条数');
+    const usage = await prisma.tokenUsage.findMany({ where: { kind: 'advisor', userId: token } });
+    assert.equal(usage.length, 2, '两次模型调用都记进 token_usage');
+    const read = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages?after=1`, { token });
+    assert.equal(read.status, 200);
+    assert.deepEqual(read.body.messages.map((m: { seq: number }) => m.seq), [2, 3]);
+    assert.equal(read.body.lastSeq, 3);
+  });
+
+  test('派活 → 奏折 → 批准：写进计划、登记给制作；同样的批复重发幂等，改判 409', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'confirm' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    const r = await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-dispatch-1');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const m = await pendingMemorial(grantId);
+    assert.equal(m.tool, 'write_script');
+    const task = await prisma.advisorTask.findFirstOrThrow({ where: { grantId } });
+    assert.equal(task.status, 'waiting');
+    assert.equal(task.source, 'chat');
+    assert.equal((task.briefJson as { deliver: string }).deliver, `一条脚本（orderId=${orderId}）`);
+    assert.equal(await registered(grantId), 0, '没批之前不登记');
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    assert.equal(board.body.tasks[0].memorials[0].status, 'pending');
+
+    const ok = await decide(token, grantId, m.id, { approve: true });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.changed, true);
+    const same = await decide(token, grantId, m.id, { approve: true });
+    assert.equal(same.status, 200);
+    assert.equal(same.body.changed, false, '同样的批复重发是幂等的');
+    const flip = await decide(token, grantId, m.id, { approve: false, reason: '算了' });
+    assert.equal(flip.status, 409);
+    assert.equal(flip.body.code, 'MEMORIAL_DECIDED');
+
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    const order = await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } });
+    assert.equal((order.opsTopicJson as { title: string }).title, '冷萃为什么要泡 12 小时');
+    assert.ok(await registered(grantId) >= 1, '写好就登记进发件箱');
+    const ms = await messages(grantId);
+    const kinds = ms.map((x) => `${x.from}:${x.kind}`);
+    for (const k of ['boss:text', 'jun:dispatch', 'jun:text', 'system:status', 'bian:memorial', 'boss:decision', 'bian:card', 'bian:text']) assert.ok(kinds.includes(k), `消息流里要有 ${k}：${kinds.join(',')}`);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, 1, '结果卡只写一次');
+    assert.equal(ms.filter((x) => x.kind === 'decision').length, 1, '批复只记一次');
+    assert.deepEqual(ms.map((x) => x.seq), ms.map((_, i) => i + 1), '序号从 1 连续');
+    await until(async () => (await prisma.tokenUsage.count({ where: { kind: 'advisor', userId: token } })) >= 6 || null, '诸葛收到做完通知');
+    assert.equal((await messages(grantId)).filter((x) => x.dedupeKey.startsWith('notice:')).length, 0, '诸葛回「无」时不说话');
+    const after = await prisma.advisorTask.findUniqueOrThrow({ where: { id: t.id } });
+    assert.equal(after.requests, 3, '这件事发给模型 3 次：读计划、写脚本、交回');
+  });
+
+  test('驳回：不执行、不登记，易谋照实交回原因；原因超过 60 字拒收', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'confirm' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-reject-1');
+    const m = await pendingMemorial(grantId);
+    const long = await decide(token, grantId, m.id, { approve: false, reason: '长'.repeat(61) });
+    assert.equal(long.status, 400);
+    const no = await decide(token, grantId, m.id, { approve: false, reason: '这周先不发干货' });
+    assert.equal(no.status, 200, JSON.stringify(no.body));
+    await doneTask(grantId);
+    const order = await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } });
+    assert.equal(order.opsTopicJson, null, '驳回不写选题');
+    assert.equal(await registered(grantId), 0, '驳回不登记制作');
+    const memorial = await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: m.id } });
+    assert.equal(memorial.status, 'rejected');
+    assert.equal(memorial.reason, '这周先不发干货');
+    const ms = await messages(grantId);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, 0);
+    assert.match(ms.find((x) => x.dedupeKey === `result:${memorial.taskId}`)!.text, /没有执行/);
+    assert.ok(ms.some((x) => x.kind === 'decision' && x.text === '驳回：这周先不发干货'));
+  });
+
+  test('过期：到期没批标过期、不执行；过期后再批 409', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId], { approvalHours: 0.001 }); // 3.6 秒
+    await perm(grantId, { produce_scripts: 'confirm' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-expire-1');
+    const m = await pendingMemorial(grantId);
+    await doneTask(grantId);
+    const memorial = await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: m.id } });
+    assert.equal(memorial.status, 'expired');
+    const late = await decide(token, grantId, m.id, { approve: true });
+    assert.equal(late.status, 409);
+    assert.equal(late.body.code, 'MEMORIAL_EXPIRED');
+    assert.equal((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } })).opsTopicJson, null);
+    assert.equal(await registered(grantId), 0);
+    assert.ok((await messages(grantId)).some((x) => x.dedupeKey === `expired:${m.id}`));
+  });
+
+  test('等批时重启 worker：批了照常接着做，做过的模型调用不重做', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'confirm' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-restart-1');
+    const m = await pendingMemorial(grantId);
+    const before = calls.filter((c) => c.who === 'bian').length;
+    assert.equal(before, 2);
+    await restartWorker();
+    const ok = await decide(token, grantId, m.id, { approve: true });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    assert.equal(calls.filter((c) => c.who === 'bian').length, 3, '重启后只多了批准之后那一次');
+    assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 1);
+  });
+
+  test('干到一半重启 worker：做完的步骤不重做，结果卡只写一次', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'auto' });
+    const orderId = await openOrder(grantId);
+    let slowHit = false;
+    const base = junDispatch(orderId);
+    brain = async (req, who) => {
+      if (who === 'bian' && all(req).includes('【交接单】') && called(req, 'read_plan') && !called(req, 'write_script') && !slowHit) {
+        slowHit = true;
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      return base(req, who);
+    };
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-midrun-1');
+    await until(async () => slowHit || null, '易谋写到一半');
+    await restartWorker();
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    const bianCalls = calls.filter((c) => c.who === 'bian').length;
+    assert.ok(bianCalls >= 3 && bianCalls <= 4, `正在进行的那一次最多重发一次，做完的不重做（实际 ${bianCalls}）`);
+    const ms = await messages(grantId);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, 1);
+    assert.equal(ms.filter((x) => x.kind === 'memorial').length, 0, '直接做的不递奏折');
+    assert.equal((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } })).opsTopicJson !== null, true);
+  });
+
+  test('到点开工：名单里的开通，明天起两天还没脚本的各建一件事；暂停的项和暂停的易谋不建', async () => {
+    const a = await openGrant();
+    const b = await openGrant();
+    await allow([a.grantId, b.grantId]);
+    await perm(a.grantId, { produce_scripts: 'auto' });
+    await perm(b.grantId, { produce_scripts: 'auto' }, 'paused');
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: a.grantId } });
+    const today = dateKey(new Date());
+    const due = (await grantTasks(g)).tasks.filter((t) => t.date >= addDays(today, 1) && t.date <= addDays(today, 2) && t.material === 'ai' && t.topicState === 'pending');
+    assert.ok(due.length >= 1, '计划里明后两天要有内容');
+    const pausedOne = due.length > 1 ? due[0] : null;
+    if (pausedOne) await prisma.opsUpcomingPause.create({ data: { grantId: a.grantId, itemKey: `make:${pausedOne.id}` } });
+    const want = due.filter((t) => t !== pausedOne).map((t) => t.id).sort();
+    await ensureDailySchedule(env.client, QUEUE);
+    await triggerDailyStart(env.client);
+    const tasks = await doneTask(a.grantId, want.length);
+    assert.deepEqual(tasks.map((t) => t.orderId).sort(), want);
+    assert.ok(tasks.every((t) => t.source === 'schedule' && t.status === 'done'));
+    assert.equal(await prisma.advisorTask.count({ where: { grantId: b.grantId } }), 0, '易谋暂停的开通不建');
+    const ms = await messages(a.grantId);
+    assert.equal(ms.filter((x) => x.kind === 'dispatch' && x.from === 'jun').length, want.length);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, want.length, '直接做的留一条结果卡');
+    assert.ok(await registered(a.grantId) >= 1);
+    // 再触发一次：同一天同一条不重复建
+    await triggerDailyStart(env.client);
+    await new Promise((res) => setTimeout(res, 2000));
+    assert.equal(await prisma.advisorTask.count({ where: { grantId: a.grantId } }), want.length);
+  });
+
+  test('模型失败：这件事标失败，在消息流里照实说，不写任何内容', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const orderId = await openOrder(grantId);
+    const base = junDispatch(orderId);
+    brain = (req, who) => {
+      if (who === 'bian' && all(req).includes('【交接单】')) throw new Error('上游 502');
+      return base(req, who);
+    };
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-fail-1');
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'failed');
+    const ms = await messages(grantId);
+    const err = ms.find((x) => x.dedupeKey === `result:${t.id}`)!;
+    assert.equal(err.kind, 'error');
+    assert.match(err.text, /没做成：模型这会儿调不通/);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, 0);
+    assert.equal((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } })).opsTopicJson, null);
+  });
+
+  test('一件事的模型请求数到上限：停下标失败，说明原因', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId], { maxRequestsPerTask: 1 });
+    await perm(grantId, { produce_scripts: 'auto' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-cap-1');
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'failed');
+    assert.match(t.error ?? '', /上限/);
+    assert.equal(t.requests, 1);
+    assert.equal((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } })).opsTopicJson, null);
+  });
+
+  test('名单外的开通走老路：新接口 409，老的参谋团对话照常', async () => {
+    const { token, grantId } = await openGrant();
+    await allow(['someone-else']);
+    const r = await send(token, grantId, '你好', 'crid-off-1');
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, 'ADVISOR_NOT_ENABLED');
+    assert.equal((await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token })).status, 409);
+    const old = await api('GET', `/api/ops-plan/grants/${grantId}/chat`, { token });
+    assert.equal(old.status, 200, JSON.stringify(old.body));
+    await setFeatureFlag('advisor-runtime', false);
+    __clearFeatureCache();
+    assert.equal((await send(token, grantId, '你好', 'crid-off-2')).body.code, 'ADVISOR_NOT_ENABLED', '开关关着也是老路');
+  });
+
+  test('开关开着但 Temporal 连不上：回 503 ADVISOR_RUNTIME_UNAVAILABLE，不回落；恢复后同一条重发接着处理', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    __setAdvisorSignalerForTest({ signalChat: async () => { throw new Error('连不上'); }, signalDecision: async () => { throw new Error('连不上'); } });
+    try {
+      const r = await send(token, grantId, '你好', 'crid-down-1');
+      assert.equal(r.status, 503);
+      assert.equal(r.body.code, 'ADVISOR_RUNTIME_UNAVAILABLE');
+    } finally {
+      __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
+    }
+    brain = (req, who) => (who === 'jun' ? say('在，说吧。') : bianBrain(req, who));
+    const again = await send(token, grantId, '你好', 'crid-down-1');
+    assert.equal(again.status, 200);
+    assert.equal(again.body.replay, true);
+    await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === 'reply:1'), '恢复后的回复');
+    assert.equal((await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } })).chatCount, 1);
+  });
+});

@@ -80,7 +80,7 @@ export const SCHEDULED_PROBES: { kind: ProbeKind; everyMs: number }[] = [
   { kind: 'model_scope', everyMs: 24 * 60 * 60_000 },
 ];
 
-const TEXT_PURPOSES = new Set<AiPurpose>(['chat', 'deliverable', 'aux', 'moderation']);
+const TEXT_PURPOSES = new Set<AiPurpose>(['chat', 'deliverable', 'aux', 'moderation', 'advisor']);
 
 export interface ProbeRunContext {
   endpointId?: string;

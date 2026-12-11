@@ -30,6 +30,7 @@ const PURPOSE_META: Record<string, { name: string; desc: string }> = {
   embedding: { name: '向量嵌入', desc: '知识库与记忆的语义召回；留空则用本地确定性兜底' },
   rerank: { name: '重排', desc: '融合打分后再排一遍候选，提升 TopN 命中' },
   moderation: { name: '内容审核', desc: '预留用途，暂未接入' },
+  advisor: { name: '参谋运行时', desc: '参谋团诸葛、易谋干活用的模型；必须是支持工具调用的 OpenAI 兼容端点。只对名单里的开通生效' },
 };
 const purposeName = (p: string) => PURPOSE_META[p]?.name ?? p;
 

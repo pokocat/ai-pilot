@@ -135,6 +135,9 @@ test('运营方案：到期后删经营数据、导入与识别记录和文件�
   await prisma.opsPlanWeekReview.create({ data: { grantId: grant.id, week: 1, startDate: '2026-12-11', endDate: '2026-12-17' } });
   await prisma.opsAdvisorSetting.create({ data: { grantId: grant.id, advisorKey: 'zhuge' } });
   await prisma.opsUpcomingPause.create({ data: { grantId: grant.id, itemKey: 'backfill:1' } });
+  const advTask = await prisma.advisorTask.create({ data: { grantId: grant.id, dedupeKey: 'erase', source: 'chat', advisor: 'bian', title: '写脚本', briefJson: {}, workflowId: `advisor-task-erase-${grant.id}` } });
+  await prisma.advisorMessage.create({ data: { grantId: grant.id, seq: 1, dedupeKey: 'boss:erase', from: 'boss', kind: 'text', text: '我做美甲' } });
+  await prisma.advisorMemorial.create({ data: { grantId: grant.id, taskId: advTask.id, workflowId: advTask.workflowId, callId: 'c1', advisor: 'bian', tool: 'write_script', argsJson: {}, summary: '写脚本', expiresAt: new Date(Date.now() + 86_400_000) } });
 
   const deleted = await api('DELETE', '/api/me', { token });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
@@ -154,6 +157,9 @@ test('运营方案：到期后删经营数据、导入与识别记录和文件�
   assert.equal(await prisma.opsPlanWeekReview.count({ where: { grantId: grant.id } }), 0);
   assert.equal(await prisma.opsAdvisorSetting.count({ where: { grantId: grant.id } }), 0);
   assert.equal(await prisma.opsUpcomingPause.count({ where: { grantId: grant.id } }), 0);
+  assert.equal(await prisma.advisorMessage.count({ where: { grantId: grant.id } }), 0, '参谋运行时的消息流随开通删');
+  assert.equal(await prisma.advisorTask.count({ where: { grantId: grant.id } }), 0);
+  assert.equal(await prisma.advisorMemorial.count({ where: { grantId: grant.id } }), 0);
   const kept = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grant.id } });
   assert.equal(kept.orderNo, grant.orderNo, '订单账保留，对账按订单号查得到');
   assert.equal(kept.userId, null);

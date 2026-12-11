@@ -46,6 +46,7 @@
     "@fastify/multipart": "^10.0.0",
     "@fastify/rate-limit": "^10.3.0",
     "@prisma/client": "^5.22.0",
+    "@temporalio/client": "1.28.0",
     "ali-oss": "^6.21.0",
     "dotenv": "^16.4.5",
     "fastify": "^5.1.0",

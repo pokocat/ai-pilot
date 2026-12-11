@@ -6,6 +6,16 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时第一步（诸葛 + 易谋，名单内的开通）· 影响面：新包 `advisor/`（独立 worker）；三张新表；`/api/ops-plan/grants/:id/advisor/*` 四个接口；模型新用途 `advisor`；`token_usage.kind='advisor'`；FeatureFlag `advisor-runtime`
+
+- 照声量AI 仓库 `docs/advisor-agent-architecture.md` §12.1 做：OpenAI Agents SDK（TS，0.22.0）+ Temporal 1.28 + `@temporalio/openai-agents` 2.0.0，独立进程 `advisor/`（要 zod 4），API 进程只加 `@temporalio/client`。工程约束见 `docs/agents/08-backend.md` §8.5。
+- 对话：每份开通一条流程，诸葛可移交给易谋（易谋直接回）或派活（交接单五行）；另外三位参谋没接，诸葛照实说。任务：易谋读资料、读计划、写脚本 / 换题；`confirm` 递奏折等批（批准、驳回、过期），`auto` 直接做留卡；批的时候计划变了就不执行。每天 09:00 到点开工（Temporal Schedule，暂停的跳过）。
+- 新表 `advisor_message` / `advisor_task` / `advisor_memorial`，进 `resetBusinessData`，注销 purge 随开通删（`docs/agents/10-database.md`）。契约 `shared/contracts.d.ts`「参谋运行时第一步」。运营后台模型页多一个用途「参谋运行时」（只接 OpenAI 兼容方言），Token 用量页非用户用量多一栏。
+- 只对 FeatureFlag `advisor-runtime` 的 `payload.grants` 名单开放，名单外 409 `ADVISOR_NOT_ENABLED`、老参谋团对话照旧；Temporal 连不上 503 `ADVISOR_RUNTIME_UNAVAILABLE`，不回落。
+- 测试：`advisor/test/advisor.test.ts` 12 例（本地 Temporal 开发服务 + 假模型：移交、派活批准、重复批复、驳回、过期、等批时重启、干到一半重启、到点开工含暂停、模型失败、请求数上限、名单外、Temporal 连不上），Mac mini Node 24 全绿；server `accountDeletion` + `aiRoutes` 22/22；server / advisor tsc 0 错。
+- 真实模型（本机测试库 `junshi_test_advisor`，OneToken `deepseek-v4.1-flash`，本机 Node 25）：「到点开工 → 易谋写脚本 → 奏折 → 批准 → 写进计划、登记进发件箱」3/3，每遍 14–17 秒、易谋 4 次请求、约 1.02 万输入 / 0.8–1.3 千输出 token，另有诸葛收到做完通知 1 次（约 490 输入，回「无」不说话）；「对话里诸葛移交给易谋」3/3，9–14 秒、3–4 次请求、3.5–5.2 千输入 / 0.6–0.7 千输出 token。三条脚本的标题、5–6 镜和讲的卖点都来自企业资料，没编数字。
+- 还没做 / 没验的记在 `docs/agents/13-todo.md` 顶部。
+
 ### 2026-12-09 · 运营方案：军师在服务端登记制作记录给声量AI · 影响面：新定时任务 `ops-plan-register`；发件箱多一种 `register`；`casefile_order.opsRegisteredHash`（纯加法，需 `db push`）
 
 - 统筹定：制作记录不再等用户打开页面才登记。今天起 8 天内、出好选题、还没发布的任务，由军师调声量AI `POST /api/s2s/ops-plan/productions`（声量AI 2442d739d，§14.10）登记，周日 21:00 就能开周一的工。每条的写法照抄声量AI 前端 `toRegisterTasks`，两边发同一份内容。
