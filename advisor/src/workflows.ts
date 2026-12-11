@@ -2,10 +2,11 @@
 // 不读文件、不碰数据库、不取真实时间、不 import server 的业务代码（只引用 server/src/data/advisorRuntime 这份无依赖的常量）。
 // 这些事都在活动里做（activities.ts），提示词在流程开始时由活动读好传进来。
 //
-// - 对话 advisorChat：每份开通一条（编号 advisor-chat-<开通>，signalWithStart）。老板的消息、一件事做完的通知进收件箱，一条一条处理，
-//   处理完一段时间没有新的就结束，下次来消息再起。诸葛接话，问易谋那一摊的事移交给易谋；派活就建一件事、另起一条任务流程，对话不等它。
-// - 任务 advisorTask：一件事一条（advisor-task-<事>）。易谋照交接单干活，需要老板批的工具递奏折、停下等信号（等多久都行，重启不丢），
-//   干完自己把结果发到消息流。
+// - 对话 advisorChat：每份开通一条（编号 advisor-chat-<开通>，signalWithStart）。老板的消息进收件箱，一条一条处理，
+//   处理完一段时间没有新的就结束，下次来消息再起。诸葛接话，问易谋那一摊的事移交给易谋（老板 @ 易谋就直接由易谋接）；
+//   要动手的事建一件、另起一条任务流程，对话不等它（诸葛派给易谋，或易谋自己接下）。
+// - 任务 advisorTask：一件事一条（advisor-task-<事>）。易谋照交接单干活，需要老板批的工具递奏折、停下等批（按小段醒来读库，
+//   信号只是让它早点醒；等多久都行，重启不丢），干完自己把结果发到消息流。诸葛不再被通知：下次说话时从消息流里读到。
 // - 到点开工 advisorDailyStart：Temporal Schedule 每天起一次，给名单里的开通接下来几天还没脚本的内容各建一件事。
 import { Agent, type FunctionTool } from '@openai/agents-core';
 import { TemporalOpenAIRunner } from '@temporalio/openai-agents/workflow';
@@ -27,6 +28,9 @@ const A = proxyActivities<typeof acts>({ startToCloseTimeout: '60s', retry: { ma
 const runner = () => new TemporalOpenAIRunner({ defaultModelParams: { startToCloseTimeout: '240s', retry: { maximumAttempts: 3 } } });
 
 const NAME: Record<string, string> = { jun: '诸葛', bian: '易谋' };
+
+// 每个参谋的 model 写自己的 key：模型活动据此记「谁在干什么」和用量（advisor/src/model.ts）。真正用哪个模型看运营后台的路由。
+const MODEL = { jun: 'jun', bian: 'bian' } as const;
 
 // —— 工具 ——
 
@@ -136,36 +140,46 @@ async function startTask(taskId: string, workflowId: string, timeoutMs: number):
 
 export interface ChatInput { grantId: string; carry?: AdvisorInboxItem[] }
 
+const BRIEF_PARAMS = obj({
+  goal: { type: 'string', description: '要做什么，一句话' },
+  basis: { type: 'string', description: '依据：老板的原话、计划里的哪一条、数据' },
+  decided: { type: 'string', description: '已经定了、不要再改的事；没有写「没有」' },
+  deliver: { type: 'string', description: '要交什么，比如一条脚本' },
+  returnTo: { type: 'string', description: '交回给谁，默认诸葛' },
+  orderId: ORDER_ID,
+}, ['goal', 'basis', 'decided', 'deliver']);
+
 export async function advisorChat(input: ChatInput): Promise<{ handled: number }> {
   const { grantId } = input;
   const inbox: AdvisorInboxItem[] = [...(input.carry ?? [])];
   setHandler(inboxSignal, (item) => { inbox.push(item); });
   const setup = await A.loadChatSetup({ grantId });
   const { limits, prompts } = setup;
+  const workflowId = workflowInfo().workflowId;
 
+  /** 对话里开一件事交给任务流程（诸葛派、或易谋自己接），对话不等它。 */
+  const openTask = (by: 'jun' | 'bian') => async (args: Args, callId: string) => {
+    const r = await A.dispatchTask({ grantId, workflowId, callId, by, args });
+    if (!r.ok) return { ok: false, problems: [r.message] };
+    await startTask(r.taskId, r.workflowId, taskTimeoutMs(limits));
+    return {
+      ok: true, taskId: r.taskId,
+      note: by === 'jun' ? '已经交给易谋。他做完会自己把结果发给老板，你不用等，也不要转述'
+        : '这件事已经开工。做完或者要老板批的时候系统会把结果发给老板；现在用一句话告诉老板你接下了，不要说已经做完',
+    };
+  };
+  const take = actTool('take_task',
+    '老板要你动手改计划里的内容（写脚本、换选题）时，自己接下这件事：建一件事交给后台去做，你不用等。交接单五样都要写；权限是先问老板时会自动递奏折',
+    BRIEF_PARAMS, openTask('bian'));
   const bianChat = new Agent({
-    name: 'bian', model: 'advisor', instructions: prompts.bian,
+    name: 'bian', model: MODEL.bian, instructions: prompts.bian,
     handoffDescription: '易谋，短视频编导：选题、开头钩子、脚本和镜头',
-    tools: readTools(grantId),
+    tools: [...readTools(grantId), take],
   });
   const assign = actTool('assign_to_bian',
     '把一件要动手的事派给易谋（写脚本、换选题等）。建一件事、另起一条流程，你不用等它；易谋做完会自己把结果发给老板。交接单五样都要写',
-    obj({
-      goal: { type: 'string', description: '要做什么，一句话' },
-      basis: { type: 'string', description: '依据：老板的原话、计划里的哪一条、数据' },
-      decided: { type: 'string', description: '已经定了、不要再改的事；没有写「没有」' },
-      deliver: { type: 'string', description: '要交什么，比如一条脚本' },
-      returnTo: { type: 'string', description: '交回给谁，默认诸葛' },
-      orderId: ORDER_ID,
-    }, ['goal', 'basis', 'decided', 'deliver']),
-    async (args, callId) => {
-      const r = await A.dispatchTask({ grantId, workflowId: workflowInfo().workflowId, callId, args });
-      if (!r.ok) return { ok: false, problems: [r.message] };
-      await startTask(r.taskId, r.workflowId, taskTimeoutMs(limits));
-      return { ok: true, taskId: r.taskId, note: '已经交给易谋。他做完会自己把结果发给老板，你不用等，也不要转述' };
-    });
-  const jun = new Agent({ name: 'jun', model: 'advisor', instructions: prompts.jun, tools: [readTools(grantId)[1], assign], handoffs: [bianChat] });
-  const junQuiet = new Agent({ name: 'jun', model: 'advisor', instructions: prompts.jun, tools: [] });
+    BRIEF_PARAMS, openTask('jun'));
+  const jun = new Agent({ name: 'jun', model: MODEL.jun, instructions: prompts.jun, tools: [readTools(grantId)[1], assign], handoffs: [bianChat] });
 
   async function handleBoss(seq: number): Promise<void> {
     if (!setup.enabled) {
@@ -174,37 +188,27 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     }
     const t = await A.chatTurn({ grantId, seq, history: limits.historyMessages });
     if (t.skip) return;
+    // @ 了易谋：直接由易谋接，不经诸葛。@ 了还没接上的：诸葛接话，照实说他还没接上。
     const start = t.to === 'bian' ? bianChat : jun;
-    const text = `${t.context}\n\n【老板刚发的${t.to === 'bian' ? '，点名问易谋' : ''}】\n${t.text}`;
+    const note = !t.to || t.to === 'jun' ? '' : t.connected ? `，点名问${t.toName}` : `，点名找${t.toName}（${t.toName}这一步还没接上，由你照实告诉老板，能答的你先答）`;
+    const text = `${t.context}\n\n【老板刚发的${note}】\n${t.text}`;
     try {
       const res = await withBudget(limits, () => runner().run(start, text, { maxTurns: limits.maxTurns }));
       const last = res.lastAgent?.name === 'bian' ? 'bian' : 'jun';
       if (start === jun && last === 'bian') {
-        await A.postMessage({ grantId, dedupeKey: `handoff:${seq}`, from: 'jun', kind: 'handoff', text: '诸葛请易谋来答' });
+        await A.postMessage({ grantId, dedupeKey: `handoff:${seq}`, from: 'jun', kind: 'handoff', to: 'bian', text: '诸葛请易谋来答' });
       }
       const out = String(res.finalOutput ?? '').trim();
       await A.postMessage({
         grantId, dedupeKey: `reply:${seq}`, from: last, kind: out ? 'text' : 'error', tidy: true,
         text: out || `${NAME[last]}这次没答上来，再发一次试试。`,
       });
+      await A.chargeReply({ grantId, seq, totalTokens: res.state.usage.totalTokens });
     } catch (e) {
       log.warn('advisor chat reply failed', { grantId, seq, error: chainText(e) });
       await A.postMessage({ grantId, dedupeKey: `reply:${seq}`, from: start.name as 'jun' | 'bian', kind: 'error', text: `${NAME[start.name]}这次没答上来：${explain(e, limits)}。再发一次试试。` });
-    }
-  }
-
-  async function handleTaskDone(taskId: string): Promise<void> {
-    const d = await A.taskDone({ taskId });
-    const text = [
-      `【系统通知，不是老板说的】易谋那件事「${d.title}」${d.status === 'done' ? '做完了' : '没做成'}。${d.resultText ?? d.error ?? ''}`,
-      '结果易谋已经自己发给老板了，不要转述。只有老板接下来要做什么事时，用一句话提醒；没有就只回复「无」。',
-    ].join('\n');
-    try {
-      const res = await withBudget(limits, () => runner().run(junQuiet, text, { maxTurns: 2 }));
-      const out = String(res.finalOutput ?? '').trim();
-      if (out && !/^无[。.！!]?$/.test(out)) await A.postMessage({ grantId, dedupeKey: `notice:${taskId}`, from: 'jun', kind: 'text', taskId, tidy: true, text: out });
-    } catch (e) {
-      log.warn('advisor task notice failed', { grantId, taskId, error: chainText(e) });
+    } finally {
+      await A.clearPresence({ workflowId });
     }
   }
 
@@ -215,8 +219,7 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
       if (!got) break;
     }
     const item = inbox.shift()!;
-    if (item.kind === 'boss') await handleBoss(item.seq);
-    else await handleTaskDone(item.taskId);
+    await handleBoss(item.seq);
     handled += 1;
     // 历史长了就换一条接着跑，把还没处理的带过去。
     if (handled >= 40) {
@@ -240,9 +243,9 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   if (setup.status === 'done' || setup.status === 'failed') return { status: setup.status };
   const { grantId, limits, prompts } = setup;
   const workflowId = workflowInfo().workflowId;
-  await A.taskStarted({ taskId, grantId, title: setup.title });
+  await A.taskStarted({ taskId });
 
-  const bian = new Agent({ name: 'bian', model: 'advisor', instructions: prompts.bian, tools: [...readTools(grantId), ...writeTools(grantId, taskId)] });
+  const bian = new Agent({ name: 'bian', model: MODEL.bian, instructions: prompts.bian, tools: [...readTools(grantId), ...writeTools(grantId, taskId)] });
   const r = runner();
   let status = 'done';
   try {
@@ -258,11 +261,12 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
           result.state.reject(it, { message: `没有递奏折：${f.problems.join('；')}。按提示改好再调用；改不了就照实交回。` });
           continue;
         }
-        let o = { status: 'pending', reason: null as string | null };
+        // 按小段等：收到批复信号就早醒，没收到（信号丢了）这一段到了也醒来读库。到没到期由活动按奏折的到期时间判断。
+        let o = { status: 'pending', reason: null as string | null, waitMs: f.waitMs };
         while (o.status === 'pending') {
-          const got = await condition(() => decided.has(f.memorialId), f.waitMs);
+          await condition(() => decided.has(f.memorialId), o.waitMs);
           decided.delete(f.memorialId);
-          o = await A.memorialOutcome({ memorialId: f.memorialId, timedOut: !got });
+          o = await A.memorialOutcome({ memorialId: f.memorialId });
         }
         if (o.status === 'approved') result.state.approve(it);
         else if (o.status === 'rejected') result.state.reject(it, { message: `老板没有批准。${o.reason ? `原因：${o.reason}。` : ''}这条没有执行，不要再次提交，交回时照实说。` });
@@ -272,13 +276,12 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
       result = await withBudget(limits, () => r.run(bian, state, { maxTurns: limits.maxTurns }));
     }
     const u = result.state.usage;
-    await A.finishTask({ taskId, grantId, ok: true, text: String(result.finalOutput ?? ''), usage: { requests: u.requests, inputTokens: u.inputTokens, outputTokens: u.outputTokens } });
+    await A.finishTask({ taskId, grantId, workflowId, ok: true, text: String(result.finalOutput ?? ''), usage: { requests: u.requests, inputTokens: u.inputTokens, outputTokens: u.outputTokens } });
   } catch (e) {
     status = 'failed';
     log.warn('advisor task failed', { taskId, error: chainText(e) });
-    await A.finishTask({ taskId, grantId, ok: false, text: `这件事没做成：${explain(e, limits)}。`, usage: null });
+    await A.finishTask({ taskId, grantId, workflowId, ok: false, text: `这件事没做成：${explain(e, limits)}。`, usage: null });
   }
-  await A.notifyChat({ grantId, item: { kind: 'task_done', taskId } });
   return { status };
 }
 

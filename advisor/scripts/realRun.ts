@@ -3,6 +3,7 @@
 // 两条链路各跑几遍，记耗时、模型请求数、token：
 //   A. 到点开工 → 易谋读计划写脚本 → 递奏折 → 老板批准 → 写进计划、登记进发件箱
 //   B. 老板在对话里问易谋那一摊的事 → 诸葛移交给易谋 → 易谋直接回
+//   C. 老板 @ 易谋让他写某天那条的脚本 → 易谋自己接活（take_task）→ 奏折 → 批准 → 写进计划、登记进发件箱
 //
 // 用法（库必须是测试库，脚本会清业务数据）：
 //   cd advisor && DATABASE_URL=postgresql://…/junshi_test_advisor node --env-file=../server/.env.test \
@@ -18,7 +19,7 @@ import { prisma } from '../../server/src/db.js';
 import { __clearFeatureCache, setFeatureFlag, setFeatureFlagPayload } from '../../server/src/services/featureFlag.js';
 import { __resetPlanGate } from '../../server/src/services/planGate.js';
 import { __resetAiRoutes } from '../../server/src/services/aiRoutes.js';
-import { createOrReplayOpsGrant, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
+import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
 import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
 import { createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
@@ -173,7 +174,50 @@ async function runB(i: number): Promise<BRun> {
 const env = await TestWorkflowEnvironment.createLocal();
 let worker: Awaited<ReturnType<typeof createAdvisorWorker>> | null = null;
 let running: Promise<void> = Promise.resolve();
-const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [] };
+interface CRun { run: number; ok: boolean; tookTask: boolean; seconds: number; reply: string; card: unknown; usage: unknown; note: string }
+
+async function runC(i: number): Promise<CRun> {
+  const { token, grantId } = await openGrant();
+  await only(grantId);
+  await prisma.opsAdvisorSetting.upsert({
+    where: { grantId_advisorKey: { grantId, advisorKey: 'bian' } },
+    create: { grantId, advisorKey: 'bian', grantsJson: { produce_scripts: 'confirm' } }, update: { grantsJson: { produce_scripts: 'confirm' } },
+  });
+  const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+  const today = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+  const item = (await grantTasks(g)).tasks.find((t) => t.date > today && t.topicState === 'pending');
+  if (!item) return { run: i, ok: false, tookTask: false, seconds: 0, reply: '', card: null, usage: null, note: '计划里没有还没脚本的内容' };
+  const t0 = new Date();
+  const text = `${item.date.slice(5)} 那条${item.contentLabel}，你直接帮我写一条脚本吧`;
+  const r = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token, body: { text, clientRequestId: `realrun-c-${Date.now()}-${i}`, to: 'bian' } });
+  if (r.status !== 200) return { run: i, ok: false, tookTask: false, seconds: 0, reply: '', card: null, usage: null, note: `发消息 ${r.status}` };
+  const seq = r.body.message.seq as number;
+  const reply = await until(() => prisma.advisorMessage.findFirst({ where: { grantId, dedupeKey: `reply:${seq}` } }), 5 * 60_000);
+  const took = await prisma.advisorMessage.findFirst({ where: { grantId, kind: 'dispatch', from: 'bian' } });
+  console.log(`  问（@易谋）：${text}\n  ${took ? `接活：${took.text}` : '没有接活'}\n  回：${(reply?.text ?? '').slice(0, 160)}`);
+  const approved = new Set<string>();
+  const done = took ? await until(async () => {
+    for (const m of await prisma.advisorMemorial.findMany({ where: { grantId, status: 'pending' } })) {
+      if (approved.has(m.id)) continue;
+      approved.add(m.id);
+      const d = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/memorials/${m.id}/decision`, { token, body: { approve: true } });
+      console.log(`  奏折 ${m.summary.slice(0, 60)} → 批准 ${d.status}`);
+    }
+    const ts = await prisma.advisorTask.findMany({ where: { grantId } });
+    return ts.length > 0 && ts.every((x) => x.status === 'done' || x.status === 'failed') ? ts : null;
+  }, 10 * 60_000) : null;
+  const seconds = (Date.now() - t0.getTime()) / 1000;
+  const cardMsg = await prisma.advisorMessage.findFirst({ where: { grantId, kind: 'card' } });
+  const c = (cardMsg?.metaJson as { card?: { title?: string; shots?: unknown[] } } | null)?.card;
+  const registered = await prisma.opsPlanOutbox.count({ where: { grantId, kind: 'register' } });
+  const ok = !!took && !!done && done.every((x) => x.status === 'done' && x.source === 'chat') && !!c && registered >= 1;
+  return {
+    run: i, ok, tookTask: !!took, seconds, reply: reply?.text ?? '', card: c ? { title: c.title, shots: c.shots?.length ?? 0 } : null, usage: await usage(token, t0),
+    note: ok ? '' : !took ? '易谋没有接活' : !done ? '10 分钟内没做完' : `卡片 ${c ? 1 : 0}、登记 ${registered}`,
+  };
+}
+
+const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[]; c: CRun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [], c: [] };
 try {
   process.env.ADVISOR_TASK_QUEUE = QUEUE;
   __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
@@ -203,6 +247,12 @@ try {
     results.b.push(b);
     console.log(`  ${b.ok ? '通过' : '没通过'} ${b.seconds.toFixed(1)}s ${JSON.stringify(b.usage)} ${b.note}`);
   }
+  for (let i = 1; i <= RUNS; i++) {
+    console.log(`\n== C @易谋自己接活 第 ${i} 遍`);
+    const c = await runC(i);
+    results.c.push(c);
+    console.log(`  ${c.ok ? '通过' : '没通过'} ${c.seconds.toFixed(1)}s ${JSON.stringify(c.usage)} 卡片 ${JSON.stringify(c.card)} ${c.note}`);
+  }
 } finally {
   if (OUT) writeFileSync(OUT, JSON.stringify(results, null, 2));
   await wipeRoute().catch(() => {});
@@ -213,5 +263,5 @@ try {
   await setFeatureFlag('advisor-runtime', false).catch(() => {});
   await closeApp();
 }
-console.log(`\nA 通过 ${results.a.filter((x) => x.ok).length}/${results.a.length}，B 通过 ${results.b.filter((x) => x.ok).length}/${results.b.length}`);
+console.log(`\nA 通过 ${results.a.filter((x) => x.ok).length}/${results.a.length}，B 通过 ${results.b.filter((x) => x.ok).length}/${results.b.length}，C 通过 ${results.c.filter((x) => x.ok).length}/${results.c.length}`);
 process.exit(0);

@@ -5,11 +5,13 @@
 // - 奏折：批复只认「待批」且没到期的；过期和已处理的不能再批；驳回原因 ≤ 60 字。
 import { Prisma, type AdvisorMemorial, type AdvisorMessage as MessageRow, type AdvisorTask } from '@prisma/client';
 import type {
-  AdvisorBrief, AdvisorMemorialView, AdvisorMessage, AdvisorMessageKind, AdvisorScriptCard, AdvisorSpeaker, AdvisorTaskStatus, AdvisorTaskView,
+  AdvisorActivity, AdvisorBrief, AdvisorMemorialView, AdvisorMessage, AdvisorMessageKind, AdvisorMessagesView, AdvisorScriptCard, AdvisorSpeaker,
+  AdvisorTaskStatus, AdvisorTaskView,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { dateKey, now } from './clock.js';
 import { OpsPlanError } from './opsPlanGrant.js';
+import { chargeQuota } from './tokenQuota.js';
 import { taskWorkflowId } from '../data/advisorRuntime.js';
 
 // —— 消息流 ——
@@ -26,21 +28,27 @@ export interface AppendInput {
 
 /** 追加一条；同一去重键已经写过就原样返回那条（created=false）。 */
 export async function appendAdvisorMessage(input: AppendInput): Promise<{ row: MessageRow; created: boolean }> {
-  return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`advisormsg:${input.grantId}`}))`;
-    const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: input.dedupeKey } } });
-    if (hit) return { row: hit, created: false };
-    const last = await tx.advisorMessage.findFirst({ where: { grantId: input.grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
-    const row = await tx.advisorMessage.create({
-      data: {
-        grantId: input.grantId, seq: (last?.seq ?? 0) + 1, dedupeKey: input.dedupeKey, from: input.from, kind: input.kind,
-        text: input.text, taskId: input.taskId ?? null,
-        metaJson: (input.meta ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
-        createdAt: now(),
-      },
-    });
-    return { row, created: true };
+  return prisma.$transaction((tx) => appendAdvisorMessageTx(tx, input));
+}
+
+/** 在调用方的事务里追加（和业务写入一起提交，要么都有要么都没有）。先拿这份开通的消息锁。 */
+export async function lockAdvisorMessages(tx: Prisma.TransactionClient, grantId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`advisormsg:${grantId}`}))`;
+}
+export async function appendAdvisorMessageTx(tx: Prisma.TransactionClient, input: AppendInput): Promise<{ row: MessageRow; created: boolean }> {
+  await lockAdvisorMessages(tx, input.grantId);
+  const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: input.dedupeKey } } });
+  if (hit) return { row: hit, created: false };
+  const last = await tx.advisorMessage.findFirst({ where: { grantId: input.grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
+  const row = await tx.advisorMessage.create({
+    data: {
+      grantId: input.grantId, seq: (last?.seq ?? 0) + 1, dedupeKey: input.dedupeKey, from: input.from, kind: input.kind,
+      text: input.text, taskId: input.taskId ?? null,
+      metaJson: (input.meta ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
+      createdAt: now(),
+    },
   });
+  return { row, created: true };
 }
 
 export const findAdvisorMessage = (grantId: string, dedupeKey: string) =>
@@ -50,9 +58,10 @@ export async function messageViews(rows: MessageRow[]): Promise<AdvisorMessage[]
   const memorialIds = rows.filter((r) => r.kind === 'memorial').map((r) => (r.metaJson as { memorialId?: string } | null)?.memorialId).filter((x): x is string => !!x);
   const memorials = new Map((memorialIds.length ? await prisma.advisorMemorial.findMany({ where: { id: { in: memorialIds } } }) : []).map((m) => [m.id, m]));
   return rows.map((r) => {
-    const meta = (r.metaJson ?? {}) as { card?: AdvisorScriptCard; memorialId?: string; brief?: AdvisorBrief };
+    const meta = (r.metaJson ?? {}) as { card?: AdvisorScriptCard; memorialId?: string; brief?: AdvisorBrief; to?: string | null };
     const view: AdvisorMessage = {
       seq: r.seq, from: r.from as AdvisorSpeaker, kind: r.kind as AdvisorMessageKind, text: r.text, taskId: r.taskId, at: r.createdAt.toISOString(),
+      to: (meta.to ?? null) as AdvisorMessage['to'],
     };
     if (r.kind === 'card') view.card = meta.card ?? null;
     if (r.kind === 'dispatch') view.brief = meta.brief ?? null;
@@ -64,21 +73,47 @@ export async function messageViews(rows: MessageRow[]): Promise<AdvisorMessage[]
   });
 }
 
-/** 按序号读：after 之后的，最多 limit 条（1–200，默认 100）。 */
-export async function listAdvisorMessages(grantId: string, after: number, limit: number): Promise<{ messages: AdvisorMessage[]; lastSeq: number }> {
+/** 按序号读：after 之后的，最多 limit 条（1–200，默认 100）；同时带出现在谁在干什么（没过期的）。 */
+export async function listAdvisorMessages(grantId: string, after: number, limit: number): Promise<AdvisorMessagesView> {
   const take = Math.min(200, Math.max(1, Number.isInteger(limit) ? limit : 100));
   const rows = await prisma.advisorMessage.findMany({ where: { grantId, seq: { gt: Math.max(0, after) } }, orderBy: { seq: 'asc' }, take });
   const last = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
-  return { messages: await messageViews(rows), lastSeq: last?.seq ?? 0 };
+  return { messages: await messageViews(rows), lastSeq: last?.seq ?? 0, activity: await listAdvisorPresence(grantId) };
 }
 
-/** 给模型看的最近 n 条（旧的在前）：说话、派活、移交、结果卡、奏折和批复，不带状态行。 */
+/** 给模型看的最近 n 条（旧的在前）。 */
 export async function recentAdvisorMessages(grantId: string, n: number, beforeSeq?: number): Promise<MessageRow[]> {
   const rows = await prisma.advisorMessage.findMany({
-    where: { grantId, kind: { not: 'status' }, ...(beforeSeq ? { seq: { lte: beforeSeq } } : {}) },
+    where: { grantId, ...(beforeSeq ? { seq: { lte: beforeSeq } } : {}) },
     orderBy: { seq: 'desc' }, take: Math.max(1, n),
   });
   return rows.reverse();
+}
+
+// —— 谁在干什么 ——
+
+export interface PresenceInput { grantId: string; workflowId: string; advisor: 'jun' | 'bian'; text: string; taskId?: string | null; ttlMs: number }
+
+/** 写一条（同一流程一行）：同一位参谋干同一件事只续有效期、不改开始时间；换了人或换了事从现在算起。 */
+export async function setAdvisorPresence(input: PresenceInput): Promise<void> {
+  const at = now();
+  const expiresAt = new Date(at.getTime() + input.ttlMs);
+  const cur = await prisma.advisorPresence.findUnique({ where: { workflowId: input.workflowId } });
+  const same = cur && cur.advisor === input.advisor && cur.text === input.text && cur.expiresAt > at;
+  await prisma.advisorPresence.upsert({
+    where: { workflowId: input.workflowId },
+    create: { grantId: input.grantId, workflowId: input.workflowId, advisor: input.advisor, text: input.text, taskId: input.taskId ?? null, since: at, expiresAt },
+    update: same ? { expiresAt } : { advisor: input.advisor, text: input.text, taskId: input.taskId ?? null, since: at, expiresAt },
+  });
+}
+
+export async function clearAdvisorPresence(workflowId: string): Promise<void> {
+  await prisma.advisorPresence.deleteMany({ where: { workflowId } });
+}
+
+export async function listAdvisorPresence(grantId: string): Promise<AdvisorActivity[]> {
+  const rows = await prisma.advisorPresence.findMany({ where: { grantId, expiresAt: { gt: now() } }, orderBy: { since: 'asc' } });
+  return rows.map((r) => ({ advisor: r.advisor as AdvisorActivity['advisor'], text: r.text, since: r.since.toISOString(), taskId: r.taskId }));
 }
 
 // —— 任务板 ——
@@ -227,11 +262,42 @@ export async function decideAdvisorMemorial(grantId: string, memorialId: string,
   });
 }
 
-/** 流程等到期了：还在待批就标过期。返回最新的那一行（到期前一刻刚批的照批的算）。 */
-export async function expireAdvisorMemorial(memorialId: string): Promise<AdvisorMemorial> {
-  await prisma.advisorMemorial.updateMany({ where: { id: memorialId, status: 'pending' }, data: { status: 'expired', decidedAt: now() } });
-  return prisma.advisorMemorial.findUniqueOrThrow({ where: { id: memorialId } });
+/**
+ * 流程醒来看一眼：库里的结果为准。还在待批、到期时间已过就标过期（到期前一刻刚批的照批的算）；
+ * 还在待批、没到期就返回还要等多久（下一段最多 slice）。批复的信号只是让流程早点醒，丢了也只是晚一段。
+ */
+export async function checkAdvisorMemorial(memorialId: string, sliceMs: number): Promise<{ row: AdvisorMemorial; waitMs: number }> {
+  const at = now();
+  await prisma.advisorMemorial.updateMany({ where: { id: memorialId, status: 'pending', expiresAt: { lte: at } }, data: { status: 'expired', decidedAt: at } });
+  const row = await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: memorialId } });
+  const left = row.expiresAt.getTime() - at.getTime();
+  return { row, waitMs: Math.max(1000, Math.min(sliceMs, left)) };
 }
 
 export const findAdvisorMemorial = (workflowId: string, callId: string) =>
   prisma.advisorMemorial.findUnique({ where: { workflowId_callId: { workflowId, callId } } });
+
+// —— 对话收费（开关 advisorRequireJunshiPlan 为 true 时发的消息） ——
+
+/**
+ * 回完第 seq 条之后按这一轮的真实 token 扣军师额度，倍率取通用智能体（老参谋团对话走的就是它）。
+ * 先在回复那条消息上记「已扣」再扣：重试不会扣两次；扣之前进程没了就少扣这一次（宁少不多）。发消息时没开收费的不扣。
+ */
+export async function chargeAdvisorReply(grantId: string, seq: number, totalTokens: number): Promise<{ charged: boolean }> {
+  const boss = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId, seq } } });
+  if (!boss || !(boss.metaJson as { billJunshi?: boolean } | null)?.billJunshi || totalTokens <= 0) return { charged: false };
+  const marked = await prisma.$transaction(async (tx) => {
+    await lockAdvisorMessages(tx, grantId);
+    const reply = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId, dedupeKey: `reply:${seq}` } } });
+    const meta = (reply?.metaJson ?? {}) as Record<string, unknown>;
+    if (!reply || meta.chargedTokens != null) return false;
+    await tx.advisorMessage.update({ where: { id: reply.id }, data: { metaJson: { ...meta, chargedTokens: totalTokens } as Prisma.InputJsonValue } });
+    return true;
+  });
+  if (!marked) return { charged: false };
+  const g = await prisma.opsPlanGrant.findUnique({ where: { id: grantId }, select: { userId: true } });
+  if (!g?.userId) return { charged: false };
+  const general = await prisma.agent.findUnique({ where: { key: 'general' }, select: { billingRatio: true } });
+  await chargeQuota(g.userId, totalTokens, general?.billingRatio || 1);
+  return { charged: true };
+}

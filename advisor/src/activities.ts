@@ -6,19 +6,16 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { ApplicationFailure } from '@temporalio/common';
-import type { Client } from '@temporalio/client';
 import type { AdvisorBrief, AdvisorScriptCard, AdvisorTaskStatus } from '../../shared/contracts';
 import {
-  ADVISOR_SIGNALS, ADVISOR_TASK_QUEUE_DEFAULT, ADVISOR_WORKFLOWS, ORDER_SELECT, addDays, advisorGrantList, advisorLimits, advisorSettings, board,
-  chatWorkflowId, checkTopic, dateKey, gatherEvidence, grantTasks, isOpen, missingOf, now, permOf, prisma, profileSnapshot,
-  queueRegistrationsQuietly, readOnboardingState, weekOf, writeTopics, type AdvisorInboxItem, type AdvisorLimits, type OrderRow, type StoredTopic,
+  ADVISOR_CONNECTED_KEYS, ORDER_SELECT, addDays, advisorGrantList, advisorLimits, advisorSettings, board,
+  checkTopic, dateKey, gatherEvidence, grantTasks, isOpen, missingOf, now, permOf, prisma, profileSnapshot,
+  queueRegistrationsQuietly, readOnboardingState, weekOf, writeTopics, type AdvisorLimits, type OrderRow, type StoredTopic,
 } from './bridge.js';
 
-// —— worker 注入的东西 ——
-
-let temporal: { client: Client; taskQueue: string } | null = null;
-/** worker 启动时注入：任务做完要给对话流程发信号（对话可能已经结束，要 signalWithStart）。 */
-export function setActivityTemporal(client: Client, taskQueue = ADVISOR_TASK_QUEUE_DEFAULT): void { temporal = { client, taskQueue }; }
+// —— 测试 seam：在写进计划并提交之后、活动返回之前抛一次错（验证重试不会把写成的说成没写）。真实路径不走。 ——
+let faultAfterWrite = 0;
+export function __failAfterWriteForTest(times: number): void { faultAfterWrite = times; }
 
 // —— 提示词（沿用 loadOpsPrompt 的约定：server/prompts/*.md，不写进代码） ——
 
@@ -47,7 +44,7 @@ export function tidy(text: string): string {
 }
 
 const mmdd = (d: string) => d.slice(5);
-const NAME: Record<string, string> = { boss: '老板', jun: '诸葛', bian: '易谋', system: '系统' };
+const NAME: Record<string, string> = { boss: '老板', jun: '诸葛', bian: '易谋', ip: '鸣璋', grow: '青衍', copy: '墨言', system: '系统' };
 
 async function grantRow(grantId: string) {
   const row = await prisma.opsPlanGrant.findUnique({ where: { id: grantId } });
@@ -65,62 +62,73 @@ export async function loadChatSetup(input: { grantId: string }): Promise<Setup> 
   return { prompts: prompts(), limits: await advisorLimits(), enabled };
 }
 
-export type ChatTurn = { skip: true } | { skip: false; text: string; to: 'jun' | 'bian' | null; context: string };
+export type ChatTurn = { skip: true } | { skip: false; text: string; to: string | null; toName: string | null; connected: boolean; context: string };
 
-/** 处理老板的第 seq 条：已经回复过的跳过（信号重发、流程重启）；否则给出老板的话和最近的对话。 */
+/**
+ * 处理老板的第 seq 条：已经回复过的跳过（信号重发、流程重启）；否则给出老板的话、点名给谁、最近的对话。
+ * 点名的人这一步还没接上（鸣璋、青衍、墨言）：connected=false，由诸葛接话照实说。
+ */
 export async function chatTurn(input: { grantId: string; seq: number; history: number }): Promise<ChatTurn> {
   const msg = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.seq } } });
   if (!msg || msg.from !== 'boss') return { skip: true };
   if (await board.findAdvisorMessage(input.grantId, `reply:${input.seq}`)) return { skip: true };
   const rows = await board.recentAdvisorMessages(input.grantId, input.history, input.seq - 1);
-  const to = ((msg.metaJson as { to?: string } | null)?.to ?? null) as 'jun' | 'bian' | null;
-  return { skip: false, text: msg.text, to, context: await contextText(input.grantId, rows) };
+  const to = (msg.metaJson as { to?: string | null } | null)?.to ?? null;
+  const connected = !to || (ADVISOR_CONNECTED_KEYS as readonly string[]).includes(to);
+  return { skip: false, text: msg.text, to, toName: to ? NAME[to] ?? to : null, connected, context: await contextText(input.grantId, rows) };
 }
 
+const MEMORIAL_STATE: Record<string, string> = { pending: '老板还没批', approved: '老板批准了', rejected: '老板驳回了', expired: '过期没批' };
+
 async function contextText(grantId: string, rows: Awaited<ReturnType<typeof board.recentAdvisorMessages>>): Promise<string> {
+  const ids = rows.filter((r) => r.kind === 'memorial').map((r) => (r.metaJson as { memorialId?: string } | null)?.memorialId).filter((x): x is string => !!x);
+  const ms = new Map((ids.length ? await prisma.advisorMemorial.findMany({ where: { id: { in: ids } } }) : []).map((m) => [m.id, m]));
   const lines = rows.map((r) => {
     const who = NAME[r.from] ?? r.from;
-    const meta = (r.metaJson ?? {}) as { card?: AdvisorScriptCard; brief?: AdvisorBrief };
+    const meta = (r.metaJson ?? {}) as { card?: AdvisorScriptCard; brief?: AdvisorBrief; memorialId?: string; to?: string | null };
     switch (r.kind) {
       case 'card': return `${who}交了一条：${meta.card ? `${meta.card.date}《${meta.card.title}》` : r.text}`;
-      case 'dispatch': return `${who}派活：${meta.brief?.goal ?? r.text}`;
-      case 'memorial': return `${who}递了奏折：${r.text}`;
-      case 'decision': return `老板批复：${r.text}`;
-      default: return `${who}：${r.text}`;
+      case 'dispatch': return `${who}：${r.text}`;
+      case 'memorial': {
+        const m = meta.memorialId ? ms.get(meta.memorialId) : undefined;
+        return `${who}递了奏折：${m?.summary ?? r.text}（${m ? MEMORIAL_STATE[m.status] ?? m.status : '状态不明'}${m?.reason ? `，原因：${m.reason}` : ''}）`;
+      }
+      default: return r.from === 'boss' && meta.to ? `老板（点名${NAME[meta.to] ?? meta.to}）：${r.text}` : `${who}：${r.text}`;
     }
   });
   const today = dateKey(now());
   return [`今天是 ${today}（北京时间）。`, '【最近的对话，旧的在前】', lines.length ? lines.join('\n') : '（还没有）'].join('\n');
 }
 
-export interface PostInput extends board.AppendInput { tidy?: boolean }
-/** 往消息流写一条（去重键幂等）。tidy=true 时按界面规矩收一下参谋说的话。 */
+export interface PostInput extends board.AppendInput { tidy?: boolean; to?: string | null }
+/** 往消息流写一条（去重键幂等）。tidy=true 时按界面规矩收一下参谋说的话；to 是移交 / 派活交给谁。 */
 export async function postMessage(input: PostInput): Promise<{ seq: number; created: boolean }> {
-  const text = input.tidy ? tidy(input.text) : input.text;
-  const { row, created } = await board.appendAdvisorMessage({ ...input, text: text || '（没有内容）' });
+  const { tidy: wantTidy, to, ...rest } = input;
+  const text = wantTidy ? tidy(rest.text) : rest.text;
+  const meta = to ? { ...(rest.meta ?? {}), to } : rest.meta;
+  const { row, created } = await board.appendAdvisorMessage({ ...rest, meta, text: text || '（没有内容）' });
   return { seq: row.seq, created };
 }
 
-export async function taskDone(input: { taskId: string }): Promise<{ status: string; title: string; resultText: string | null; error: string | null }> {
-  const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId } });
-  return { status: t.status, title: t.title, resultText: t.resultText, error: t.error };
+/** 这条流程干完了 / 停下来等批了 / 失败了：清掉「谁在干什么」。 */
+export async function clearPresence(input: { workflowId: string }): Promise<void> {
+  await board.clearAdvisorPresence(input.workflowId);
 }
 
-/** 给对话流程发信号（对话没在跑就起一条）。 */
-export async function notifyChat(input: { grantId: string; item: AdvisorInboxItem }): Promise<void> {
-  if (!temporal) throw ApplicationFailure.nonRetryable('worker 没有注入 Temporal client', 'AdvisorNoClient');
-  await temporal.client.workflow.signalWithStart(ADVISOR_WORKFLOWS.chat, {
-    workflowId: chatWorkflowId(input.grantId), taskQueue: temporal.taskQueue, args: [{ grantId: input.grantId }],
-    signal: ADVISOR_SIGNALS.inbox, signalArgs: [input.item],
-  });
+/** 收费开关开着时发的消息：回完按这一轮的真实 token 扣军师额度（只扣一次）。 */
+export async function chargeReply(input: { grantId: string; seq: number; totalTokens: number }): Promise<{ charged: boolean }> {
+  return board.chargeAdvisorReply(input.grantId, input.seq, input.totalTokens);
 }
 
 // —— 派活 ——
 
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
-/** 诸葛在对话里派活：建一件事（同一次工具调用只建一件）、写一条派活记录。流程编号由任务 id 推出。 */
-export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; args: Record<string, unknown> }):
+/**
+ * 对话里开一件事交给任务流程：诸葛派给易谋（by=jun），或易谋自己接下（by=bian）。同一次工具调用只建一件、写一条派活记录。
+ * 流程编号由任务 id 推出。权限和奏折照旧（任务流程里的写工具管）。
+ */
+export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; by: 'jun' | 'bian'; args: Record<string, unknown> }):
   Promise<{ ok: true; taskId: string; workflowId: string; created: boolean } | { ok: false; message: string }> {
   const a = input.args ?? {};
   const brief: AdvisorBrief = {
@@ -142,8 +150,8 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
   });
   if (!r.ok) return { ok: false, message: `今天派给参谋的事已经有 ${r.cap} 件了，到了上限，明天再派` };
   await board.appendAdvisorMessage({
-    grantId: input.grantId, dedupeKey: `dispatch:${r.task.id}`, from: 'jun', kind: 'dispatch', taskId: r.task.id,
-    text: `诸葛把这件事交给易谋：${brief.goal}`, meta: { brief },
+    grantId: input.grantId, dedupeKey: `dispatch:${r.task.id}`, from: input.by, kind: 'dispatch', taskId: r.task.id,
+    text: input.by === 'jun' ? `诸葛把这件事交给易谋：${brief.goal}` : `易谋接下这件事：${brief.goal}`, meta: { brief, to: 'bian' },
   });
   return { ok: true, taskId: r.task.id, workflowId: r.task.workflowId, created: r.created };
 }
@@ -162,9 +170,8 @@ export async function loadTask(input: { taskId: string }): Promise<TaskSetup> {
   };
 }
 
-export async function taskStarted(input: { taskId: string; grantId: string; title: string }): Promise<void> {
+export async function taskStarted(input: { taskId: string }): Promise<void> {
   await board.updateAdvisorTask(input.taskId, { status: 'running' });
-  await board.appendAdvisorMessage({ grantId: input.grantId, dedupeKey: `status:start:${input.taskId}`, from: 'system', kind: 'status', taskId: input.taskId, text: `易谋开始做：${input.title}` });
 }
 
 export async function setTaskStatus(input: { taskId: string; status: AdvisorTaskStatus }): Promise<void> {
@@ -174,7 +181,8 @@ export async function setTaskStatus(input: { taskId: string; status: AdvisorTask
 export interface UsageSnap { requests: number; inputTokens: number; outputTokens: number }
 
 /** 一件事收尾：易谋自己把结果发到消息流（诸葛不转述），任务标完成或失败。没做成照实说，不装作做完了。 */
-export async function finishTask(input: { taskId: string; grantId: string; ok: boolean; text: string; usage: UsageSnap | null }): Promise<void> {
+export async function finishTask(input: { taskId: string; grantId: string; workflowId: string; ok: boolean; text: string; usage: UsageSnap | null }): Promise<void> {
+  await board.clearAdvisorPresence(input.workflowId);
   const text = input.ok ? tidy(input.text) : input.text;
   await board.appendAdvisorMessage({
     grantId: input.grantId, dedupeKey: `result:${input.taskId}`, from: 'bian', kind: input.ok ? 'text' : 'error', taskId: input.taskId, text: text || '这件事做完了。',
@@ -318,7 +326,12 @@ export interface WriteInput { grantId: string; taskId: string; workflowId: strin
 export async function runWriteTool(input: WriteInput): Promise<unknown> {
   const effectKey = `effect:${input.workflowId}:${input.callId}`;
   const done = await board.findAdvisorMessage(input.grantId, effectKey);
-  if (done) return (done.metaJson as { result?: unknown } | null)?.result ?? { ok: true };
+  if (done) {
+    // 上次已经写成（写进计划和结果卡是同一个事务）：直接拿上次的结果；登记给制作可能还没排上，再排一次（幂等）。
+    const prev = (done.metaJson as { result?: { ok?: boolean } } | null)?.result ?? { ok: true };
+    if (prev.ok) await queueRegistrationsQuietly(input.grantId);
+    return prev;
+  }
   const memorial = await board.findAdvisorMemorial(input.workflowId, input.callId);
   if (memorial && memorial.status !== 'approved') return { ok: false, problems: ['老板没有批准这件事，没做。不要再次提交'] };
   if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool })) === 'confirm') {
@@ -336,21 +349,23 @@ export async function runWriteTool(input: WriteInput): Promise<unknown> {
   }
   if (!p.ok) return { ok: false, problems: p.problems };
   const overwrite = input.tool === 'swap_topic';
-  const written = await prisma.$transaction((tx) => writeTopics(tx, new Map([[p.order.id, p.topic]]), overwrite));
-  if (!written.length) {
-    // 上一次尝试可能已经写进去了（写完、写结果卡之前进程没了）：内容一样就算写成了。
-    const cur = await prisma.casefileOrder.findUnique({ where: { id: p.order.id }, select: { opsTopicJson: true } });
-    if (JSON.stringify(cur?.opsTopicJson ?? null) !== JSON.stringify(p.topic)) {
-      return { ok: false, problems: ['没写进去：这条刚刚开始制作，或者被别处改了。先 read_item 看现在的样子'] };
-    }
-  }
-  await queueRegistrationsQuietly(input.grantId);
   const result = { ok: true, orderId: p.order.id, date: p.order.date, title: p.topic.title, registered: true };
   const text = input.tool === 'write_script'
     ? `写好了 ${mmdd(p.order.date)}《${p.topic.title}》，已交给制作。`
     : `把 ${mmdd(p.order.date)}《${p.card.replaced ?? ''}》换成了《${p.topic.title}》，已交给制作。`;
-  await board.appendAdvisorMessage({ grantId: input.grantId, dedupeKey: effectKey, from: 'bian', kind: 'card', taskId: input.taskId, text, meta: { card: p.card, result } });
-  return result;
+  // 写进计划和结果卡放进同一个事务：要么都有要么都没有，重试时看到结果卡就是写成了（上面直接返回）。
+  const out = await prisma.$transaction(async (tx) => {
+    await board.lockAdvisorMessages(tx, input.grantId);
+    const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: effectKey } } });
+    if (hit) return (hit.metaJson as { result?: unknown } | null)?.result ?? { ok: true };
+    const written = await writeTopics(tx, new Map([[p.order.id, p.topic]]), overwrite);
+    if (!written.length) return { ok: false, problems: ['没写进去：这条刚刚开始制作，或者被别处改了。先 read_item 看现在的样子'] };
+    await board.appendAdvisorMessageTx(tx, { grantId: input.grantId, dedupeKey: effectKey, from: 'bian', kind: 'card', taskId: input.taskId, text, meta: { card: p.card, result } });
+    return result;
+  });
+  if ((out as { ok?: boolean }).ok) await queueRegistrationsQuietly(input.grantId);
+  if (faultAfterWrite > 0) { faultAfterWrite -= 1; throw new Error('测试：写完之后、返回之前出错'); }
+  return out;
 }
 
 async function currentHash(grantId: string, orderId: string | null): Promise<string | null> {
@@ -380,23 +395,27 @@ export async function fileMemorial(input: WriteInput): Promise<FileResult> {
     grantId: input.grantId, dedupeKey: `memorial:${m.id}`, from: 'bian', kind: 'memorial', taskId: input.taskId, text: `需要你确认：${m.summary}`, meta: { memorialId: m.id },
   });
   await board.updateAdvisorTask(input.taskId, { status: 'waiting' });
-  return { ok: true, memorialId: m.id, waitMs: Math.max(1000, m.expiresAt.getTime() - now().getTime()) };
+  await board.clearAdvisorPresence(input.workflowId);
+  const slice = limits.approvalPollMinutes * 60_000;
+  return { ok: true, memorialId: m.id, waitMs: Math.max(1000, Math.min(slice, m.expiresAt.getTime() - now().getTime())) };
 }
 
-/** 等到信号或到期后看结果。到期还没批的标过期，并在消息流里说一声。 */
-export async function memorialOutcome(input: { memorialId: string; timedOut: boolean }): Promise<{ status: string; reason: string | null }> {
-  const m = input.timedOut ? await board.expireAdvisorMemorial(input.memorialId) : await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: input.memorialId } });
-  if (m.status === 'expired') {
-    await board.appendAdvisorMessage({ grantId: m.grantId, dedupeKey: `expired:${m.id}`, from: 'system', kind: 'status', taskId: m.taskId, text: `奏折过期了，没有执行：${m.summary}` });
-  }
+/**
+ * 流程醒来（收到批复信号，或这一小段到了）看奏折：以库里为准。还在待批、没到期：返回下一段等多久；到期了标过期。
+ * 过期不另写消息：状态在奏折上，读消息流时带出来；易谋交回时照实说没执行。
+ */
+export async function memorialOutcome(input: { memorialId: string }): Promise<{ status: string; reason: string | null; waitMs: number }> {
+  const limits = await advisorLimits();
+  const { row: m, waitMs } = await board.checkAdvisorMemorial(input.memorialId, limits.approvalPollMinutes * 60_000);
   if (m.status !== 'pending') await board.updateAdvisorTask(m.taskId, { status: 'running' });
-  return { status: m.status, reason: m.reason };
+  return { status: m.status, reason: m.reason, waitMs };
 }
 
 // —— 到点开工 ——
 
 /**
- * 每天看名单里的开通：明天起往后 lookaheadDays 天，不用拍、还没开始制作、还没有选题和脚本的内容，各建一件事交给易谋。
+ * 每天看名单里的开通：明天起往后 lookaheadDays 天，还没开始制作、还没有选题和脚本的内容，各建一件事交给易谋。
+ * 要老板拍的内容也一样（老板得先有脚本才知道拍什么），镜头按素材方式标「要你拍」（prepareWrite 管）。
  * 易谋那一档设成「暂停」、或这一项在「接下来 7 天」里被暂停（make:<内容 id>）的不建。返回还没起流程的那些（重跑时补起）。
  */
 export async function createScheduledTasks(): Promise<{ tasks: { taskId: string; workflowId: string }[]; timeoutMs: number }> {
@@ -412,7 +431,7 @@ export async function createScheduledTasks(): Promise<{ tasks: { taskId: string;
     const paused = new Set((await prisma.opsUpcomingPause.findMany({ where: { grantId }, select: { itemKey: true } })).map((p) => p.itemKey));
     const { tasks } = await grantTasks(row);
     for (const t of tasks) {
-      if (t.date < first || t.date > last || t.material === 'shoot' || t.topicState !== 'pending') continue;
+      if (t.date < first || t.date > last || t.topicState !== 'pending') continue;
       if (!(t.status === 'scheduled' || t.status === 'returned') || paused.has(`make:${t.id}`)) continue;
       const brief: AdvisorBrief = {
         goal: `给 ${t.date} 这条${t.contentLabel}写选题和脚本，交给制作`,
@@ -429,7 +448,7 @@ export async function createScheduledTasks(): Promise<{ tasks: { taskId: string;
       if (r.created) {
         await board.appendAdvisorMessage({
           grantId, dedupeKey: `dispatch:${r.task.id}`, from: 'jun', kind: 'dispatch', taskId: r.task.id,
-          text: `到点开工：${mmdd(t.date)} 这条${t.contentLabel}还没有脚本，交给易谋写`, meta: { brief },
+          text: `到点开工：${mmdd(t.date)} 这条${t.contentLabel}还没有脚本，交给易谋写`, meta: { brief, to: 'bian' },
         });
       }
       if (r.task.status === 'queued') out.push({ taskId: r.task.id, workflowId: r.task.workflowId });

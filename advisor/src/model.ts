@@ -1,11 +1,12 @@
 // 参谋运行时的模型：走军师现有的密钥和路由（运营后台「参谋运行时」用途，OpenAI 兼容端点、Chat Completions + 工具调用）。
 // getModel 在 Temporal 的模型活动里跑，可以读库：每次调用前按流程编号找到是哪份开通、哪件事，
 // 一件事的模型请求数到上限就不再调（显式失败），调完把用量记进 token_usage（kind=advisor，运营后台「Token 用量」能看到）。
+// 每个参谋（Agent）的 model 写的是自己的 key（jun / bian），这里据此在调模型前写「谁在干什么」（读消息流时带出）。
 import { Context } from '@temporalio/activity';
 import type { Model, ModelProvider, ModelRequest, ModelResponse, StreamEvent } from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '@openai/agents-openai';
 import OpenAI from 'openai';
-import { advisorLimits, board, prisma, recordTokenUsage, resolveRoute } from './bridge.js';
+import { ADVISOR_PRESENCE_TTL_MS, advisorLimits, board, prisma, recordTokenUsage, resolveRoute } from './bridge.js';
 
 export interface InnerModel { model: Model; provider: string; name: string }
 /** 测试 seam：换成假模型（按脚本返回工具调用）。真实路径不走它。 */
@@ -22,20 +23,23 @@ async function routeModel(): Promise<InnerModel> {
   return { model: new OpenAIChatCompletionsModel(client, ep.model), provider: ep.provider, name: ep.model };
 }
 
-interface Owner { grantId: string; taskId: string | null; userId: string | null; tenantId: string | null }
+interface Owner { grantId: string; taskId: string | null; orderId: string | null; userId: string | null; tenantId: string | null }
 
 /** 流程编号 → 开通、事。advisor-chat-<开通> / advisor-task-<事>。 */
 async function ownerOf(workflowId: string): Promise<Owner | null> {
   let grantId: string | null = null;
   let taskId: string | null = null;
+  let orderId: string | null = null;
   if (workflowId.startsWith('advisor-chat-')) grantId = workflowId.slice('advisor-chat-'.length);
   else if (workflowId.startsWith('advisor-task-')) {
     taskId = workflowId.slice('advisor-task-'.length);
-    grantId = (await prisma.advisorTask.findUnique({ where: { id: taskId }, select: { grantId: true } }))?.grantId ?? null;
+    const t = await prisma.advisorTask.findUnique({ where: { id: taskId }, select: { grantId: true, orderId: true } });
+    grantId = t?.grantId ?? null;
+    orderId = t?.orderId ?? null;
   }
   if (!grantId) return null;
   const g = await prisma.opsPlanGrant.findUnique({ where: { id: grantId }, select: { userId: true, tenantId: true } });
-  return { grantId, taskId, userId: g?.userId ?? null, tenantId: g?.tenantId ?? null };
+  return { grantId, taskId, orderId, userId: g?.userId ?? null, tenantId: g?.tenantId ?? null };
 }
 
 export class RequestCapError extends Error {
@@ -43,8 +47,9 @@ export class RequestCapError extends Error {
 }
 
 export class JunshiAdvisorModelProvider implements ModelProvider {
-  async getModel(): Promise<Model> {
+  async getModel(modelName?: string): Promise<Model> {
     const workflowId = Context.current().info.workflowExecution?.workflowId ?? '';
+    const advisor = modelName === 'jun' ? 'jun' : 'bian';
     const owner = await ownerOf(workflowId);
     const inner = await (fakeFactory ?? routeModel)();
     return {
@@ -53,11 +58,16 @@ export class JunshiAdvisorModelProvider implements ModelProvider {
           const cap = (await advisorLimits()).maxRequestsPerTask;
           if ((await board.countTaskRequest(owner.taskId, cap)) == null) throw new RequestCapError(cap);
         }
+        if (owner) {
+          // 对话里是在回老板；一件事里写的是某一条的脚本就说写脚本，别的说整理。不出工具名。
+          const text = !owner.taskId ? '正在输入' : owner.orderId ? '正在写脚本' : '正在整理';
+          await board.setAdvisorPresence({ grantId: owner.grantId, workflowId, advisor, text, taskId: owner.taskId, ttlMs: ADVISOR_PRESENCE_TTL_MS });
+        }
         const res = await inner.model.getResponse(request);
         const u = res.usage;
         const cached = Number((u.inputTokensDetails?.[0] as { cached_tokens?: number } | undefined)?.cached_tokens ?? 0);
         await recordTokenUsage({
-          kind: 'advisor', provider: inner.provider, model: inner.name, productCode: 'junshi', agentKey: owner?.taskId ? 'advisor:bian' : 'advisor:chat',
+          kind: 'advisor', provider: inner.provider, model: inner.name, productCode: 'junshi', agentKey: `advisor:${advisor}`,
           tenantId: owner?.tenantId ?? null, userId: owner?.userId ?? null,
           usage: { inputTokens: u.inputTokens, outputTokens: u.outputTokens, cachedInput: cached },
         });

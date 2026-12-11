@@ -6,6 +6,17 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时第一步按评审改：写入与结果卡同一事务、等批按小段读库、@ 五位参谋、谁在干什么、易谋自己接活、对话收费开关 · 影响面：新表 `advisor_presence`；`GET …/advisor/messages` 多 `activity`、消息多 `to`；消息 kind 去掉 `decision` / `status`；`to` 收五位核心参谋；worker 连接池与并发
+
+- 缺陷：写进计划和结果卡原来分两步，中间进程没了，重试会把写成的说成「没执行」（写脚本看到已有选题、换题指纹对不上）。改成同一个事务；重试看到结果卡直接返回并再排一次登记。守卫「写进计划之后、活动返回之前出错重试」。
+- 缺陷：批复先写库再发信号，信号丢了流程会一直等到奏折到期才执行。改成每 `approvalPollMinutes`（默认 10 分钟）醒一次读库，信号只是让它早醒；到期按奏折的到期时间判断。守卫「批复的信号丢了」。
+- 接口：`to` 收五位核心参谋（原来 @ 鸣璋直接 400）；@ 易谋由他直接接，@ 还没接上的由诸葛照实说；`to` 随消息存进消息流。读消息流同时带 `activity`（正在输入 / 正在写脚本 / 正在整理），存在新表 `advisor_presence`，调模型前写、干完 / 递奏折 / 失败清，5 分钟没续就不算。批复和过期不再另写消息，状态在奏折上。
+- 对话里的易谋能用 `take_task` 自己接活（记「易谋接下这件事」，权限和奏折照旧），提示词去掉「请老板让诸葛派给你」；一件事做完不再调模型问诸葛（每件省一次请求）；到点开工不再跳过要拍的内容。
+- 对话收费跟老参谋团同一个开关 `advisorRequireJunshiPlan`：开着时要套餐和额度，回完按真实 token 扣一次；任务不扣。
+- worker 自己的 Prisma 连接池默认 3 条、活动并发默认 4（`docs/DEPLOYMENT.md` §5.4）。
+- 测试：`advisor/test/advisor.test.ts` 18 例全绿（Mac mini Node 24，新加写入后重试、信号丢失、@ 参谋、易谋接活、谁在干什么、收费开关）；server / advisor tsc 0 错；server `accountDeletion` + `aiRoutes` 22/22。顺带修了假模型认不出工具成功的问题（原来所有「交回」都走了「没执行」那一支，旧用例没断言到）。
+- 真实模型（本机测试库，OneToken `deepseek-v4.1-flash`，本机 Node 25）：到点开工 → 奏折 → 批准 3/3（13.6–17.6 秒，4 次请求，约 1.06 万输入 / 0.8–1.3 千输出，诸葛不再多一次）；对话移交 3/3（14.6–15.6 秒，3–4 次，4.9–6.8 千输入）；@ 易谋 → 易谋接活 → 奏折 → 批准 3/3（23–27 秒，对话加任务共 7–8 次，1.56–1.84 万输入 / 2.0–2.5 千输出）。补一句提示词（写工具 ok=true 就是已经写好）后又各跑 2 遍全过，交回里不再出现「等老板批」。
+
 ### 2026-12-11 · 参谋运行时第一步（诸葛 + 易谋，名单内的开通）· 影响面：新包 `advisor/`（独立 worker）；三张新表；`/api/ops-plan/grants/:id/advisor/*` 四个接口；模型新用途 `advisor`；`token_usage.kind='advisor'`；FeatureFlag `advisor-runtime`
 
 - 照声量AI 仓库 `docs/advisor-agent-architecture.md` §12.1 做：OpenAI Agents SDK（TS，0.22.0）+ Temporal 1.28 + `@temporalio/openai-agents` 2.0.0，独立进程 `advisor/`（要 zod 4），API 进程只加 `@temporalio/client`。工程约束见 `docs/agents/08-backend.md` §8.5。

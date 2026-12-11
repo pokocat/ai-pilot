@@ -152,6 +152,7 @@ async function redactRetained(tx: Tx, userId: string, tenantId: string, deleteTe
     await tx.opsUpcomingPause.deleteMany({ where: { grantId: { in: opsGrantIds } } });
     // 参谋运行时（2026-12-11）：消息流、任务板、奏折都是这个人和参谋团的对话与安排，随开通一并删。
     await tx.advisorMessage.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorPresence.deleteMany({ where: { grantId: { in: opsGrantIds } } });
     await tx.advisorMemorial.deleteMany({ where: { grantId: { in: opsGrantIds } } });
     await tx.advisorTask.deleteMany({ where: { grantId: { in: opsGrantIds } } });
   }

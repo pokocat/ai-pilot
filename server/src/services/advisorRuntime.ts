@@ -5,14 +5,16 @@ import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
 import type { AdvisorDecisionRequest, AdvisorMessagesView, AdvisorSendResult, AdvisorTasksView } from '../../../shared/contracts';
 import { moderate } from './moderation.js';
-import { assertChatLeft, countChat } from './opsChat.js';
+import { assertChatLeft, countChat, requireJunshiPlan } from './opsChat.js';
+import { planGateState, PlanRequiredError } from './planGate.js';
+import { assertPlanActive, ensureQuota } from './tokenQuota.js';
 import { OpsPlanError, userGrant } from './opsPlanGrant.js';
 import { advisorEnabledFor } from './advisorFlag.js';
 import {
   REJECT_REASON_MAX, appendAdvisorMessage, decideAdvisorMemorial, findAdvisorMessage, listAdvisorMessages, listAdvisorTasks, memorialView, messageViews,
 } from './advisorBoard.js';
 import {
-  ADVISOR_SIGNALS, ADVISOR_TASK_QUEUE_DEFAULT, ADVISOR_WORKFLOWS, chatWorkflowId, type AdvisorDecideSignal, type AdvisorInboxItem,
+  ADVISOR_CORE_KEYS, ADVISOR_SIGNALS, ADVISOR_TASK_QUEUE_DEFAULT, ADVISOR_WORKFLOWS, chatWorkflowId, type AdvisorDecideSignal, type AdvisorInboxItem,
 } from '../data/advisorRuntime.js';
 
 type Actor = { id: string; tenantId: string };
@@ -77,8 +79,27 @@ async function advisorGrant(user: Actor, grantId: string, opts: { active: boolea
 const sendSchema = z.object({
   text: z.string().trim().min(1, '说点什么再发').max(2000, '一条最多 2000 字'),
   clientRequestId: z.string().trim().min(8).max(80),
-  to: z.enum(['jun', 'bian']).optional(),
+  to: z.enum(ADVISOR_CORE_KEYS, { errorMap: () => ({ message: 'to 要是五位核心参谋之一' }) }).optional(),
 }).strict();
+
+/**
+ * 收费规则开关（ops-plan 的 payload.advisorRequireJunshiPlan，和老参谋团对话同一个）：true 时老板发消息要有军师套餐、没过期、
+ * 还有 token 额度，回复按真实 token 扣（worker 回完扣，见 advisorBoard.chargeAdvisorReply）。开关在发消息时冻结进这条消息。
+ * 任务是系统发起的，不扣。错误码和老对话一样（PLAN_REQUIRED / PLAN_EXPIRED / INSUFFICIENT_QUOTA）。
+ */
+async function chatBilling(userId: string): Promise<boolean> {
+  if (!(await requireJunshiPlan())) return false;
+  try {
+    if ((await planGateState(userId)) === 'none') throw new PlanRequiredError();
+    await assertPlanActive(userId);
+    await ensureQuota(userId);
+  } catch (e) {
+    const x = e as { message?: string; statusCode?: number; code?: string };
+    if (x.statusCode && x.code) throw new OpsPlanError(x.message ?? '', x.statusCode, x.code);
+    throw e;
+  }
+  return true;
+}
 
 /**
  * 老板发一条：写进消息流（去重键 boss:<clientRequestId>）→ 记一次今天的条数 → 给对话流程发信号（没在跑就起一条）。
@@ -94,10 +115,11 @@ export async function sendAdvisorMessage(user: Actor, grantId: string, body: unk
   const replay = !!msg;
   if (!msg) {
     await assertChatLeft(row);
+    const billJunshi = await chatBilling(user.id);
     if (!(await moderate('input', text, { userId: user.id, tenantId: user.tenantId }))) {
       throw new OpsPlanError('这条消息没有通过内容审核，换个说法再发', 422, 'MODERATION_BLOCK');
     }
-    const r = await appendAdvisorMessage({ grantId: row.id, dedupeKey, from: 'boss', kind: 'text', text, meta: { clientRequestId, to: to ?? null } });
+    const r = await appendAdvisorMessage({ grantId: row.id, dedupeKey, from: 'boss', kind: 'text', text, meta: { clientRequestId, to: to ?? null, billJunshi } });
     msg = r.row;
     if (r.created) await countChat(row.id);
   }
@@ -110,8 +132,9 @@ export async function sendAdvisorMessage(user: Actor, grantId: string, body: unk
 const decisionSchema = z.object({ approve: z.boolean(), reason: z.string().max(200).optional() }).strict();
 
 /**
- * 批复奏折：库里先定（只认待批且没到期的），再给那件事的流程发信号。同样的批复重发：原样返回、再发一次信号（流程按库里的结果走，收两次没关系）。
- * 流程已经结束（找不到）不算错：库里的结果就是结果。
+ * 批复奏折：库里先定（只认待批且没到期的），再给那件事的流程发信号。批复不另写消息：状态在奏折上，读消息流时带出最新的。
+ * 同样的批复重发：原样返回、再发一次信号（流程按库里的结果走，收两次没关系）。流程已经结束（找不到）不算错。
+ * 信号发不出去回 503，但库里已经批了：流程每隔 approvalPollMinutes 自己醒来读库，最多晚这么一段。
  */
 export async function decideAdvisor(user: Actor, grantId: string, memorialId: string, body: unknown) {
   const row = await advisorGrant(user, grantId, { active: true });
@@ -120,12 +143,6 @@ export async function decideAdvisor(user: Actor, grantId: string, memorialId: st
   const input = parsed.data as AdvisorDecisionRequest;
   if (!input.approve && (input.reason ?? '').trim().length > REJECT_REASON_MAX) throw new OpsPlanError(`原因最多 ${REJECT_REASON_MAX} 个字`, 400, 'BAD_REQUEST');
   const { row: m, changed } = await decideAdvisorMemorial(row.id, memorialId, input.approve, input.reason);
-  if (changed) {
-    await appendAdvisorMessage({
-      grantId: row.id, dedupeKey: `decision:${m.id}`, from: 'boss', kind: 'decision', taskId: m.taskId,
-      text: m.status === 'approved' ? '批准' : `驳回${m.reason ? `：${m.reason}` : ''}`, meta: { memorialId: m.id },
-    });
-  }
   try {
     await (await signaler()).signalDecision(m.workflowId, { memorialId: m.id });
   } catch (e) {

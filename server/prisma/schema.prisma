@@ -1305,6 +1305,22 @@ model AdvisorMemorial {
   @@map("advisor_memorial")
 }
 
+/// 参谋运行时：谁正在输入、在干什么（读消息流时一起带出）。一条流程一行，开始调模型时写、干完 / 递奏折 / 失败时删；
+/// 进程没了删不掉的靠 expiresAt 兜底（读的时候只认没过期的），不会一直挂着「正在输入」。
+model AdvisorPresence {
+  id         String   @id @default(cuid())
+  grantId    String
+  workflowId String   @unique
+  advisor    String // jun | bian
+  text       String // 正在输入 / 正在写脚本 / 正在整理
+  taskId     String?
+  since      DateTime
+  expiresAt  DateTime
+
+  @@index([grantId])
+  @@map("advisor_presence")
+}
+
 /// 运营方案制作回执（声量AI → 军师，第三段，声量AI ops-plan-system-design.md §14.4）。防重 (source, receiptId)。
 model OpsPlanReceipt {
   id          String   @id @default(cuid())

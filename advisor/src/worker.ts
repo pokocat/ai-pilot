@@ -22,11 +22,22 @@ export function advisorPlugin(): OpenAIAgentsPlugin {
 
 export interface WorkerOptions { connection: NativeConnection; client: Client; taskQueue: string; namespace?: string; plugin?: OpenAIAgentsPlugin }
 
+const intEnv = (name: string, d: number) => {
+  const n = Number(process.env[name]);
+  return Number.isInteger(n) && n > 0 ? n : d;
+};
+
+/**
+ * 并发显式设小：生产库连接数紧（接口进程只有 5 条），模型接入点也限流；到点开工一次起很多件事也只是排队。
+ * 活动并发 ADVISOR_MAX_ACTIVITIES 默认 4：插件的模型调用也是活动，和读写库的活动共用这一个上限，所以同时在调模型的最多 4 个。
+ * 数据库连接池见 main.ts（默认 3 条）。
+ */
 export async function createAdvisorWorker(o: WorkerOptions): Promise<Worker> {
-  activities.setActivityTemporal(o.client, o.taskQueue);
   return Worker.create({
     connection: o.connection, namespace: o.namespace ?? 'default', taskQueue: o.taskQueue,
     workflowsPath: WORKFLOWS_PATH, activities, plugins: [o.plugin ?? advisorPlugin()],
+    maxConcurrentActivityTaskExecutions: intEnv('ADVISOR_MAX_ACTIVITIES', 4),
+    maxConcurrentWorkflowTaskExecutions: intEnv('ADVISOR_MAX_WORKFLOW_TASKS', 10),
   });
 }
 

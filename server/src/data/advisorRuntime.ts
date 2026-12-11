@@ -12,8 +12,14 @@ export const ADVISOR_SCHEDULE_ID = 'advisor-daily-start';
 export const chatWorkflowId = (grantId: string) => `advisor-chat-${grantId}`;
 export const taskWorkflowId = (taskId: string) => `advisor-task-${taskId}`;
 
-/** 对话收件箱里的一条：老板的消息（按序号）或一件事做完的通知。 */
-export type AdvisorInboxItem = { kind: 'boss'; seq: number } | { kind: 'task_done'; taskId: string };
+/** 对话收件箱里的一条：老板的消息（按序号）。一件事做完不再通知诸葛：易谋自己在消息流里交结果，诸葛下次从消息流里读到。 */
+export type AdvisorInboxItem = { kind: 'boss'; seq: number };
+
+/** 五位核心参谋。老板 @ 谁就把 key 放在 to 里；这一步只接上了诸葛和易谋。 */
+export const ADVISOR_CORE_KEYS = ['jun', 'bian', 'ip', 'grow', 'copy'] as const;
+export const ADVISOR_CONNECTED_KEYS = ['jun', 'bian'] as const;
+/** 「谁在干什么」一次写下后的有效期：模型活动超时 240 秒再留点余量；每次调模型前续一次。 */
+export const ADVISOR_PRESENCE_TTL_MS = 5 * 60_000;
 export interface AdvisorDecideSignal { memorialId: string }
 
 /** 防失控与成本的默认值；运营可以在开关 payload 里改（advisorLimitsOf）。 */
@@ -28,6 +34,8 @@ export const ADVISOR_DEFAULTS = {
   dailyTasks: 10,
   /** 奏折多久没批算过期（小时）。 */
   approvalHours: 24,
+  /** 等批时每隔几分钟醒一次读库里的批复（批复的信号丢了也不会拖到过期；到期仍以奏折的到期时间为准）。 */
+  approvalPollMinutes: 10,
   /** 一件事干活的总时长上限（分钟，不含等批的时间）。 */
   workMinutes: 20,
   /** 对话没有新消息多久结束这一轮（分钟）。 */

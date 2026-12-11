@@ -4765,10 +4765,15 @@ export interface OpsAdvisorSettingWrite { cadence?: OpsAdvisorCadence; grants?: 
 export interface OpsUpcomingPauseWrite { key: string; paused: boolean; }
 
 /* —— 参谋运行时第一步：消息流、任务板、奏折（docs/agents/08-backend.md §8.5；只对 advisor-runtime 名单里的开通） —— */
-/** 谁说的：老板、诸葛、易谋、系统（状态行、批复记录）。 */
+/** 谁说的：老板、诸葛、易谋、系统（方案不在名单里这类提示）。 */
 export type AdvisorSpeaker = 'boss' | 'jun' | 'bian' | 'system';
-/** text 说话；dispatch 派活；handoff 移交；card 结果卡；memorial 奏折；decision 批复；status 状态行；error 没做成。 */
-export type AdvisorMessageKind = 'text' | 'dispatch' | 'handoff' | 'card' | 'memorial' | 'decision' | 'status' | 'error';
+/** 五位核心参谋（老板 @ 谁）。这一步只接上了 jun、bian；@ 另外三位由诸葛接话并照实说还没接上。 */
+export type AdvisorCoreKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+/**
+ * text 说话（老板的、参谋的）；dispatch 派活 / 接活（from → to 一句做什么）；handoff 移交（from → to）；card 结果卡；
+ * memorial 奏折（批复不另写消息，状态在 memorial 上，读的时候是最新的；批准后的后续是新消息）；error 没做成。
+ */
+export type AdvisorMessageKind = 'text' | 'dispatch' | 'handoff' | 'card' | 'memorial' | 'error';
 /** 交接单五行。 */
 export interface AdvisorBrief { goal: string; basis: string; decided: string; deliver: string; returnTo: string; }
 /** 结果卡：一条脚本（写脚本 / 换选题）。 */
@@ -4807,6 +4812,8 @@ export interface AdvisorMessage {
   text: string;
   taskId: string | null;
   at: string;
+  /** 老板的消息：点名给谁（没点名 null）；dispatch / handoff：交给谁。其余 null。 */
+  to: AdvisorCoreKey | null;
   /** kind = card 时有。 */
   card?: AdvisorScriptCard | null;
   /** kind = memorial 时有，状态是读的时候的最新状态。 */
@@ -4814,10 +4821,21 @@ export interface AdvisorMessage {
   /** kind = dispatch 时有。 */
   brief?: AdvisorBrief | null;
 }
-/** GET …/advisor/messages?after=<seq>&limit=<n>：按序号读，after 缺省从头。 */
-export interface AdvisorMessagesView { messages: AdvisorMessage[]; lastSeq: number; }
-/** POST …/advisor/messages。同一 clientRequestId 重发返回原来那条（replay=true），不再记一次条数。 */
-export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: 'jun' | 'bian'; }
+/** 谁正在输入、在干什么。干完、递了奏折、失败都会清掉；进程没了清不掉的最多挂 5 分钟。 */
+export interface AdvisorActivity {
+  advisor: 'jun' | 'bian';
+  /** 用户看得懂的话：正在输入 / 正在写脚本 / 正在整理。 */
+  text: string;
+  since: string;
+  taskId: string | null;
+}
+/** GET …/advisor/messages?after=<seq>&limit=<n>：按序号读，after 缺省从头；activity 是读的这一刻的状态。 */
+export interface AdvisorMessagesView { messages: AdvisorMessage[]; lastSeq: number; activity: AdvisorActivity[]; }
+/**
+ * POST …/advisor/messages。同一 clientRequestId 重发返回原来那条（replay=true），不再记一次条数。
+ * to：@ 了谁（五位核心参谋之一）。不带由诸葛接话；带了 jun / bian 由他直接接话；带了还没接上的，诸葛照实说。
+ */
+export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: AdvisorCoreKey; }
 export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; }
 /** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。 */
 export interface AdvisorDecisionRequest { approve: boolean; reason?: string; }
