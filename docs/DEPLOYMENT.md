@@ -491,6 +491,10 @@ fc-list :lang=zh | wc -l && fc-match "Noto Sans CJK SC" && fc-match "Noto Serif 
 > **先发代码不会误放量**：唯一的开关就是 `FeatureFlag` 行 `creative-poster` 的 `enabled`，而**行缺失被显式当作「关」**（生产库本来就没有这一行）。所以不存在「忘了留 false」这种事。
 > ⚠️ 但注意另一面：这一行在 prisma 里 `enabled` 是 `@default(true)`，后台写 payload 走 upsert。服务端因此在保存配置时**每次都显式落一遍 `enabled`**（patch 没带就回落到当前值），否则运营第一次进后台「只改个单价」就会创建出 `enabled=true` 的行，把还没验收的功能放出去。改 `updateCreativeConfig` 时别把这一步当冗余删掉。
 
+### 5.4a 运营方案首次上线
+
+顺序、账号、执行前后核对、开关和回退全在 **`docs/OPS_PLAN_LAUNCH.md`**。要点：先由临时迁移账号在正式库执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql`（属主 `aibuzz`，`junshi_app` 读写；第 2 段给四张老表加可空列，挑低峰）；再给发布机测试库 `junshi_migration_test` 同步表结构；然后 `deploy-prod.sh --schema-reviewed`。开关 `ops-plan` 关着时用户接口 404、服务间接口 503；要关就设 `enabled=false`，不要删行。参谋运行时（下一节）在运营方案跑通之后再上。
+
 ### 5.4 参谋运行时（Temporal + advisor worker）
 
 上线步骤、回滚、排查、连接数预算全在 **`docs/ADVISOR_RUNTIME_DEPLOYMENT.md`**；工程约束见 `docs/agents/08-backend.md` §8.5。要点：

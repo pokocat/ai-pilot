@@ -1,0 +1,180 @@
+# 运营方案首次上线手册（军师侧）
+
+> 正式线上 A/B 两台都还停在 `02e0f208`（2026-11-25）。这一次要发的是 main 上之后的全部运营方案提交（第一段到第五段，加上参谋运行时的代码）。本文按真实顺序写：每一步谁来做、用哪个账号、做之前查什么、做完查什么。
+> 参谋运行时（Temporal + advisor worker）放在本文全部做完、运营方案对内部账号跑通之后，按 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md` 单独上，不和这一次混在一起。
+> 接口契约见 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md` 和 `docs/OPS_PLAN_SEGMENT2…5_CONTRACT.md`；集群发布工具见 `docs/CLUSTER_DEPLOYMENT.md`。
+
+## 0. 顺序总览
+
+| 步 | 做什么 | 谁 | 对线上用户的影响 |
+|---|---|---|---|
+| 1 | 建表：在正式库执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql` | 运维（临时迁移账号） | 第 1 段无；第 2 段给四张老表各加一次很短的排他锁，挑低峰 |
+| 2 | 发布机的测试库同步表结构 | 运维 | 无（只动 `junshi_migration_test`） |
+| 3 | 发布代码 `deploy-prod.sh --schema-reviewed` | 运维 | 正常滚动发布；开关全关，用户看不到运营方案（例外见 §4） |
+| 4 | 配环境变量（军师调声量AI 的地址和令牌） | 运维 + 声量AI | 无（开关还关着，只排队不发） |
+| 5 | 打开 `ops-plan` 开关 | 运营（后台） | 声量AI 的开通通知开始受理；入口在声量AI 那边 |
+| 6 | 验收 | 统筹 + 声量AI | — |
+| 7 | 参谋运行时（另一份手册） | — | — |
+
+顺序不能乱：表不在，新代码一启动查会话、记忆就报错（Prisma 默认查全部列）；军师开关没开时声量AI 的开通会收到 503，声量AI 按退避重试，所以声量AI 的入口要在第 5 步之后开。
+
+## 1. 建表（发布前，运维）
+
+**账号**：和 2026-11-24 那次一样，建一个临时迁移账号，执行完删掉。它要能 `SET ROLE aibuzz`（`aibuzz` 是现有表的属主；改老表、建索引都要属主身份）。脚本里会切到 `aibuzz` 建表，新表属主是 `aibuzz`，脚本最后给 `junshi_app` 授读写。运行账号 `junshi_app` 没有建表权限，不能用它。
+
+**执行前**：
+1. RDS 控制台：最近一次全量快照成功，日志备份开着。
+2. 看有没有长事务（它们会挡住第 2 段拿锁）：
+   ```sql
+   SELECT pid, now() - xact_start AS age, state, left(query, 80) FROM pg_stat_activity
+    WHERE datname = 'junshi_prod' AND xact_start < now() - interval '1 minute' ORDER BY age DESC;
+   ```
+3. 确认开关行的现状（`02e0f208` 的代码里没有这两个开关；正常应当查不到行）：
+   ```sql
+   SELECT id, enabled, payload FROM feature_flag WHERE id IN ('ops-plan', 'advisor-runtime', 'biz-profile-context');
+   ```
+   查到 `ops-plan` 且 `enabled=true` 的话，先在后台关掉或删掉这一行，再往下走。
+
+**执行**：
+```bash
+psql "host=pgm-bp1gp4819mbs30z3.pg.rds.aliyuncs.com port=5432 dbname=junshi_prod user=<临时迁移账号> sslmode=require" \
+  -v ON_ERROR_STOP=1 -f deploy/sql/2026-12-12-ops-plan-advisor.sql
+```
+
+脚本分五段，每段的作用和出错时怎么办都写在文件头：
+- 第 0 段：只读检查（库名、能否切到 `aibuzz`、`junshi_app` 是否存在、老表属主、新表是否已存在）。不过就停，什么都没改。
+- 第 1 段：16 张新表和 28 个索引，再给 `junshi_app` 授权。线上代码不读这些表，执行它对线上没有影响。
+- 第 2 段：四张老表加可空列：`user_journey` 2 列、`session` 1 列、`memory` 1 列、`casefile_order` 15 列。不设默认值，只改表定义、不重写数据，但每张表要拿一下排他锁。设了 `lock_timeout 5s`，拿不到锁就整段回滚，挑低峰重跑这一段即可。**挑低峰执行。**
+- 第 3 段：老表上两个索引，用 `CONCURRENTLY`，不挡读写；表大会慢一些。
+- 第 4 段：执行后的只读核对。
+
+**执行后**（第 4 段会打印出来）：16 行新表，属主都是 `aibuzz`，`junshi_app` 的四项权限全是 `t`；老表新列 4 行（casefile_order 15、memory 1、session 1、user_journey 2）；两个老表索引 `indisvalid = t`。最后删掉临时迁移账号。
+
+**pgvector**：这次没改 `pgvector.sql`，这份 SQL 也不碰向量列。但要注意：发布工具的结构比对会把库里多出来的、Prisma 不认识的列当成差异（2026-12-12 在 PG18 上模拟过：多一列 `memory.embedding_vec` 加一个索引，`migrate diff --exit-code` 返回 2，要求删列删索引）。2026-11-25 那次 `--schema-reviewed` 在正式库通过了，说明当时正式库没有向量列。如果那之后有人在正式库跑过 `pgvector.sql`，这次发布会在结构比对这一步被拦下，和这份 SQL 无关。所以执行前多查一句，应当查不到行：
+```sql
+SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'embedding_vec';
+```
+查到了就先停，找统筹定怎么处理（发布工具目前不支持向量列）。
+
+**回退**：旧代码 `02e0f208` 不读新表和新列，留着不影响回退发布，不要因为回退去删表。
+
+## 2. 发布机测试库同步表结构（发布前，运维）
+
+发布工具在备用机上跑全量测试，连的是同一个 RDS 上的 `junshi_migration_test`（`/etc/junshi/release-test.env`）。`cluster_remote.py` 的 build 只做 `npm ci / prisma generate / build / npm test / test:profile`，**不会给测试库建表**。这次新增的测试要读写新表，而且老表的新列不在测试库里，几乎所有用到会话或记忆的用例都会报错。所以发布前要先用测试库自己的账号同步一次：
+
+```bash
+# 在一个装好 main 依赖的目录里（例如发布机上一次构建留下的 server/），只连测试库
+node --env-file=/etc/junshi/release-test.env node_modules/prisma/build/index.js db push --skip-generate
+```
+
+只动 `junshi_migration_test`。`release-test.env` 里的账号不是 `junshi_app`，库名也不是 `junshi_prod`，发布工具自己也会核对这两点。
+
+## 3. 发布代码（运维）
+
+```bash
+bash scripts/deploy-prod.sh --plan            # 先看计划：会提示 schema 变了
+bash scripts/deploy-prod.sh --schema-reviewed
+```
+
+- `--schema-reviewed` 只读对比 RDS 和目标结构（`cluster_remote.py` 的 `schema_check`，就是 `prisma migrate diff --from-url <运行账号的 DATABASE_URL> --to-schema-datamodel prisma/schema.prisma --exit-code`），不执行 DDL。§1 没做完，这一步会拦下来，不会切流。
+- 服务端新依赖 `@temporalio/client` 1.28.0（纯 JS，不含原生模块，不需要系统包），随 `npm ci` 安装。API 进程**启动时不连** Temporal，只在参谋运行时名单里的开通发消息时才连（`advisorRuntime.ts`）。
+- 发布后两台 API 和 A 机定时进程会多出 5 个定时任务：`ops-plan-topics`、`ops-plan-swap`、`ops-plan-outbox`、`ops-plan-register`、`ops-plan-biz-import`。开关关着时它们每轮只读开关、空跑一次，每小时大约多 32 行 `[scheduler] … ok` 日志。
+
+## 4. 开关全关时，现有用户看到什么
+
+结论：小程序、H5、PC 工作台、运营后台对现有用户**没有可见变化**。下面是逐项核对代码的依据，以及两处和「全部关着」不一致的地方。
+
+**由开关管住的**
+- `routes/opsPlan.ts` 的 46 个接口一开头都调 `requireOn`：用户接口回 404 `OPS_PLAN_DISABLED`，服务间接口在鉴权之后回 503（`opsPlanEnabled()`，`services/opsPlanGrant.ts:39`；开关行不存在也算关）。
+- 套餐闸里新加的「有生效开通就放行」只对 `/api/ops-plan/` 路径生效，这些路径本身都是 404。
+- 登录时领取挂起的开通（`identityProvisioning.ts`、`studioWeb.ts`）会先判断 `opsPlanEnabled()`。
+- 军师调声量AI（`services/opsOutbox.ts`、`opsRegister.ts`）先判断开关，再判断 `OPS_STUDIO_API_BASE` / `OPS_STUDIO_S2S_TOKEN` 是否都配了，两个条件都满足才发请求。
+- 参谋运行时：`advisor-runtime` 开关不在时，名单为空（`services/advisorFlag.ts`），一律走老的参谋团对话。
+
+**由数据决定、现有数据下结果不变的**
+- 会话列表和搜索加了 `opsGrantId: null` 条件（`routes/sessions.ts`、`routes/search.ts`）。现有会话这一列全是 null，结果和以前一样。
+- 案卷视图加了「不显示运营方案的未来任务」（`casefile.ts`）。现有军令这一列全是 null，条件恒为真。
+- 普通对话组上下文时多查一次 `ops_plan_grant`（`context.ts` → `opsBiz.ts`）。没有开通时经营数据块的文字和以前逐字相同，只多一次数据库往返。
+- 生成链路的运营方案分支只由 `opsPlan.ts` 传入的 `ops` 触发，普通对话的计费、额度预扣不变。
+- 账号注销会多清几张新表，没有数据时什么都不删。
+
+**和「全部关着」不一致的地方（上线前请统筹拍板）**
+1. **`/api/business-profile/*` 的 14 个接口没有挂开关**（`routes/businessProfile.ts`）。这是第一段契约 §22 的决定：「军师这边全是新增接口，小程序不调，建议不加开关」。所以发布后这些接口就对所有登录用户开着，没有套餐的用户也能调（`app.ts` 的无套餐放行名单）。它们会写现有的 `Profile`（就是小程序读的那份档案）、`user_journey.bizOnboardingJson`、`memory.confirmedAt`。其中 `onboarding/parse-text`、`onboarding/parse-file` 调主模型，路由上没有单独限流，只有全局限流。小程序、H5、PC 现在都不调这些接口，所以用户看不到；但只要声量AI 网页先上了建档页面，它不经过军师的 `ops-plan` 开关就能用。
+2. **两个定时任务把「开关行不存在」当成「开」**：`ops-plan-topics`（`services/opsTopics.ts`）和 `ops-plan-swap`（`services/opsTaskEvents.ts`）调的是 `isFeatureEnabled('ops-plan')`，没传 `false`，而默认值是 `true`。其余入口都传了 `false`。现在没有开通，所以只是空跑。但如果以后用「删掉开关行」来关运营方案，自动出选题（会调模型）和顺延调换会继续跑，用户接口却已经是 404。要关运营方案，就把开关行设成 `enabled=false`，**不要删行**；或者先把这两处补上 `false` 再发布。
+
+**只在运营后台能看到**
+- 模型路由页多了一个「参谋运行时（advisor）」用途，显示未配置。
+- 成本页多了一类 kind 标签。
+- 新接口 `GET /admin/ops-plan/grants/:id/chat-usage`（只查管理员）。后台导航没改。
+
+## 5. 配置清单
+
+### 5.1 环境变量（两台 `/etc/junshi/junshi-prod.env`）
+
+| 变量 | 默认 / 没配时 | 这次要配成 | 依据（代码） |
+|---|---|---|---|
+| `JUNSHI_PLAN_GRANT_ENABLED` | 不是 `true` 就不放行：所有 s2s 接口（代售套餐和运营方案）回 503 `PLAN_GRANT_DISABLED` | 已是 `true`（2026-11-25 打开），不动 | `services/externalPlanGrant.ts:43` |
+| `JUNSHI_PLAN_GRANT_AUDIENCE` | `junshi-plan-grant` | 不配（用默认） | 同上 `:44` |
+| `JUNSHI_PLAN_GRANT_CLIENT_ID` | `aistar-junshi-grant` | 不配（用默认） | 同上 `:45` |
+| `OPS_STUDIO_API_BASE` | 空：军师要发给声量AI 的通知只进 `ops_plan_outbox` 排队，不发；配好后定时任务补发 | 声量AI 后端的根地址（不带 `/api`，例如 `https://<声量AI 后端域名>`），由声量AI 给 | `services/opsOutbox.ts:82-87` |
+| `OPS_STUDIO_S2S_TOKEN` | 空：同上 | 和声量AI 的 `AEP_OPS_PLAN_S2S_TOKEN` **同一个值**，由声量AI 生成后两边各存一份，不进仓库 | `services/opsOutbox.ts:82-90`、`server/.env.example:53` |
+| `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` / `ADVISOR_TASK_QUEUE` | `localhost:7233` / `default` / `advisor`；只在参谋运行时名单里的开通发消息时才用 | 这一次**不配**，放到参谋运行时上线时 | `services/advisorRuntime.ts:49-55` |
+
+`SPECIALIST_BILLING_READY` 不是环境变量，是代码里写死的常量 `false`（`services/opsTeam.ts:100`）。和声量AI 的「冻结 / 结算 / 释放」三个接口（第五段契约 §6）对齐之前，专项参谋一律不开放（卡片 `open:false`，申请接口回 409 `OPS_SPECIALIST_CLOSED`），后台的 `specialists` 配置也打不开它。要开放得改代码再发布。
+
+### 5.2 声量AI 调军师（入站，机器令牌）
+
+全部用账号中心的机器令牌，**和代售套餐同一个客户端、同一个 aud、同一个 scope**。`aistar-junshi-grant` 在 2026-11-25 已经上线，不用新登记客户端（`services/externalPlanGrant.ts:34`、`authorizePlanGrantCaller`；第二段契约 §1）：
+
+- 客户端 `aistar-junshi-grant`，`client_credentials`，`aud=junshi-plan-grant`，`scope=junshi:plan.grant`。
+
+| 接口 | 用途 | 开关关着时 |
+|---|---|---|
+| `POST /api/s2s/ops-plan-openings` | 开通通知（按 `source + orderNo` 防重） | 503 `OPS_PLAN_DISABLED` |
+| `POST /api/s2s/ops-plan-openings/revoke` | 撤销 | 503 |
+| `POST /api/s2s/ops-plan-openings/settings` | 改设置（整份覆盖，只收更大的版本号） | 503 |
+| `GET /api/s2s/ops-plan-openings/:source/:orderNo` | 对账 | 503 |
+| `POST /api/s2s/ops-plan-receipts` | 制作回执（按 `source + receiptId` 防重） | 503 |
+
+### 5.3 军师调声量AI（出站，静态令牌）
+
+`Authorization: Bearer <OPS_STUDIO_S2S_TOKEN>`，地址 `{OPS_STUDIO_API_BASE}` 加下面的路径。失败按指数退避重试，最多 12 次，间隔最长 6 小时（`services/opsOutbox.ts`）：
+
+| 路径 | 用途 | 依据 |
+|---|---|---|
+| `/api/s2s/ops-plan/productions` | 登记制作任务 | `services/opsRegister.ts:18` |
+| `/api/s2s/ops-plan/plan-adjustments` | 计划调整后把做好的内容放回待确认 | `services/opsOutbox.ts:40` |
+| `/api/s2s/ops-plan/upcoming-pauses` | 暂停同步（整份暂停 key + revision） | `services/opsOutbox.ts:41` |
+
+### 5.4 运营开关（运营后台「功能开关」，存在 `feature_flag` 表）
+
+| 开关 | 行不存在 | 打开后 | payload 字段（不填用默认） |
+|---|---|---|---|
+| `ops-plan` | 关（例外：两个定时任务，见 §4） | 运营方案全部接口、定时任务、军师调声量AI | `advisorRequireJunshiPlan`（默认 `false`：参谋团对话不要求军师套餐、不扣军师 token）· `advisorDailyMessages`（默认 50/天）· `lobbyDailyMessages`（默认 20/天）· `specialists`（被 `SPECIALIST_BILLING_READY=false` 压住，填了也不生效） |
+| `advisor-runtime` | 关 | 只有 `payload.grants` 名单里的开通走新运行时 | 见 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md`；这一次不开 |
+| `biz-profile-context` | 关 | 企业资料注入对话上下文 | 第一段契约 §21；这一次不开 |
+
+## 6. 打开顺序、验收、回退
+
+**打开顺序**
+1. §1–§3 做完，两台 API 健康、ALB 就绪，开关都关着。先在线上确认 §4 的现象：机器令牌调 `POST /api/s2s/ops-plan-openings` 得到 503 `OPS_PLAN_DISABLED`；用户令牌调 `GET /api/ops-plan/current` 得到 404。
+2. 两台配 `OPS_STUDIO_API_BASE`、`OPS_STUDIO_S2S_TOKEN`（改前备份 env 文件），重启后核对进程环境。开关还关着，这一步什么都不会发。
+3. 运营后台建 `ops-plan` 行，`enabled=true`，payload 先留空（按默认）。缓存 60 秒，等一分钟再验。
+4. 通知声量AI 打开入口（只给内部测试账号）。
+
+**验收**（内部测试账号）
+- 声量AI 开通一份 → 军师 200 `applied`，或者用户还没进过军师时 202 `pending`，进军师后领取；同一订单号重放返回 `replay:true`。
+- `GET /api/ops-plan/current` 能读到这份开通，计划里有本周任务。
+- 10 分钟内 `ops_plan_outbox` 里 `register` 的条目变成已发送，声量AI 那边能看到登记的任务；改一次暂停，`pauses` 当场发出。
+- 声量AI 发一条制作回执 → 对应任务状态更新；同一个 `receiptId` 重放返回第一次的结果。
+- 撤销这份开通 → 未做完的未来任务被删掉，`status='revoked'`。
+- 三个服务 15 分钟内没有新的 error 日志。
+
+**回退**
+- 先让声量AI 关掉入口。
+- 军师侧把 `ops-plan` 设成 `enabled=false`（**不要删行**，原因见 §4 第 2 条）。之后声量AI 的通知收到 503，按它的重试或人工流程处理；`ops_plan_outbox` 里没发出的留着，重新打开后补发。
+- 代码要回退就照常发布旧版本：新表和新列留着不影响旧代码。
+
+## 7. 上线前的演练记录
+
+见 `docs/CHANGELOG.md` 2026-12-12 那一条：SQL 在临时 PG18 上的演练结果，以及 main 头在发布机同款命令下的全量测试结果。

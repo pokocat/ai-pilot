@@ -6,6 +6,14 @@
 
 ## 变更日志
 
+### 2026-12-12 · 运营方案首次上线的建表 SQL 与上线手册 · 影响面：`deploy/sql/`、`docs/OPS_PLAN_LAUNCH.md`、`docs/DEPLOYMENT.md` §5.4a、`docs/agents/13-todo.md`
+
+- 新增 `deploy/sql/2026-12-12-ops-plan-advisor.sql`，正式库从 `02e0f208` 升到 main `d1e86217`。DDL 由 `prisma migrate diff --from-schema-datamodel <02e0f208 的 schema> --to-schema-datamodel prisma/schema.prisma --script` 生成后原样照抄，内容是 16 张新表加 28 个索引、4 张老表加可空列（共 19 列）、老表上 2 个索引；没有 DROP、没有改类型。照 2026-11-24 的做法，由临时迁移账号 `SET ROLE aibuzz` 执行，再给 `junshi_app` 授读写。全文分五段：第 0 段只读检查，不过就停；第 2 段改老表，单独一个事务，`lock_timeout 5s`，挑低峰执行；第 3 段的老表索引用 `CONCURRENTLY`；第 4 段是执行后核对。这次没有执行，也没有连线上。
+- 新增 `docs/OPS_PLAN_LAUNCH.md`，按真实顺序写了：建表 → 同步发布机测试库 `junshi_migration_test` 的表结构（发布工具不会给测试库建表）→ `deploy-prod.sh --schema-reviewed` → 配 `OPS_STUDIO_API_BASE` / `OPS_STUDIO_S2S_TOKEN` → 打开 `ops-plan` → 验收 → 回退。另有对照代码逐项核对的配置清单，以及开关全关时对现有用户影响的依据。参谋运行时排在它之后，按 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md` 上。
+- 只读核对发现两处和「开关全关就没有影响」不一致，已记入 13-todo，等统筹拍板。代码没改。① `/api/business-profile/*` 的 14 个接口按第一段契约 §22 没挂开关，发布即开放。② `ops-plan-topics`、`ops-plan-swap` 两个定时任务在开关行不存在时当作开，所以关运营方案只能设 `enabled=false`，不能删行。
+- Mini 临时 PG18（18.6）演练（Node 24.12.0）：用 `02e0f208` 的 schema `db push` 建库，模拟属主 `aibuzz`、运行账号 `junshi_app`、临时迁移账号。执行 SQL 之前，发布工具的 `schema_check`（`cluster_remote.py` 原样调用）不过，这是对照；执行之后 `prisma migrate diff --from-url … --to-schema-datamodel <main> --exit-code` 退出码 0、无差异，`schema_check` 返回 `schema_matches_database: true`。16 张表属主都是 `aibuzz`，`junshi_app` 读写都通；重跑整份文件、或用不能切到 `aibuzz` 的账号跑，都在第 0 段被拦下，没有改动。这台 PG18 没有 pgvector 扩展，所以向量列用 tsvector 列加索引来模拟：`migrate diff` 返回 2，要求删掉。也就是说，正式库只要有向量列，结构比对就会拦下（11-25 那次通过了，说明当时没有）。手册里加了执行前的检查。
+- main 头（`8937ffa9`，含 `d1e86217`）按发布机的同款命令在 Mini 上跑（Node 24.12.0、独立 PG18 测试库、仓库 `.env.test`，没有任何运营方案开关）：`npm ci` → `prisma generate` → `npm run build` → 全量 2327 项（2325 通过、2 项原有跳过、0 失败）→ `test:profile` 12/12 → `scheduler.mjs --check` 通过（24 个任务，比之前多 5 个 `ops-plan-*`）。运营后台这次只改了 2 行，没有另外跑。
+
 ### 2026-12-12 · 参谋运行时上线准备评审补丁：周六必红的用例、批复不回 503、日志轮转、install.sh 切换
 
 - 用例「名单里的开通不跑老的定时选题，名单外照旧」北京时间周六、周日 18:00 前必红：方案前 2 天是准备期（`OPS_PREP_DAYS`），周六开的方案第一条内容落到下周一、本周没有内容，而老的定时选题周末 18:00 前只出本周——产品规则如此，不是缺陷；用例用「现在」开方案又按「现在」扫，才随日子变。改成方案 2026-12-07（周一）开始、`runWithNow` 钉在周三 10:00 扫。修好后北京时间周六 00:36 在 Mini 上跑 36/36。
