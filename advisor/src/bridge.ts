@@ -16,7 +16,7 @@ export { bizRows } from '../../server/src/services/opsBiz.js';
 export { bizItemDef } from '../../server/src/data/businessProfile.js';
 export { queueRegistrationsQuietly } from '../../server/src/services/opsRegister.js';
 export { advisorSettings, permOf } from '../../server/src/services/opsTeam.js';
-export { profileSnapshot, putChatValue, putUserValue } from '../../server/src/services/businessProfile.js';
+export { itemOrEmpty, profileSnapshot, putChatValue, putUserValue } from '../../server/src/services/businessProfile.js';
 export { readOnboardingState } from '../../server/src/services/bizOnboarding.js';
 export { gatherEvidence, missingOf } from '../../server/src/services/opsDiagnosis.js';
 export { addDays, weekOf } from '../../server/src/services/opsSchedule.js';

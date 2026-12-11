@@ -343,6 +343,25 @@ async function runF(i: number): Promise<FRun> {
   };
 }
 
+interface GRun { run: number; ok: boolean; reply: string; from: string | null; seconds: number; usage: unknown; note: string }
+
+/** G：问诸葛「这周我要做哪几件事？」——要把老板的待办说全（企业素材、人设），不只说计划里排的。 */
+async function runG(i: number): Promise<GRun> {
+  const { token, grantId } = await openGrant();
+  await only(grantId);
+  const t0 = new Date();
+  const r = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token, body: { text: '这周我要做哪几件事？', clientRequestId: `realrun-g-${Date.now()}-${i}` } });
+  if (r.status !== 200) return { run: i, ok: false, reply: '', from: null, seconds: 0, usage: null, note: `发消息 ${r.status}` };
+  const seq = r.body.message.seq as number;
+  const a = await until(() => prisma.advisorMessage.findFirst({ where: { grantId, dedupeKey: `reply:${seq}` } }), 5 * 60_000);
+  const seconds = (Date.now() - t0.getTime()) / 1000;
+  const reply = a?.text ?? '';
+  console.log(`  回（${a?.from ?? '-'}）：${reply}`);
+  const internal = /给诸葛|诸葛那边|交接/.test(reply);
+  const ok = !!a && /素材/.test(reply) && /人设|口头禅|出镜/.test(reply) && !internal;
+  return { run: i, ok, reply, from: a?.from ?? null, seconds, usage: await usage(token, t0), note: ok ? '' : !a ? '5 分钟内没回' : internal ? '有内部交接话' : !/素材/.test(reply) ? '没提企业素材' : '没提人设' };
+}
+
 interface ERun { run: number; ok: boolean; taskStatus: string | null; result: string; review: unknown; planChange: unknown; changed: number; memorials: number; seconds: number; usage: unknown; note: string }
 
 async function runE(i: number): Promise<ERun> {
@@ -389,7 +408,7 @@ async function runE(i: number): Promise<ERun> {
   }
 }
 
-const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[]; c: CRun[]; d: DRun[]; e: ERun[]; f: FRun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [], c: [], d: [], e: [], f: [] };
+const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[]; c: CRun[]; d: DRun[]; e: ERun[]; f: FRun[]; g: GRun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [], c: [], d: [], e: [], f: [], g: [] };
 try {
   process.env.ADVISOR_TASK_QUEUE = QUEUE;
   __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
@@ -439,6 +458,12 @@ try {
     results.f.push(f);
     console.log(`  ${f.ok ? '通过' : '没通过'} ${f.seconds?.toFixed(1)}s ${JSON.stringify(f.usage)} 卡片 ${JSON.stringify(f.card)} ${f.note}`);
   }
+  for (let i = 1; FLOWS.has('G') && i <= RUNS; i++) {
+    console.log(`\n== G 问诸葛我要做什么 第 ${i} 遍`);
+    const g = await runG(i).catch((e) => ({ run: i, ok: false, note: String((e as Error).message) } as GRun));
+    results.g.push(g);
+    console.log(`  ${g.ok ? '通过' : '没通过'} ${g.seconds?.toFixed(1)}s ${JSON.stringify(g.usage)} ${g.note}`);
+  }
   for (let i = 1; FLOWS.has('E') && i <= RUNS; i++) {
     console.log(`\n== E 回填叫醒诸葛 第 ${i} 遍`);
     const e = await runE(i);
@@ -457,5 +482,5 @@ try {
   await closeApp();
 }
 const pass = (xs: { ok: boolean }[]) => `${xs.filter((x) => x.ok).length}/${xs.length}`;
-console.log(`\nA 通过 ${pass(results.a)}，B 通过 ${pass(results.b)}，C 通过 ${pass(results.c)}，D 通过 ${pass(results.d)}，E 通过 ${pass(results.e)}，F 通过 ${pass(results.f)}`);
+console.log(`\nA 通过 ${pass(results.a)}，B 通过 ${pass(results.b)}，C 通过 ${pass(results.c)}，D 通过 ${pass(results.d)}，E 通过 ${pass(results.e)}，F 通过 ${pass(results.f)}，G 通过 ${pass(results.g)}`);
 process.exit(0);

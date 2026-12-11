@@ -14,6 +14,8 @@ import { __resetPlanGate } from '../../server/src/services/planGate.js';
 import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
 import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
 import { dateKey } from '../../server/src/services/clock.js';
+import { putChatValue } from '../../server/src/services/businessProfile.js';
+import { bizItemDef } from '../../server/src/data/businessProfile.js';
 import { addDays, mondayOf } from '../../server/src/services/opsSchedule.js';
 import { __setOpsTopicsModelForTest, scanOpsTopics, type TopicsModel } from '../../server/src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest } from '../../server/src/services/opsWeekly.js';
@@ -912,6 +914,28 @@ describe('参谋运行时', () => {
     assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1);
     assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 1);
     assert.match(second, /已经递过/);
+  });
+
+  test('诸葛回「我要做什么」：read_todo 读得到老板的待办（说明生意、人设没定 / 待确认、企业素材提醒、等你批的）', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    await putChatValue({ id: g.userId!, tenantId: g.tenantId! }, bizItemDef('catchphrase')!, '说干就干', null);
+    let todo = '';
+    brain = (req, who) => {
+      if (who !== 'jun') return say('无');
+      if (!called(req, 'read_todo')) return call('read_todo', {}, 'c-todo');
+      todo = resultOf(req, 'read_todo');
+      return say('这周你要做三件事：说明生意、定人设、传企业素材。');
+    };
+    await send(token, grantId, '这周我要做哪几件事？', 'crid-todo-1');
+    await until(async () => todo, 'read_todo 的结果');
+    assert.match(todo, /说明你做什么生意：经营形态还没填/);
+    assert.match(todo, /人设「人设」：还没定/);
+    assert.match(todo, /人设「口头禅」：记了「说干就干」，等你在企业资料里确认/);
+    assert.match(todo, /上传企业素材[^"]*看不到/, '企业素材照实说看不到');
+    assert.match(todo, /"approvals":\[\]/);
+    assert.doesNotMatch(todo, /粉丝数/, '这一周还没过完，不说差粉丝数');
   });
 
   test('鸣璋改人设：人设卡带改的是哪一项（itemKey）和记成已确认还是待确认（confirmed）', async () => {

@@ -94,10 +94,10 @@ function actTool(name: string, description: string, parameters: object, call: (a
   } as unknown as FunctionTool;
 }
 
-type ReadTool = 'read_profile' | 'read_plan' | 'read_item' | 'read_progress' | 'read_week' | 'read_biz';
+type ReadTool = 'read_profile' | 'read_plan' | 'read_item' | 'read_progress' | 'read_week' | 'read_biz' | 'read_todo';
 /** 各位参谋能读什么：按 OPS_ADVISORS 里各自的看管范围（server/src/data/opsAdvisors.ts）。 */
 const READS: Record<AdvisorKey, ReadTool[]> = {
-  jun: ['read_profile', 'read_plan', 'read_progress', 'read_week'],
+  jun: ['read_profile', 'read_plan', 'read_progress', 'read_week', 'read_todo'],
   bian: ['read_profile', 'read_plan', 'read_item'],
   ip: ['read_profile', 'read_plan', 'read_item'],
   grow: ['read_profile', 'read_plan', 'read_progress', 'read_biz'],
@@ -113,12 +113,19 @@ function readTool(grantId: string, name: ReadTool): FunctionTool {
     case 'read_progress': return actTool(name, '读方案进度：现在第几天、第几周、哪个阶段，每个阶段的日期、广告占比上限、内容配比、做了多少', NONE, () => A.readProgress({ grantId }));
     case 'read_week': return actTool(name, '读某一周回填的数据和复盘：汇总、各项指标达没达标、判断、调整建议（含 id）、缺哪几条回填', obj({ week: WEEK }, ['week']), (a) => A.readWeek({ grantId, week: Number(a.week) }));
     case 'read_biz': return actTool(name, '读经营数据：客单价、复购、线索这些老板填的或导入的数字（pending 是还没确认的）', NONE, () => A.readBiz({ grantId }));
+    case 'read_todo': return actTool(name, '读老板这边的待办：开工前的准备（说明生意、定人设、上传企业素材）、等老板批的奏折、等老板确认的资料、接下来 7 天要老板拍的、还差回填的', NONE, () => A.readTodo({ grantId }));
   }
 }
 function readTools(grantId: string, who: AdvisorKey): FunctionTool[] {
   return READS[who].map((n) => readTool(grantId, n));
 }
 
+/**
+ * 所有给老板看的话（对话回复、干活时的说明、收尾）都加这一段：参谋之间的交接不写进去。
+ * 2026-12-11 联调：墨言收尾写「给诸葛的结论：……」「诸葛那边可以收了」，驳回、批准两条路都出现过。
+ */
+const BOSS_TALK = '\n\n【说给老板听】你写出来的每句话都直接发给老板看：只说做了什么、结果怎样、老板接下来要做什么（没有就不说）。'
+  + '不写参谋之间的交接话，比如「给诸葛的结论」「诸葛那边可以收了」「交回给诸葛」，参谋们看得到同一条消息。';
 const ASK_NOTE = '权限是先问老板时系统会自动递奏折，你直接调用，不要自己先问。返回 ok=false 时按 problems 改了再调';
 const STRS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
 /** 每个写工具的说明和参数。属于哪位参谋、对应哪项权限、调哪个规则函数，见 activities.ts 的 TOOL_RULES。 */
@@ -279,15 +286,15 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     `老板要你动手（${DO[who]}）时，自己接下这件事：建一件事交给后台去做，你不用等。交接单五样都要写；权限是先问老板时会自动递奏折`,
     BRIEF_PARAMS, (a, callId) => openTask(who, who, a, callId));
   const helpers = (['bian', 'ip', 'grow', 'copy'] as const).map((k) => new Agent({
-    name: k, model: k, instructions: prompts[k], handoffDescription: DESC[k], tools: [...readTools(grantId, k), take(k)],
+    name: k, model: k, instructions: `${prompts[k]}${BOSS_TALK}`, handoffDescription: DESC[k], tools: [...readTools(grantId, k), take(k)],
   }));
   const assign = actTool('assign_task',
     '把一件要动手的事派给一位参谋（to 填谁，派给自己就填 jun）。建一件事、另起一条流程，你不用等；做完他会自己把结果发给老板。交接单五样都要写',
     obj({ to: { type: 'string', enum: [...ADVISOR_CORE_KEYS], description: `派给谁：${ADVISOR_CORE_KEYS.map((k) => `${k} ${NAME[k]}（${DO[k]}）`).join('；')}` }, ...BRIEF_PARAMS.properties }, ['to', ...BRIEF_PARAMS.required]),
     (a, callId) => isKey(a.to) ? openTask('jun', a.to, a, callId) : Promise.resolve({ ok: false, problems: ['to 要是 jun / bian / ip / grow / copy 之一'] }));
   const jun = new Agent({
-    name: 'jun', model: 'jun', instructions: prompts.jun,
-    tools: [readTool(grantId, 'read_plan'), readTool(grantId, 'read_progress'), readTool(grantId, 'read_week'), assign], handoffs: helpers,
+    name: 'jun', model: 'jun', instructions: `${prompts.jun}${BOSS_TALK}`,
+    tools: [readTool(grantId, 'read_plan'), readTool(grantId, 'read_progress'), readTool(grantId, 'read_week'), readTool(grantId, 'read_todo'), assign], handoffs: helpers,
   });
   const byKey = new Map<string, Agent>([['jun', jun], ...helpers.map((h) => [h.name, h] as [string, Agent])]);
 
@@ -390,9 +397,7 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   const agent = new Agent({
     name: who, model: who, tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask],
     instructions: `${prompts[who]}\n\n【做事】这件事的交付物只交一次：一张卡或一本奏折，交了就收尾说明，不要同一件事交几版、也不要把批过的再递一遍；老板要改会再说。`
-      + '例外只有一个：老板没批、并写了原因（就是改法），系统会告诉你照着改一次再交。'
-      + '\n\n【收尾那段话】它原样发给老板看：只说做了什么、结果怎样、老板接下来要做什么（没有就不说）。'
-      + '不要写「给诸葛的结论」「交回给诸葛」「交接」这类内部的话，诸葛看得到同一条消息。',
+      + `例外只有一个：老板没批、并写了原因（就是改法），系统会告诉你照着改一次再交。${BOSS_TALK}`,
   });
   const r = runner();
   let status = 'done';

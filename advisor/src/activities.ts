@@ -10,7 +10,7 @@ import type { AdvisorBrief, AdvisorCard, AdvisorScriptCard, AdvisorTaskStatus } 
 import {
   ADVISOR_CORE_KEYS, ADVISOR_NAMES, ADVISOR_PRESENCE_TTL_MS, ORDER_SELECT, addDays, advisorAttachmentMaterial, advisorGrantList, advisorLimits, advisorSettings,
   advisorTaskTimeoutMs, applyWeekAdjustments, bizItemDef, bizRows, board, checkTopic, dateKey, draftTopics, gatherEvidence, generateWeekReview, grantTasks, isOpen,
-  missingOf, now, permOf, prisma, profileSnapshot, putChatValue, putUserValue, queueRegistrationsQuietly, readOnboardingState, weekOf, weekReviewView,
+  itemOrEmpty, missingOf, now, permOf, prisma, profileSnapshot, putChatValue, putUserValue, queueRegistrationsQuietly, readOnboardingState, weekOf, weekReviewView,
   writeTopics, type AdvisorKey, type AdvisorLimits, type OrderRow, type StoredTopic,
 } from './bridge.js';
 
@@ -331,6 +331,51 @@ export async function readWeek(input: { grantId: string; week: number }): Promis
   } catch (e) {
     return { ok: false, problems: [(e as Error).message] };
   }
+}
+
+/**
+ * 老板这边的待办（诸葛回「我这周要做什么」用）：开工前的准备、等你批的奏折、等你确认的资料、要你拍的、要你回填的。
+ * 企业素材传在声量AI「资产 · 企业素材」，军师这边看不到传没传：照实标「看不到」，让诸葛提醒一句而不是说已经传了或没传。
+ * 2026-12-11 联调：老板问「这周我要做哪几件事」，诸葛只说了计划里的两条，没提今天页挂着的上传素材、选人设。
+ */
+export async function readTodo(input: { grantId: string }): Promise<unknown> {
+  const row = await grantRow(input.grantId);
+  const user = { id: row.userId!, tenantId: row.tenantId! };
+  const today = dateKey(now());
+  const week = Math.max(1, weekOf(dateKey(row.startAt!), today));
+  const state = await readOnboardingState(user.id);
+  const snap = await profileSnapshot(user, state.answerFactIds);
+  const PERSONA = ['persona', 'catchphrase', 'on_camera_style'] as const;
+  const prep: string[] = [];
+  if (!snap.items.has('business_forms')) prep.push('说明你做什么生意：经营形态还没填');
+  for (const k of PERSONA) {
+    const it = itemOrEmpty(snap, k);
+    if (!it.value) prep.push(`人设「${it.label}」：还没定`);
+    else if (it.status !== 'confirmed') prep.push(`人设「${it.label}」：记了「${it.value.slice(0, 40)}」，等你在企业资料里确认`);
+  }
+  const confirm = [...snap.items.values()]
+    .filter((it) => !(PERSONA as readonly string[]).includes(it.key) && it.value && it.status !== 'confirmed')
+    .map((it) => `${it.label}：「${it.value!.slice(0, 40)}」等你确认`);
+  const approvals = (await prisma.advisorMemorial.findMany({ where: { grantId: row.id, status: 'pending' }, orderBy: { createdAt: 'asc' } }))
+    .map((m) => `${ADVISOR_NAMES[m.advisor as AdvisorKey] ?? m.advisor}：${m.summary}`);
+  const { tasks } = await grantTasks(row);
+  const shoot = tasks
+    .filter((t) => t.date >= today && t.date <= addDays(today, 6) && t.material === 'shoot' && t.topicState === 'ready' && (t.status === 'scheduled' || t.status === 'returned'))
+    .map((t) => `${t.date}《${t.title ?? t.contentLabel}》要你拍${t.shootHint ? `：${t.shootHint}` : ''}`);
+  const fill: string[] = [];
+  for (const w of [week - 1, week].filter((x) => x >= 1)) {
+    try {
+      const v = await weekReviewView(user, row.id, String(w));
+      // 粉丝数按周填：这一周过完才算差（2026-12-11 真实模型：开通第一天就说「第 1 周还差粉丝数」）。
+      const parts = [...v.missing.map((m) => `${m.date}《${m.title ?? '未命名'}》的数据`), ...(v.missingFollowers && v.endDate < today ? ['粉丝数'] : [])];
+      if (parts.length) fill.push(`第 ${w} 周（${v.startDate}~${v.endDate}）还差回填：${parts.join('、')}`);
+    } catch { /* 这一周还没有可回填的 */ }
+  }
+  return {
+    today, week,
+    prep: [...prep, '上传企业素材（店面、产品的照片视频，传到声量AI「资产 · 企业素材」，制作视频用）：传没传这里看不到，没传过就提醒一句'],
+    approvals, confirm, shoot, fill,
+  };
 }
 
 /** 经营数据（客单价、复购这些，老板填的或导入的；pending 是还没确认的）。 */
