@@ -156,7 +156,7 @@ const str = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\s+
  * 对话里开一件事交给任务流程：诸葛派给某位参谋（by=jun，to 是谁），或参谋自己接下（by=to）。同一次工具调用只建一件、写一条派活记录。
  * 流程编号由任务 id 推出。权限和奏折照旧（任务流程里的写工具管）。
  */
-export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; by: AdvisorKey; to: AdvisorKey; args: Record<string, unknown> }):
+export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; by: AdvisorKey; to: AdvisorKey; args: Record<string, unknown>; sourceSeq?: number | null }):
   Promise<{ ok: true; taskId: string; workflowId: string; created: boolean } | { ok: false; message: string }> {
   const a = input.args ?? {};
   const brief: AdvisorBrief = {
@@ -173,7 +173,7 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
   if (problems.length) return { ok: false, message: `交接单不完整：${problems.join('；')}` };
   const limits = await advisorLimits();
   const r = await board.createAdvisorTask({
-    grantId: input.grantId, dedupeKey: `chat:${input.workflowId}:${input.callId}`, source: 'chat', advisor: input.to, orderId,
+    grantId: input.grantId, dedupeKey: `chat:${input.workflowId}:${input.callId}`, source: 'chat', advisor: input.to, orderId, sourceSeq: input.sourceSeq ?? null,
     title: brief.goal, brief, dailyCap: limits.dailyTasks,
   });
   if (!r.ok) return { ok: false, message: `今天派给参谋的事已经有 ${r.cap} 件了，到了上限，明天再派` };
@@ -187,13 +187,13 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
 // —— 任务 ——
 
 export interface TaskSetup extends Setup {
-  grantId: string; advisor: AdvisorKey; title: string; brief: AdvisorBrief; orderId: string | null; source: string; status: AdvisorTaskStatus;
+  grantId: string; advisor: AdvisorKey; title: string; brief: AdvisorBrief; orderId: string | null; source: string; status: AdvisorTaskStatus; sourceSeq: number | null;
 }
 
 export async function loadTask(input: { taskId: string }): Promise<TaskSetup> {
   const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId } });
   return {
-    grantId: t.grantId, advisor: isAdvisorKey(t.advisor) ? t.advisor : 'bian', title: t.title, brief: t.briefJson as unknown as AdvisorBrief, orderId: t.orderId, source: t.source, status: t.status as AdvisorTaskStatus,
+    grantId: t.grantId, advisor: isAdvisorKey(t.advisor) ? t.advisor : 'bian', title: t.title, brief: t.briefJson as unknown as AdvisorBrief, orderId: t.orderId, source: t.source, status: t.status as AdvisorTaskStatus, sourceSeq: t.sourceSeq,
     prompts: prompts(), limits: await advisorLimits(), enabled: (await advisorGrantList()).includes(t.grantId),
   };
 }

@@ -51,6 +51,16 @@ export async function appendAdvisorMessageTx(tx: Prisma.TransactionClient, input
   return { row, created: true };
 }
 
+/**
+ * 已经发出去的消息显示变了（奏折批复 / 驳回 / 过期）：在消息锁里给它记这份开通的下一个变更号。
+ * 号在锁里分配、和改动同一个事务提交，所以按 changedSince 轮询不会漏。
+ */
+export async function bumpAdvisorMessageTx(tx: Prisma.TransactionClient, grantId: string, dedupeKey: string): Promise<void> {
+  await lockAdvisorMessages(tx, grantId);
+  const top = await tx.advisorMessage.findFirst({ where: { grantId }, orderBy: { rev: 'desc' }, select: { rev: true } });
+  await tx.advisorMessage.updateMany({ where: { grantId, dedupeKey }, data: { rev: (top?.rev ?? 0) + 1 } });
+}
+
 export const findAdvisorMessage = (grantId: string, dedupeKey: string) =>
   prisma.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId, dedupeKey } } });
 
@@ -106,11 +116,12 @@ export async function messageViews(rows: MessageRow[]): Promise<AdvisorMessage[]
   });
 }
 
-export interface PageQuery { after?: number; before?: number; limit?: number }
+export interface PageQuery { after?: number; before?: number; limit?: number; changedSince?: number }
 
 /**
  * 按序号读，最多 limit 条（1–200，默认 100）：after = 比它新的（旧的在前）；before = 比它旧的一页；都不带 = 最新一页。
  * hasMore = 这一页前面还有更旧的。同时带出谁在干什么（没过期的）和未读。
+ * rev = 这份开通现在的变更号；带 changedSince 时 updated = 变更号大于它的旧消息（最多 200 条，这一页 messages 里已有的不重复给）。
  */
 export async function listAdvisorMessages(grantId: string, q: PageQuery): Promise<AdvisorMessagesView> {
   const take = Math.min(200, Math.max(1, Number.isInteger(q.limit) ? q.limit! : 100));
@@ -125,8 +136,15 @@ export async function listAdvisorMessages(grantId: string, q: PageQuery): Promis
   const first = rows[0]?.seq ?? (q.before ?? (q.after != null ? q.after + 1 : 1));
   const older = first > 1 ? await prisma.advisorMessage.count({ where: { grantId, seq: { lt: first } } }) : 0;
   const last = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
+  // 先读变更号再读改过的：读完之后才提交的改动号一定更大，下次轮询能拿到。
+  const top = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { rev: 'desc' }, select: { rev: true } });
+  const inPage = new Set(rows.map((r) => r.seq));
+  const changed = q.changedSince == null ? [] : (await prisma.advisorMessage.findMany({
+    where: { grantId, rev: { gt: q.changedSince, lte: top?.rev ?? 0 } }, orderBy: { seq: 'asc' }, take: 200,
+  })).filter((r) => !inPage.has(r.seq));
   return {
     messages: await messageViews(rows), lastSeq: last?.seq ?? 0, hasMore: older > 0,
+    rev: top?.rev ?? 0, updated: await messageViews(changed),
     activity: await listAdvisorPresence(grantId), unread: await advisorUnread(grantId),
   };
 }
@@ -211,6 +229,8 @@ export interface CreateTaskInput {
   source: 'schedule' | 'chat' | 'event';
   advisor: AdvisorCoreKey;
   orderId?: string | null;
+  /** 对话里开的事：老板那条消息的序号（开工时带上那条的附件）。 */
+  sourceSeq?: number | null;
   title: string;
   brief: AdvisorBrief;
   /** 每份开通每天最多几件事；到了上限不建。 */
@@ -231,7 +251,7 @@ export async function createAdvisorTask(input: CreateTaskInput): Promise<CreateT
     const id = `at${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const task = await tx.advisorTask.create({
       data: {
-        id, grantId: input.grantId, dedupeKey: input.dedupeKey, source: input.source, advisor: input.advisor, orderId: input.orderId ?? null,
+        id, grantId: input.grantId, dedupeKey: input.dedupeKey, source: input.source, advisor: input.advisor, orderId: input.orderId ?? null, sourceSeq: input.sourceSeq ?? null,
         title: input.title.slice(0, 60), briefJson: input.brief as unknown as Prisma.InputJsonValue, workflowId: taskWorkflowId(id), createdAt: now(),
       },
     });
@@ -282,7 +302,7 @@ export async function listAdvisorTasks(grantId: string): Promise<AdvisorTaskView
   const tasks = await prisma.advisorTask.findMany({ where: { grantId }, orderBy: { createdAt: 'desc' }, take: 50 });
   const memorials = tasks.length ? await prisma.advisorMemorial.findMany({ where: { taskId: { in: tasks.map((t) => t.id) } }, orderBy: { createdAt: 'asc' } }) : [];
   return tasks.map((t) => ({
-    id: t.id, source: t.source as AdvisorTaskView['source'], advisor: t.advisor as AdvisorCoreKey, orderId: t.orderId, title: t.title, brief: t.briefJson as unknown as AdvisorBrief,
+    id: t.id, source: t.source as AdvisorTaskView['source'], advisor: t.advisor as AdvisorCoreKey, orderId: t.orderId, sourceSeq: t.sourceSeq, title: t.title, brief: t.briefJson as unknown as AdvisorBrief,
     status: t.status as AdvisorTaskStatus, resultText: t.resultText, error: t.error, createdAt: t.createdAt.toISOString(),
     startedAt: t.startedAt?.toISOString() ?? null, finishedAt: t.finishedAt?.toISOString() ?? null,
     memorials: memorials.filter((m) => m.taskId === t.id).map(memorialView),
@@ -346,6 +366,7 @@ export async function decideAdvisorMemorial(grantId: string, memorialId: string,
       throw new OpsPlanError('这本奏折已经过期，不能再批', 409, 'MEMORIAL_EXPIRED');
     }
     const row = await tx.advisorMemorial.update({ where: { id: m.id }, data: { status: want, reason, decidedAt: now() } });
+    await bumpAdvisorMessageTx(tx, grantId, `memorial:${m.id}`);
     return { row, changed: true };
   });
 }
@@ -356,7 +377,12 @@ export async function decideAdvisorMemorial(grantId: string, memorialId: string,
  */
 export async function checkAdvisorMemorial(memorialId: string, sliceMs: number): Promise<{ row: AdvisorMemorial; waitMs: number }> {
   const at = now();
-  await prisma.advisorMemorial.updateMany({ where: { id: memorialId, status: 'pending', expiresAt: { lte: at } }, data: { status: 'expired', decidedAt: at } });
+  await prisma.$transaction(async (tx) => {
+    const r = await tx.advisorMemorial.updateMany({ where: { id: memorialId, status: 'pending', expiresAt: { lte: at } }, data: { status: 'expired', decidedAt: at } });
+    if (!r.count) return;
+    const m = await tx.advisorMemorial.findUniqueOrThrow({ where: { id: memorialId }, select: { grantId: true } });
+    await bumpAdvisorMessageTx(tx, m.grantId, `memorial:${memorialId}`);
+  });
   const row = await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: memorialId } });
   const left = row.expiresAt.getTime() - at.getTime();
   return { row, waitMs: Math.max(1000, Math.min(sliceMs, left)) };

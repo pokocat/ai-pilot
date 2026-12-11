@@ -219,12 +219,12 @@ const seqParam = (v: string | undefined, name: string): number | undefined => {
   return n;
 };
 
-export async function advisorMessagesView(user: Actor, grantId: string, q: { after?: string; before?: string; limit?: string }): Promise<AdvisorMessagesView> {
+export async function advisorMessagesView(user: Actor, grantId: string, q: { after?: string; before?: string; limit?: string; changedSince?: string }): Promise<AdvisorMessagesView> {
   const row = await advisorGrant(user, grantId, { active: false });
   const after = seqParam(q.after, 'after');
   const before = seqParam(q.before, 'before');
   if (after != null && before != null) throw new OpsPlanError('after 和 before 只能带一个', 400, 'BAD_REQUEST');
-  return listAdvisorMessages(row.id, { after, before, limit: seqParam(q.limit, 'limit') });
+  return listAdvisorMessages(row.id, { after, before, limit: seqParam(q.limit, 'limit'), changedSince: seqParam(q.changedSince, 'changedSince') });
 }
 
 const readSchema = z.object({ seq: z.number().int().min(0) }).strict();

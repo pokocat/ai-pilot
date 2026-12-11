@@ -4909,11 +4909,16 @@ export interface AdvisorUnread {
  * GET …/advisor/messages?after=<seq> | before=<seq> &limit=<n>（limit 默认 100，最多 200）：
  * 都不带 = 最新一页；after = 比它新的（轮询）；before = 比它旧的一页（往前翻）。hasMore = 这一页前面还有更旧的。
  * activity、unread 是读的这一刻的状态。
+ * 旧消息变了（奏折在别处批复 / 驳回 / 到期）：rev 是这份开通现在的变更号（只增，0 = 还没变过）；
+ * 轮询带 &changedSince=<上次拿到的 rev>，updated 给出那之后显示变了的旧消息（整条重给，按 seq 替换；messages 里已有的不重复给；最多 200 条）。
+ * 不带 changedSince 时 updated 为空。有用 / 没用不算变更（老板自己标的，页面本地已知）。
  */
 export interface AdvisorMessagesView {
   messages: AdvisorMessage[];
   lastSeq: number;
   hasMore: boolean;
+  rev: number;
+  updated: AdvisorMessage[];
   activity: AdvisorActivity[];
   unread: AdvisorUnread;
 }
@@ -4942,6 +4947,8 @@ export interface AdvisorTaskView {
   source: 'schedule' | 'chat' | 'event';
   advisor: AdvisorCoreKey;
   orderId: string | null;
+  /** 对话里派的 / 接的：老板哪一条消息引出的（那条带的附件会拼进参谋的材料）；其他来源为 null。 */
+  sourceSeq: number | null;
   title: string;
   brief: AdvisorBrief;
   /** queued 包括同一份开通同时在跑的件数到上限、在排队的。 */

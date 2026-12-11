@@ -261,10 +261,12 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
   const setup = await A.loadChatSetup({ grantId });
   const { limits, prompts } = setup;
   const workflowId = workflowInfo().workflowId;
+  /** 正在处理老板第几条（一条一条处理）：派出去的事记下它，开工时带上那条的附件。 */
+  let currentSeq: number | null = null;
 
   /** 对话里开一件事交给任务流程（诸葛派给谁、或参谋自己接），对话不等它。 */
   const openTask = async (by: AdvisorKey, to: AdvisorKey, args: Args, callId: string) => {
-    const r = await A.dispatchTask({ grantId, workflowId, callId, by, to, args });
+    const r = await A.dispatchTask({ grantId, workflowId, callId, by, to, args, sourceSeq: currentSeq });
     if (!r.ok) return { ok: false, problems: [r.message] };
     await startTask(r.taskId, r.workflowId, taskTimeoutMs(limits));
     return {
@@ -290,6 +292,7 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
   const byKey = new Map<string, Agent>([['jun', jun], ...helpers.map((h) => [h.name, h] as [string, Agent])]);
 
   async function handleBoss(seq: number): Promise<void> {
+    currentSeq = seq;
     if (!setup.enabled) {
       await A.postMessage({ grantId, dedupeKey: `reply:${seq}`, from: 'system', kind: 'error', text: '这份方案的新参谋团已经关了，回原来的对话里问。' });
       return;
@@ -392,7 +395,11 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   let status = 'done';
   try {
     if (!setup.enabled) throw new Error('这份方案已经不在名单里');
-    let result = await withBudget(limits, () => r.run(agent, briefText(setup.brief), { maxTurns: limits.maxTurns }));
+    // 对话里开的事：老板那条消息带的附件（存下的看图结果、文字附件，截断规则同对话）拼在交接单后面，不重新看图。
+    // 交接单只有五行，老板发截图说「照这个写一条」时，参谋要看到图和长文字才写得对。
+    const material = setup.sourceSeq ? await L.attachmentMaterial({ grantId, seq: setup.sourceSeq, workflowId, advisor: who }) : null;
+    const input = `${briefText(setup.brief)}${material ? `\n\n【老板那条消息带的附件】\n${material}` : ''}`;
+    let result = await withBudget(limits, () => r.run(agent, input, { maxTurns: limits.maxTurns }));
     while (result.interruptions?.length) {
       for (const it of result.interruptions) {
         const callId = (it.rawItem as { callId?: string }).callId ?? '';

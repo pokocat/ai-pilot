@@ -6,7 +6,7 @@
 
 ## 变更日志
 
-### 2026-12-11 · 参谋运行时第二步 B：鸣璋、青衍、墨言接上，诸葛自己做复盘和调整，回填叫醒诸葛，转手和同时干活有上限 · 影响面：`advisor_task.source` 多 `event`、`advisor` 收五位；`ADVISOR_DEFAULTS` 多 `taskConcurrency` / `maxConsults` / `queuePollSeconds`；名单里的开通不再跑 `ops-plan-topics` 和回填后的老自动复盘；`loadOpsPrompt` 多找 `../server/prompts`；新提示词 `server/prompts/advisor-{ip,grow,copy}.md`
+### 2026-12-11 · 参谋运行时第二步 B：鸣璋、青衍、墨言接上，诸葛自己做复盘和调整，回填叫醒诸葛，转手和同时干活有上限 · 影响面：`advisor_task.source` 多 `event`、`advisor` 收五位、多 `sourceSeq`；`advisor_message` 多 `rev`；`ADVISOR_DEFAULTS` 多 `taskConcurrency` / `maxConsults` / `queuePollSeconds`；名单里的开通不再跑 `ops-plan-topics` 和回填后的老自动复盘；`loadOpsPrompt` 多找 `../server/prompts`；新提示词 `server/prompts/advisor-{ip,grow,copy}.md`
 
 - 五位都接上：对话里 @ 谁由谁直接接，没 @ 由诸葛接、问到谁那一摊移交给谁（`transfer_to_<key>`）；诸葛 `assign_task` 派给任意一位（含自己），另外四位 `take_task` 自己接。去掉「还没接上」的说法。
 - 写工具按参谋分（`TOOL_RULES`）：诸葛 `make_week_review`（`weekly_review` → `generateWeekReview`）、`apply_adjustments`（`adjust_plan` → `applyWeekAdjustments`）；鸣璋 `check_tone`（只出卡）、`adjust_persona`（直接做记待确认 `putChatValue`，批过记已确认 `putUserValue`）；青衍 `suggest_campaign`（只出卡）、`campaign_retopic`（`campaign_adjust` → `draftTopics` + `writeTopics`，同老对话 retopic）；墨言 `write_replies`（说到价格走 `price_replies`，否则 `reply_comments`，只出卡）、`write_copy`（只出卡）。只出卡的不改计划、不登记制作。`putChatValue` 的会话 id 放宽为可空。
@@ -14,6 +14,8 @@
 - 名单里不重复做：`scanOpsTopics` 跳过名单里的开通（选题只由易谋按到点开工写），回填后的老自动复盘改走诸葛；`ops-plan-swap` 等固定规则照旧。
 - 一件事里可以 `ask_colleague` 请别人看一眼：最多 3 次，记「谁请谁看」和回话，用量算进这件事；帮忙看的只给读工具、只回文字。每份开通同时干活的事最多 3 件，超了排队。
 - 一件事只交一次：同一件事里同一个写工具、同样参数已经递过奏折的不再递第二本；提示里要求交付物只交一次。复盘卡文案改成「N 项指标，达标 M 项」。
+- 读消息流多 `rev` / `updated`，请求可带 `changedSince`：奏折在别处批复、到期后，按 `after` 轮询的页面也能知道旧的那条变了（`advisor_message.rev`，契约 `AdvisorMessagesView`）。
+- 对话里派出去或自己接下的事记 `advisor_task.sourceSeq`，开工时把老板那条消息的附件（存下的看图结果、文字附件）拼进给参谋的材料；`AdvisorTaskView.sourceSeq` 带出。
 - 真实模型（本地，同一 key / 模型，2026-12-11）：五位都走过对话，诸葛回填 → 复盘 → 调整奏折 → 批准 → 计划改了的链路通了；跑出来的问题（帮忙看的自己出卡、批过的又递一本、一件事交三张卡）已按上两条修，数字和内容问题见 13-todo。
 - 缺陷：`loadOpsPrompt` 只按当前目录找提示词，worker 在 `advisor/` 下跑，诸葛复盘、青衍换方向都会报「提示词缺失」。多找一处 `../server/prompts`。守卫「回填叫醒诸葛」。
 - 守卫：`advisor/test/advisor.test.ts`「鸣璋、青衍、墨言」「墨言写的回复说到价格」「回填叫醒诸葛」「名单里的开通不跑老的定时选题」「请别人看一眼」「同时干活的事有上限」；「@ 参谋」改成 @ 谁就由谁接。

@@ -1246,10 +1246,14 @@ model AdvisorMessage {
   text      String
   taskId    String? // 属于哪件事（AdvisorTask.id）
   metaJson  Json?
+  // 变更号：这条已经发出去之后显示又变了（目前只有奏折批复 / 驳回 / 过期）记成这份开通的下一个变更号；0 = 发出后没变过。
+  // 轮询按 changedSince 拿 updated，就能发现旧消息变了（另一台设备批的、到期的）。只在消息锁里分配，提交顺序和号的顺序一致。
+  rev       Int      @default(0)
   createdAt DateTime @default(now())
 
   @@unique([grantId, seq])
   @@unique([grantId, dedupeKey])
+  @@index([grantId, rev])
   @@map("advisor_message")
 }
 
@@ -1261,6 +1265,7 @@ model AdvisorTask {
   source       String // schedule | chat | event
   advisor      String // 交给谁：jun | bian | ip | grow | copy
   orderId      String? // 关联哪条内容（CasefileOrder.id）
+  sourceSeq    Int? // 对话里派出去或自己接下的：老板那条消息的序号。开工时把那条带的附件（存下的看图结果、文字附件）拼进给参谋的材料
   title        String
   briefJson    Json // 交接单五行：goal / basis / decided / deliver / returnTo
   status       String    @default("queued") // queued（含排队等位置）| running | waiting | done | failed

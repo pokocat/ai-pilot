@@ -473,7 +473,7 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       return await sendAdvisorMessage(await userOf(req), req.params.id, req.body);
     } catch (error) { return fail(reply, error); }
   });
-  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string; limit?: string } }>('/ops-plan/grants/:id/advisor/messages', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string; limit?: string; changedSince?: string } }>('/ops-plan/grants/:id/advisor/messages', async (req, reply) => {
     try {
       await requireOn(404);
       return await advisorMessagesView(await userOf(req), req.params.id, req.query ?? {});

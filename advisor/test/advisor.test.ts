@@ -352,7 +352,13 @@ describe('参谋运行时', () => {
     brain = junDispatch(orderId);
     await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-expire-1');
     const m = await pendingMemorial(grantId);
+    const before = await stream(token, grantId);
     await doneTask(grantId);
+    // 到期是流程自己标的，页面没动过：按 changedSince 轮询能拿到这条奏折变成了过期。
+    const after = (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages?after=${before.lastSeq}&changedSince=${before.rev}`, { token })).body;
+    assert.ok(after.rev > before.rev, '到期记一个变更号');
+    const upd = after.updated.find((x: { kind: string }) => x.kind === 'memorial');
+    assert.equal(upd?.memorial?.status, 'expired', JSON.stringify(after.updated));
     const memorial = await prisma.advisorMemorial.findUniqueOrThrow({ where: { id: m.id } });
     assert.equal(memorial.status, 'expired');
     const late = await decide(token, grantId, m.id, { approve: true });
@@ -775,6 +781,26 @@ describe('参谋运行时', () => {
     assert.equal(await registered(grantId), 0, '只出卡的不动计划、不登记制作');
   });
 
+  test('对话里接下的事：干活的参谋看得到老板那条消息带的附件（文字附件、存下的看图结果）', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    let taskSaw = '';
+    brain = (req, who) => {
+      if (who !== 'copy') return say('无');
+      if (all(req).includes('【交接单】')) { taskSaw = all(req); return say('照着写好了。'); }
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '照截图写回复', basis: '老板发了评论截图', decided: '没有', deliver: '回复', returnTo: '老板' }, 'c-take');
+    };
+    const r = await send(token, grantId, '照这个写一条回复', 'crid-src-1', 'copy', { texts: [{ name: '评论截图里的字', text: '顾客说：做完第三天就翘边了，能补吗？' }] });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    assert.equal(t.sourceSeq, r.body.message.seq, '记下是哪条消息引出的');
+    assert.match(taskSaw, /【老板那条消息带的附件】/);
+    assert.match(taskSaw, /做完第三天就翘边了/, '文字附件进了干活参谋的材料');
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    assert.equal(board.body.tasks[0].sourceSeq, r.body.message.seq);
+  });
+
   test('墨言写的回复说到价格：走「写涉及价格的回复」先问老板，批了才出回复卡；同样的再调一次不再递奏折', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);
@@ -801,7 +827,18 @@ describe('参谋运行时', () => {
     assert.equal(mv.card.type, 'reply');
     assert.deepEqual(mv.seconds, []);
     assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 0, '没批之前不出卡');
+    const s0 = await stream(token, grantId);
+    assert.deepEqual(s0.updated, [], '不带 changedSince 不给 updated');
     assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    // 别处批的（另一台设备、今天页）：轮询只拿新消息，按 changedSince 能知道旧的那条奏折变了。
+    const poll = async (since: number) => (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages?after=${s0.lastSeq}&changedSince=${since}`, { token })).body;
+    const p1 = await poll(s0.rev);
+    assert.ok(p1.rev > s0.rev);
+    const changed = p1.updated.find((x: { kind: string }) => x.kind === 'memorial');
+    assert.ok(changed && changed.seq <= s0.lastSeq, '给的是序号不超过 after 的旧消息');
+    assert.equal(changed.memorial.status, 'approved');
+    assert.deepEqual((await poll(p1.rev)).updated.filter((x: { kind: string }) => x.kind === 'memorial'), [], '拿过的不再给');
+    assert.equal((await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages?changedSince=-1`, { token })).status, 400);
     const [t] = await doneTask(grantId);
     assert.equal(t.status, 'done');
     const card = (await messages(grantId)).find((x) => x.kind === 'card')!;
