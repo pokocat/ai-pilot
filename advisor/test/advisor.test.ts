@@ -345,6 +345,68 @@ describe('参谋运行时', () => {
     assert.equal(mem.memorial.reason, '这周先不发干货');
   });
 
+  test('驳回写了改法：参谋照着改一次再交（不涉及要批的就直接出卡，还涉及就再递一本并写明按哪句改的）；最多一次；没写原因不重做', async () => {
+    const priced = { replies: [{ comment: '多少钱一杯？', reply: '冷萃 19 元，周六第二杯半价' }] };
+    const fixed = { replies: [{ comment: '多少钱一杯？', reply: '起订 20 杯，具体私信我' }] };
+    const stillPriced = { replies: [{ comment: '多少钱一杯？', reply: '起订 20 杯，19 元一杯，私信我' }] };
+    const lastOut = (req: ModelRequest) => { const r = items(req).filter((i) => i.type === 'function_call_result').pop(); return r ? JSON.stringify(r.output) : ''; };
+    const copyBrain = (redo: unknown): Brain => (req, who) => {
+      if (who !== 'copy') return say('无');
+      if (all(req).includes('【交接单】')) {
+        const n = items(req).filter((i) => i.type === 'function_call' && i.name === 'write_replies').length;
+        if (n === 0) return call('write_replies', priced, 'c-p1');
+        if (n === 1 && lastOut(req).includes('照着改一次')) return call('write_replies', redo, 'c-p2');
+        if (n === 2 && lastOut(req).includes('照着改一次')) return call('write_replies', fixed, 'c-p3');
+        return say('这条回复没交上去，按你说的不报价。');
+      }
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '回评论', basis: '多少钱一杯？', decided: '没有', deliver: '回复', returnTo: '老板' }, 'c-take');
+    };
+    const cards = async (grantId: string) => (await messages(grantId)).filter((x) => x.kind === 'card');
+
+    // 1) 写了改法，改完不涉及价格：直接出卡，只递过一本
+    {
+      const { token, grantId } = await openGrant();
+      await allow([grantId]);
+      brain = copyBrain(fixed);
+      await send(token, grantId, '帮我回这条评论：多少钱一杯？', 'crid-redo-1', 'copy');
+      const m = await pendingMemorial(grantId);
+      assert.equal((await decide(token, grantId, m.id, { approve: false, reason: '不要报单价，只说起订量，让他私信' })).status, 200);
+      const [t] = await doneTask(grantId);
+      assert.equal(t.status, 'done');
+      assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1);
+      const cs = await cards(grantId);
+      assert.equal(cs.length, 1, '改完直接出卡');
+      assert.match(JSON.stringify(cardOf(cs[0])), /起订 20 杯/);
+    }
+    // 2) 改完还涉及价格：再递一本，摘要写明按哪句改的；再驳回就不再改（最多一次）
+    {
+      const { token, grantId } = await openGrant();
+      await allow([grantId]);
+      brain = copyBrain(stillPriced);
+      await send(token, grantId, '帮我回这条评论：多少钱一杯？', 'crid-redo-2', 'copy');
+      const m1 = await pendingMemorial(grantId);
+      assert.equal((await decide(token, grantId, m1.id, { approve: false, reason: '不要报单价' })).status, 200);
+      const m2 = await until(() => prisma.advisorMemorial.findFirst({ where: { grantId, status: 'pending', id: { not: m1.id } } }), '第二本奏折');
+      assert.match(m2.summary, /^按你说的「不要报单价」改过：/);
+      assert.equal((await decide(token, grantId, m2.id, { approve: false, reason: '还是有单价' })).status, 200);
+      await doneTask(grantId);
+      assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 2, '第二次驳回后不再改');
+      assert.equal((await cards(grantId)).length, 0);
+    }
+    // 3) 没写原因：不重做
+    {
+      const { token, grantId } = await openGrant();
+      await allow([grantId]);
+      brain = copyBrain(fixed);
+      await send(token, grantId, '帮我回这条评论：多少钱一杯？', 'crid-redo-3', 'copy');
+      const m = await pendingMemorial(grantId);
+      assert.equal((await decide(token, grantId, m.id, { approve: false })).status, 200);
+      await doneTask(grantId);
+      assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1);
+      assert.equal((await cards(grantId)).length, 0);
+    }
+  });
+
   test('过期：到期没批标过期、不执行；过期后再批 409', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId], { approvalHours: 0.001 }); // 3.6 秒

@@ -123,9 +123,9 @@ const ASK_NOTE = '权限是先问老板时系统会自动递奏折，你直接�
 const STRS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
 /** 每个写工具的说明和参数。属于哪位参谋、对应哪项权限、调哪个规则函数，见 activities.ts 的 TOOL_RULES。 */
 const WRITE_SPECS: Record<acts.WriteTool, { description: string; parameters: object }> = {
-  write_script: { description: `给一条还没有选题的内容写选题和脚本，写好就交给制作。${ASK_NOTE}`, parameters: obj(SCRIPT_PROPS, ['orderId', 'title', 'why', 'points', 'shots']) },
+  write_script: { description: `给一条还没有选题的内容写选题和脚本，写好就写进计划（系统登记给声量AI，发布前一晚由 Agent 制作）。${ASK_NOTE}`, parameters: obj(SCRIPT_PROPS, ['orderId', 'title', 'why', 'points', 'shots']) },
   swap_topic: {
-    description: `把一条已经排好、还没开始制作的内容换成新的选题和脚本，写好就交给制作。${ASK_NOTE}`,
+    description: `把一条已经排好、还没开始制作的内容换成新的选题和脚本，写好就写进计划（发布前一晚由 Agent 制作）。${ASK_NOTE}`,
     parameters: obj({ ...SCRIPT_PROPS, reason: { type: 'string', description: '为什么换，40 字以内' } }, ['orderId', 'title', 'why', 'points', 'shots', 'reason']),
   },
   make_week_review: {
@@ -162,7 +162,7 @@ const WRITE_SPECS: Record<acts.WriteTool, { description: string; parameters: obj
     }, ['title', 'body', 'steps']),
   },
   campaign_retopic: {
-    description: `按活动把计划里一条还没开始制作的内容换个方向（系统按方向重出选题，写进计划交给制作）。${ASK_NOTE}`,
+    description: `按活动把计划里一条还没开始制作的内容换个方向（系统按方向重出选题，写进计划，发布前一晚由 Agent 制作）。${ASK_NOTE}`,
     parameters: obj({ orderId: ORDER_ID, direction: { type: 'string', description: '换成什么方向，120 字以内' } }, ['orderId', 'direction']),
   },
   write_replies: {
@@ -389,10 +389,16 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   // 一件事只交一次：2026-12-11 真实模型里墨言一件事交了三张卡（两版回复 + 一张场景说明）、青衍批过的换方向又原样递了一本。
   const agent = new Agent({
     name: who, model: who, tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask],
-    instructions: `${prompts[who]}\n\n【做事】这件事的交付物只交一次：一张卡或一本奏折，交了就收尾说明，不要同一件事交几版、也不要把批过的再递一遍；老板要改会再说。`,
+    instructions: `${prompts[who]}\n\n【做事】这件事的交付物只交一次：一张卡或一本奏折，交了就收尾说明，不要同一件事交几版、也不要把批过的再递一遍；老板要改会再说。`
+      + '例外只有一个：老板没批、并写了原因（就是改法），系统会告诉你照着改一次再交。'
+      + '\n\n【收尾那段话】它原样发给老板看：只说做了什么、结果怎样、老板接下来要做什么（没有就不说）。'
+      + '不要写「给诸葛的结论」「交回给诸葛」「交接」这类内部的话，诸葛看得到同一条消息。',
   });
   const r = runner();
   let status = 'done';
+  // 老板没批并写了原因：按原因重做一次（一件事最多一次，防止来回）；重做后再递的奏折带上老板的原因。
+  let redone = false;
+  let revisedFor: string | null = null;
   try {
     if (!setup.enabled) throw new Error('这份方案已经不在名单里');
     // 对话里开的事：老板那条消息带的附件（存下的看图结果、文字附件，截断规则同对话）拼在交接单后面，不重新看图。
@@ -405,7 +411,7 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
         const callId = (it.rawItem as { callId?: string }).callId ?? '';
         let args: Args = {};
         try { args = JSON.parse(it.arguments ?? '{}') as Args; } catch { /* 交给活动报参数不合格 */ }
-        const f = await A.fileMemorial({ grantId, taskId, workflowId, callId, tool: it.name as acts.WriteTool, args });
+        const f = await A.fileMemorial({ grantId, taskId, workflowId, callId, tool: it.name as acts.WriteTool, args, revisedFor });
         if (!f.ok) {
           result.state.reject(it, { message: `没有递奏折：${f.problems.join('；')}。按提示改好再调用；改不了就照实交回。` });
           continue;
@@ -418,7 +424,19 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
           o = await A.memorialOutcome({ memorialId: f.memorialId });
         }
         if (o.status === 'approved') result.state.approve(it);
-        else if (o.status === 'rejected') result.state.reject(it, { message: `老板没有批准。${o.reason ? `原因：${o.reason}。` : ''}这条没有执行，不要再次提交，交回时照实说。` });
+        else if (o.status === 'rejected') {
+          const reason: string = (o.reason ?? '').trim();
+          if (reason && !redone) {
+            redone = true;
+            revisedFor = reason;
+            result.state.reject(it, {
+              message: `老板没有批准，原因：${reason}。这就是老板给的改法，照着改一次再交：改完不再涉及要批的那件事（比如不再报价），就直接调用写工具出卡；`
+                + '还涉及，就照样调用（系统会再递一本，奏折上写明是按老板意见改的）。只能改这一次。看不出该怎么改，就不交了，收尾时跟老板说清楚卡在哪。',
+            });
+          } else {
+            result.state.reject(it, { message: `老板没有批准。${reason ? `原因：${reason}。` : ''}${redone ? '这是按老板意见改过一次之后的，' : ''}这条没有执行，不要再次提交，收尾时照实说。` });
+          }
+        }
         else result.state.reject(it, { message: '老板在有效期内没有批，奏折过期了，这条没有执行。不要再次提交，交回时照实说。' });
       }
       const state = result.state;

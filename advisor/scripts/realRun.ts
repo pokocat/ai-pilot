@@ -301,6 +301,48 @@ async function runD(i: number, k: keyof typeof D_CASES): Promise<DRun> {
   };
 }
 
+interface FRun { run: number; ok: boolean; memorials: { summary: string; status: string }[]; card: unknown; result: string; texts: string[]; seconds: number; usage: unknown; note: string }
+
+/** F：@墨言 写涉及价格的回复 → 老板驳回并写了改法 → 照着改一次再交（不涉及价格就直接出卡；还涉及就再递一本、写明按哪句改的，这一本批准）。 */
+async function runF(i: number): Promise<FRun> {
+  const { token, grantId } = await openGrant();
+  await only(grantId);
+  const t0 = new Date();
+  const REASON = '不要报单价，让她私信问';
+  const r = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, {
+    token, body: { text: '评论区有人问「做一次多少钱？款式甲贵不贵？」，帮我写一条回复', clientRequestId: `realrun-f-${Date.now()}-${i}`, to: 'copy' },
+  });
+  if (r.status !== 200) return { run: i, ok: false, memorials: [], card: null, result: '', texts: [], seconds: 0, usage: null, note: `发消息 ${r.status}` };
+  const first = await until(() => prisma.advisorMemorial.findFirst({ where: { grantId, status: 'pending' } }), 6 * 60_000);
+  if (first) {
+    const d = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/memorials/${first.id}/decision`, { token, body: { approve: false, reason: REASON } });
+    console.log(`  奏折：${first.summary} → 驳回「${REASON}」${d.status}`);
+  }
+  const seen = new Set<string>(first ? [first.id] : []);
+  const done = await until(async () => {
+    await approveAll(token, grantId, seen);
+    const ts = await prisma.advisorTask.findMany({ where: { grantId } });
+    return ts.length > 0 && ts.every((x) => x.status === 'done' || x.status === 'failed') ? ts : null;
+  }, 10 * 60_000);
+  const seconds = (Date.now() - t0.getTime()) / 1000;
+  const ms = await prisma.advisorMemorial.findMany({ where: { grantId }, orderBy: { createdAt: 'asc' } });
+  const msgs = await prisma.advisorMessage.findMany({ where: { grantId }, orderBy: { seq: 'asc' } });
+  for (const m of msgs.filter((x) => x.from !== 'boss')) console.log(`  [${m.from} ${m.kind}] ${m.text.slice(0, 240)}`);
+  const cardMsg = msgs.find((m) => m.kind === 'card');
+  const card = cardText((cardMsg?.metaJson as { card?: Record<string, unknown> } | null)?.card);
+  const t = done?.[0] ?? null;
+  const result = t?.resultText ?? t?.error ?? '';
+  const priced = /\d+\s*(元|块)/.test(JSON.stringify(card ?? ''));
+  const internal = /诸葛|交接|结论：/.test(msgs.filter((m) => m.from === 'copy' && m.kind === 'text').map((m) => m.text).join('\n'));
+  const redoPath = ms.length === 1 ? 'direct' : ms.length === 2 && ms[1].summary.startsWith(`按你说的「${REASON.slice(0, 40)}」改过：`) ? 'refiled' : 'bad';
+  const ok = !!first && !!t && t.status === 'done' && !!card && !priced && !internal && redoPath !== 'bad';
+  return {
+    run: i, ok, memorials: ms.map((m) => ({ summary: m.summary, status: m.status })), card, result, texts: msgs.filter((m) => m.from === 'copy' && m.kind === 'text').map((m) => m.text),
+    seconds, usage: await usage(token, t0),
+    note: ok ? `改完${redoPath === 'direct' ? '直接出卡' : '再递一本并批准'}` : !first ? '没有递价格奏折' : !t ? '10 分钟内没做完' : t.status !== 'done' ? `任务 ${t.status}` : !card ? '驳回后没有改了再交' : priced ? '改完还报了单价' : internal ? '给老板的话里有内部交接' : `奏折不对：${JSON.stringify(ms.map((m) => m.summary))}`,
+  };
+}
+
 interface ERun { run: number; ok: boolean; taskStatus: string | null; result: string; review: unknown; planChange: unknown; changed: number; memorials: number; seconds: number; usage: unknown; note: string }
 
 async function runE(i: number): Promise<ERun> {
@@ -347,7 +389,7 @@ async function runE(i: number): Promise<ERun> {
   }
 }
 
-const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[]; c: CRun[]; d: DRun[]; e: ERun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [], c: [], d: [], e: [] };
+const results: { model: string; baseUrl: string; a: ARun[]; b: BRun[]; c: CRun[]; d: DRun[]; e: ERun[]; f: FRun[] } = { model: MODEL, baseUrl: BASE_URL, a: [], b: [], c: [], d: [], e: [], f: [] };
 try {
   process.env.ADVISOR_TASK_QUEUE = QUEUE;
   __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
@@ -391,6 +433,12 @@ try {
       console.log(`  ${d.ok ? '通过' : '没通过'} ${d.seconds?.toFixed(1)}s ${JSON.stringify(d.usage)} 卡片 ${JSON.stringify(d.card)} ${d.note}`);
     }
   }
+  for (let i = 1; FLOWS.has('F') && i <= RUNS; i++) {
+    console.log(`\n== F 墨言驳回写了改法 第 ${i} 遍`);
+    const f = await runF(i).catch((e) => ({ run: i, ok: false, note: String((e as Error).message) } as FRun));
+    results.f.push(f);
+    console.log(`  ${f.ok ? '通过' : '没通过'} ${f.seconds?.toFixed(1)}s ${JSON.stringify(f.usage)} 卡片 ${JSON.stringify(f.card)} ${f.note}`);
+  }
   for (let i = 1; FLOWS.has('E') && i <= RUNS; i++) {
     console.log(`\n== E 回填叫醒诸葛 第 ${i} 遍`);
     const e = await runE(i);
@@ -409,5 +457,5 @@ try {
   await closeApp();
 }
 const pass = (xs: { ok: boolean }[]) => `${xs.filter((x) => x.ok).length}/${xs.length}`;
-console.log(`\nA 通过 ${pass(results.a)}，B 通过 ${pass(results.b)}，C 通过 ${pass(results.c)}，D 通过 ${pass(results.d)}，E 通过 ${pass(results.e)}`);
+console.log(`\nA 通过 ${pass(results.a)}，B 通过 ${pass(results.b)}，C 通过 ${pass(results.c)}，D 通过 ${pass(results.d)}，E 通过 ${pass(results.e)}，F 通过 ${pass(results.f)}`);
 process.exit(0);

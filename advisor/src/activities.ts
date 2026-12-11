@@ -463,9 +463,17 @@ async function prepareTopic(grantId: string, tool: 'write_script' | 'swap_topic'
   };
   return {
     ok: true, card, hash: itemHash(order), orderId: order.id, apply: { kind: 'topic', order, topic, overwrite: tool === 'swap_topic' },
-    summary: tool === 'write_script' ? `写 ${mmdd(order.date)}《${topic.title}》的脚本并交给制作` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成《${topic.title}》`,
-    text: tool === 'write_script' ? `写好了 ${mmdd(order.date)}《${topic.title}》，已交给制作。` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成了《${topic.title}》，已交给制作。`,
+    summary: tool === 'write_script' ? `写 ${mmdd(order.date)}《${topic.title}》的脚本，写进计划` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成《${topic.title}》`,
+    text: `${tool === 'write_script' ? `写好了 ${mmdd(order.date)}《${topic.title}》` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成了《${topic.title}》`}，${madeNote(topic.script!.shots)}`,
   };
+}
+
+/**
+ * 写进计划之后会怎样：这里只写选题和脚本、排登记给声量AI，不开始制作；页面上这条仍是「已排期」，发布前一晚 Agent 制作。
+ * 不说「已交给制作」（2026-12-11 联调：老板看到「已交给制作」，页面却还是「已排期」和「交给 Agent 制作」按钮，以为没交成）。
+ */
+function madeNote(shots: { shoot?: boolean }[]): string {
+  return shots.some((x) => x.shoot) ? '脚本已写进计划。标「要你拍」的镜头拍好传上来，发布前一晚由 Agent 制作。' : '脚本已写进计划，发布前一晚由 Agent 制作。';
 }
 
 const PERSONA_KEYS = ['persona', 'catchphrase', 'on_camera_style'] as const;
@@ -574,7 +582,11 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
   }
 }
 
-export interface WriteInput { grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Args }
+export interface WriteInput {
+  grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Args;
+  /** 递奏折时：老板驳回上一本写的原因（参谋照着改过再递），奏折摘要前面带上。 */
+  revisedFor?: string | null;
+}
 
 type Done = { ok: boolean; problems?: string[]; [k: string]: unknown };
 
@@ -672,7 +684,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
         if (hit) return ((hit.metaJson as { result?: Done } | null)?.result ?? { ok: true }) as Done;
         const written = await writeTopics(tx, topics, true);
         if (!written.length) return { ok: false, problems: ['这条已经开始制作，不能再换选题'] };
-        await board.appendAdvisorMessageTx(tx, card(c, `按活动把 ${mmdd(a.order.date)}《${old?.title ?? ''}》换成了《${topic.title}》，已交给制作。`, result));
+        await board.appendAdvisorMessageTx(tx, card(c, `按活动把 ${mmdd(a.order.date)}《${old?.title ?? ''}》换成了《${topic.title}》，${madeNote(c.shots)}`, result));
         return result;
       });
       if (out.ok) await queueRegistrationsQuietly(input.grantId);
@@ -750,6 +762,8 @@ export async function fileMemorial(input: WriteInput): Promise<FileResult> {
   if (!m) {
     const p = await prepareWrite(input.grantId, input.tool, input.args);
     if (!p.ok) return { ok: false, problems: p.problems };
+    // 老板没批、写了原因，参谋照着改过再递：奏折上写明是按哪句意见改的。
+    if (input.revisedFor) p.summary = `按你说的「${input.revisedFor.slice(0, 40)}」改过：${p.summary}`;
     // 同一件事里同一条内容、同一个工具已经批过：换个说法也不再递（2026-12-11 真实模型：青衍批过 12-20 换方向，又换了几个字递一本）。老板没批的可以改了再递。
     if (p.orderId && (await prisma.advisorMemorial.findFirst({ where: { workflowId: input.workflowId, tool: input.tool, orderId: p.orderId, status: 'approved' } }))) {
       return { ok: false, problems: ['这条内容这件事里已经按你递的改过了（老板批了），不要再递，直接收尾说明'] };
@@ -805,7 +819,7 @@ export async function createScheduledTasks(): Promise<{ tasks: { taskId: string;
       if (t.date < first || t.date > last || t.topicState !== 'pending') continue;
       if (!(t.status === 'scheduled' || t.status === 'returned') || paused.has(`make:${t.id}`)) continue;
       const brief: AdvisorBrief = {
-        goal: `给 ${t.date} 这条${t.contentLabel}写选题和脚本，交给制作`,
+        goal: `给 ${t.date} 这条${t.contentLabel}写选题和脚本，写进计划`,
         basis: `计划第 ${t.week} 周 ${t.date}，${t.contentLabel}，${t.materialLabel}；现在还没有选题和脚本`,
         decided: '日期、内容类型、素材方式都不改',
         deliver: `一条选题和脚本（用 write_script 写 orderId=${t.id}）`,
