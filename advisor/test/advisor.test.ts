@@ -14,7 +14,8 @@ import { __resetPlanGate } from '../../server/src/services/planGate.js';
 import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
 import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
 import { dateKey } from '../../server/src/services/clock.js';
-import { putChatValue } from '../../server/src/services/businessProfile.js';
+import { profileSnapshot, putChatValue } from '../../server/src/services/businessProfile.js';
+import { readOnboardingState } from '../../server/src/services/bizOnboarding.js';
 import { bizItemDef } from '../../server/src/data/businessProfile.js';
 import { addDays, mondayOf } from '../../server/src/services/opsSchedule.js';
 import { __setOpsTopicsModelForTest, scanOpsTopics, type TopicsModel } from '../../server/src/services/opsTopics.js';
@@ -995,6 +996,42 @@ describe('参谋运行时', () => {
     cards = await personaCards();
     assert.equal(cards.length, 2);
     assert.deepEqual([cards[1].itemKey, cards[1].confirmed], ['catchphrase', true]);
+  });
+
+  test('鸣璋一次定三项：一本奏折（标题短、正文分项），批准后三项都记成已确认；卡上带 entries', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { adjust_persona: 'confirm' }, 'daily', 'ip');
+    const items = [
+      { key: 'persona', value: '说话直接、爱用数字的实在老板' },
+      { key: 'catchphrase', value: '实打实' },
+      { key: 'on_camera_style', value: '本人出镜，直接对着镜头说' },
+    ];
+    brain = (req, who) => {
+      if (who !== 'ip') return say('无');
+      if (all(req).includes('【交接单】')) return called(req, 'adjust_persona') ? say('三项都定好了。') : call('adjust_persona', { items, why: '你说平时说话直接、爱说数字' }, 'c-persona-3');
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '定人设', basis: '老板的原话', decided: '没有', deliver: '三项人设', returnTo: '老板' }, 'c-take-3');
+    };
+    await send(token, grantId, '我平时说话直接，爱说数字，口头禅是「实打实」，我自己出镜。帮我把人设定下来', 'crid-persona-3', 'ip');
+    const m = await pendingMemorial(grantId);
+    assert.equal(m.summary, '定人设：人设、口头禅、出镜方式 3 项', '标题只写改哪几项');
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    const preview = board.body.tasks[0].memorials[0].card;
+    assert.equal(preview.body, '人设：说话直接、爱用数字的实在老板\n口头禅：实打实\n出镜方式：本人出镜，直接对着镜头说');
+    assert.deepEqual(preview.entries.map((e: { itemKey: string }) => e.itemKey), ['persona', 'catchphrase', 'on_camera_style']);
+    assert.equal(preview.confirmed, false);
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    await doneTask(grantId);
+    assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1, '只递一本');
+    const c = cardOf((await messages(grantId)).find((x) => x.kind === 'card')!) as { confirmed: boolean; entries: unknown[] };
+    assert.equal(c.confirmed, true);
+    assert.equal(c.entries.length, 3);
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    const snap = await profileSnapshot({ id: g.userId!, tenantId: g.tenantId! }, (await readOnboardingState(g.userId!)).answerFactIds);
+    for (const it of items) {
+      const v = snap.items.get(it.key as 'persona');
+      assert.deepEqual([v?.value, v?.status], [it.value, 'confirmed'], it.key);
+    }
   });
 
   test('青衍按活动换方向：批过的那条换个说法再递也不递第二本', async () => {

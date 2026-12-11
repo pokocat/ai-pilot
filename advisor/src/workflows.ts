@@ -125,7 +125,8 @@ function readTools(grantId: string, who: AdvisorKey): FunctionTool[] {
  * 2026-12-11 联调：墨言收尾写「给诸葛的结论：……」「诸葛那边可以收了」，驳回、批准两条路都出现过。
  */
 const BOSS_TALK = '\n\n【说给老板听】你写出来的每句话都直接发给老板看：只说做了什么、结果怎样、老板接下来要做什么（没有就不说）。'
-  + '不写参谋之间的交接话，比如「给诸葛的结论」「诸葛那边可以收了」「卡片已送到诸葛那里」，参谋们看得到同一条消息。';
+  + '不写参谋之间的交接话，比如「给诸葛的结论」「诸葛那边可以收了」「卡片已送到诸葛那里」，参谋们看得到同一条消息。'
+  + '这些话是对老板本人说的：称呼用「你」，不说「老板」（不写「老板复制就能回」「老板本人确认」，写「你复制就能回」「你确认过的」）。';
 const ASK_NOTE = '权限是先问老板时系统会自动递奏折，你直接调用，不要自己先问。返回 ok=false 时按 problems 改了再调';
 const STRS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
 /** 每个写工具的说明和参数。属于哪位参谋、对应哪项权限、调哪个规则函数，见 activities.ts 的 TOOL_RULES。 */
@@ -153,12 +154,17 @@ const WRITE_SPECS: Record<acts.WriteTool, { description: string; parameters: obj
     }, ['verdict', 'notes']),
   },
   adjust_persona: {
-    description: `改企业资料里老板的人设、口头禅或出镜方式（一次改一项）。只在老板要你改资料、或资料本身写错时用；老板只让你看口吻就用 check_tone，不顺手改资料。直接做时记成待确认，老板在企业资料里确认；老板批过的记成已确认。${ASK_NOTE}`,
+    description: `改企业资料里老板的人设、口头禅、出镜方式。老板一次交代了几项就在 items 里一起写，一次调用、一本奏折，不要一项调一次。只在老板要你改资料、或资料本身写错时用；老板只让你看口吻就用 check_tone，不顺手改资料。直接做时记成待确认，老板在企业资料里确认；老板批过的记成已确认。${ASK_NOTE}`,
     parameters: obj({
-      key: { type: 'string', enum: ['persona', 'catchphrase', 'on_camera_style'], description: 'persona 人设；catchphrase 口头禅；on_camera_style 出镜方式' },
-      value: { type: 'string', description: '新的说法，200 字以内' },
+      items: {
+        type: 'array', description: '要改的几项，每项写一次',
+        items: obj({
+          key: { type: 'string', enum: ['persona', 'catchphrase', 'on_camera_style'], description: 'persona 人设；catchphrase 口头禅；on_camera_style 出镜方式' },
+          value: { type: 'string', description: '新的说法，200 字以内' },
+        }, ['key', 'value']),
+      },
       why: { type: 'string', description: '为什么这么改，120 字以内' },
-    }, ['key', 'value', 'why']),
+    }, ['items', 'why']),
   },
   suggest_campaign: {
     description: '提一个活动建议（团购、复购、老带新、节日活动这类），交一张活动建议卡（不改计划；要按活动改哪一条内容，用 campaign_retopic）',

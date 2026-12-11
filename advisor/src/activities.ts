@@ -479,7 +479,7 @@ function lines(v: unknown, max: number, len: number): string[] {
 type Apply =
   | { kind: 'topic'; order: OrderRow; topic: StoredTopic; overwrite: boolean }
   | { kind: 'card' }
-  | { kind: 'persona'; key: string; value: string }
+  | { kind: 'persona'; entries: { key: string; value: string }[] }
   | { kind: 'review'; week: number }
   | { kind: 'adjust'; week: number; ids: string[] }
   | { kind: 'retopic'; order: OrderRow; direction: string };
@@ -593,15 +593,32 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
       };
     }
     case 'adjust_persona': {
-      const key = str(a.key, 40);
-      const value = str(a.value, 200);
-      const def = (PERSONA_KEYS as readonly string[]).includes(key) ? bizItemDef(key) : null;
-      if (!def || !value) return { ok: false, problems: [`key 要是 ${PERSONA_KEYS.join(' / ')} 之一，value 写新的说法（200 字内）`], fixable: true };
-      // confirmed 先按「还没写」给 false（奏折上预览的就是这张），写进去时按批没批过改（commit 的 persona 分支）。
+      // 一次可以带多项（items），老板一句话交代的人设、口头禅、出镜方式合成一本奏折（2026-12-11 联调：拆成三本，老板点三次、等了两分多钟）。
+      // 只给 key / value 的老写法照旧算一项。
+      const raw = Array.isArray(a.items) && a.items.length ? (a.items as Args[]) : [{ key: a.key, value: a.value }];
+      const entries: { key: typeof PERSONA_KEYS[number]; label: string; value: string }[] = [];
+      for (const x of raw) {
+        const key = str(x?.key, 40);
+        const value = str(x?.value, 200);
+        const def = (PERSONA_KEYS as readonly string[]).includes(key) ? bizItemDef(key) : null;
+        if (!def || !value) return { ok: false, problems: [`每一项的 key 要是 ${PERSONA_KEYS.join(' / ')} 之一，value 写新的说法（200 字内）`], fixable: true };
+        if (entries.some((e) => e.key === key)) return { ok: false, problems: [`「${def.label}」写了两次，一项只写一次`], fixable: true };
+        entries.push({ key: key as typeof PERSONA_KEYS[number], label: def.label, value });
+      }
+      const labels = entries.map((e) => e.label);
+      const one = entries.length === 1;
+      const title = one ? `改「${labels[0]}」` : `定人设：${labels.join('、')} ${entries.length} 项`;
+      // confirmed 先按「还没写」给 false（奏折上预览的就是这张），写进去时按批没批过改（commit 的 persona 分支）。itemKey 是第一项（只改一项时就是它）。
       return {
-        ok: true, card: { type: 'persona', title: `改「${def.label}」`, body: value, items: lines([a.why], 1, 120), suggestion: false, itemKey: key as typeof PERSONA_KEYS[number], confirmed: false },
-        hash: null, orderId: null, apply: { kind: 'persona', key, value }, summary: `把企业资料里的「${def.label}」改成：${value}`,
-        text: `「${def.label}」记成：${value}。`,
+        ok: true,
+        card: {
+          type: 'persona', title, body: one ? entries[0].value : entries.map((e) => `${e.label}：${e.value}`).join('\n'), items: lines([a.why], 1, 120), suggestion: false,
+          itemKey: entries[0].key, confirmed: false, entries: entries.map((e) => ({ itemKey: e.key, label: e.label, value: e.value })),
+        },
+        hash: null, orderId: null, apply: { kind: 'persona', entries: entries.map((e) => ({ key: e.key, value: e.value })) },
+        // 奏折和消息里的标题只写改哪几项，新内容在卡片正文里。
+        summary: one ? `改企业资料「${labels[0]}」` : title,
+        text: one ? `「${labels[0]}」记成：${entries[0].value}。` : `${labels.map((l) => `「${l}」`).join('')}记好了。`,
       };
     }
     case 'make_week_review': {
@@ -685,13 +702,19 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
     }
     case 'persona': {
       // 批过的（老板点了批准）记成已确认；直接做的记成待确认，老板在企业资料里确认（同老对话的 record_profile）。两个函数同值重写都是幂等的。
-      const def = bizItemDef(a.key)!;
+      // 一本奏折里的几项一起写：批准就都记成已确认，直接做就都记成待确认；驳回走不到这里，一项都不写。
+      const defs = a.entries.map((e) => ({ def: bizItemDef(e.key)!, value: e.value }));
       try {
-        if (approved) await putUserValue(user, def, a.value);
-        else await putChatValue(user, def, a.value, null);
+        for (const { def, value } of defs) {
+          if (approved) await putUserValue(user, def, value);
+          else await putChatValue(user, def, value, null);
+        }
       } catch (e) { return fail(e); }
-      const result: Done = { ok: true, key: a.key, confirmed: approved };
-      const text = approved ? `「${def.label}」已经改成：${a.value}。` : `「${def.label}」记成：${a.value}，等你在企业资料里确认。`;
+      const result: Done = { ok: true, keys: a.entries.map((e) => e.key), confirmed: approved };
+      const names = defs.map((d) => `「${d.def.label}」`).join('');
+      const text = defs.length === 1
+        ? (approved ? `${names}已经改成：${defs[0].value}。` : `${names}记成：${defs[0].value}，等你在企业资料里确认。`)
+        : (approved ? `${names}都改好了，已经是确认过的。` : `${names}都记下了，等你在企业资料里确认。`);
       // 卡上带改的哪一项、记成了已确认还是待确认，页面据此放「去确认」入口。
       await board.appendAdvisorMessage(card(p.card ? { ...p.card, confirmed: approved } as AdvisorCard : null, text, result));
       return result;

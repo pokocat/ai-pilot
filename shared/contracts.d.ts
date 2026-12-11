@@ -4835,8 +4835,10 @@ export interface AdvisorTextCard {
   suggestion: boolean;
 }
 /**
- * 鸣璋改企业资料里老板的人设 / 口头禅 / 出镜方式（adjust_persona）。body 是新的说法，items 是为什么改。
- * itemKey：改的是企业资料哪一项（「去确认」跳到这一项，确认接口 POST /business-profile/items/:key/confirm）。
+ * 鸣璋改企业资料里老板的人设 / 口头禅 / 出镜方式（adjust_persona），一张卡可以带几项（老板一句话交代的合成一本奏折）。
+ * title：一项是「改「人设」」，几项是「定人设：人设、口头禅、出镜方式 3 项」。body：一项是新的说法；几项是「人设：…」逐行。items 是为什么改。
+ * entries：改了哪几项、各自的新说法（「去确认」逐项跳到企业资料，确认接口 POST /business-profile/items/:key/confirm）。
+ * itemKey：第一项的 key（只改一项时就是它；保留给只看一项的页面）。
  * confirmed：true = 老板批过奏折，已记成已确认；false = 直接做的，记成待确认（已经生效，企业资料里挂着待确认，等老板确认或删除）。
  * 奏折上预览的卡（还没批）confirmed 为 false：那时还没写进去。
  */
@@ -4846,9 +4848,11 @@ export interface AdvisorPersonaCard {
   body: string;
   items: string[];
   suggestion: false;
-  itemKey: Extract<BizProfileItemKey, 'persona' | 'catchphrase' | 'on_camera_style'>;
+  itemKey: AdvisorPersonaKey;
   confirmed: boolean;
+  entries: { itemKey: AdvisorPersonaKey; label: string; value: string }[];
 }
+export type AdvisorPersonaKey = Extract<BizProfileItemKey, 'persona' | 'catchphrase' | 'on_camera_style'>;
 export type AdvisorCard = AdvisorScriptCard | AdvisorTopicsCard | AdvisorReviewCard | AdvisorPlanChangeCard | AdvisorTextCard | AdvisorPersonaCard;
 
 export type AdvisorMemorialStatus = 'pending' | 'approved' | 'rejected' | 'expired';
