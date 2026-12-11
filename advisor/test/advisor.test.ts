@@ -775,14 +775,20 @@ describe('参谋运行时', () => {
     assert.equal(await registered(grantId), 0, '只出卡的不动计划、不登记制作');
   });
 
-  test('墨言写的回复说到价格：走「写涉及价格的回复」先问老板，批了才出回复卡', async () => {
+  test('墨言写的回复说到价格：走「写涉及价格的回复」先问老板，批了才出回复卡；同样的再调一次不再递奏折', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);
+    const replies = { replies: [{ comment: '多少钱一杯？', reply: '冷萃 19 元，周六第二杯半价' }] };
+    let second = '';
     brain = (req, who) => {
       if (who !== 'copy') return say('无');
       if (all(req).includes('【交接单】')) {
-        return called(req, 'write_replies') ? say(resultOf(req, 'write_replies').includes('"ok":true') ? '回复写好了。' : '没写成。')
-          : call('write_replies', { replies: [{ comment: '多少钱一杯？', reply: '冷萃 19 元，周六第二杯半价' }] }, 'c-price');
+        const n = items(req).filter((i) => i.type === 'function_call' && i.name === 'write_replies').length;
+        if (n === 0) return call('write_replies', replies, 'c-price');
+        if (n === 1 && resultOf(req, 'write_replies').includes('"ok":true')) return call('write_replies', replies, 'c-price-2');
+        const last = items(req).filter((i) => i.type === 'function_call_result').pop();
+        second = last ? JSON.stringify(last.output) : '';
+        return say('回复写好了。');
       }
       return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '回评论', basis: '老板贴的评论：多少钱一杯？', decided: '没有', deliver: '回复', returnTo: '老板' }, 'c-take');
     };
@@ -801,6 +807,38 @@ describe('参谋运行时', () => {
     const card = (await messages(grantId)).find((x) => x.kind === 'card')!;
     assert.equal(card.from, 'copy');
     assert.equal(cardOf(card)?.type, 'reply');
+    // 2026-12-11 真实模型：批过的又原样调了一次。不再递第二本，交回模型「已经递过」。
+    assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1);
+    assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 1);
+    assert.match(second, /已经递过/);
+  });
+
+  test('青衍按活动换方向：批过的那条换个说法再递也不递第二本', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    __setOpsTopicsModelForTest(okTopics);
+    const orderId = await openOrder(grantId);
+    let second = '';
+    brain = (req, who) => {
+      if (who !== 'grow') return say('无');
+      if (all(req).includes('【交接单】')) {
+        const n = items(req).filter((i) => i.type === 'function_call' && i.name === 'campaign_retopic').length;
+        if (n === 0) return call('campaign_retopic', { orderId, direction: '讲周六第二杯半价' }, 'c-re-1');
+        if (n === 1) return call('campaign_retopic', { orderId, direction: '讲周六第二杯半价，结尾带一句到店出示' }, 'c-re-2');
+        const last = items(req).filter((i) => i.type === 'function_call_result').pop();
+        second = last ? JSON.stringify(last.output) : '';
+        return say('换好了。');
+      }
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '按活动换一条', basis: '周六活动', decided: '没有', deliver: '换方向', returnTo: '老板' }, 'c-take');
+    };
+    await send(token, grantId, '帮我按周六活动换一条内容', 'crid-re-1', 'grow');
+    const m = await pendingMemorial(grantId);
+    assert.equal(m.tool, 'campaign_retopic');
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1, '同一条批过了，换个说法也不递第二本');
+    assert.match(second, /已经按你递的改过了/);
   });
 
   test('回填叫醒诸葛：出第 1 周复盘 → 按复盘调整第 2 周递奏折 → 批准后下一周的选题改了；再回填不重复做', async () => {
@@ -880,8 +918,9 @@ describe('参谋运行时', () => {
     await perm(grantId, { produce_scripts: 'auto' });
     const orderId = await openOrder(grantId);
     const dispatch = junDispatch(orderId);
+    const helperTools = new Set<string>();
     brain = (req, who) => {
-      if (who === 'ip') return say('口吻对得上，开头再口语一点。');
+      if (who === 'ip') { for (const t of req.tools ?? []) helperTools.add(t.name); return say('口吻对得上，开头再口语一点。'); }
       if (who === 'jun') return dispatch(req, who);
       if (!all(req).includes('【交接单】')) return say('无');
       const asks = items(req).filter((i) => i.type === 'function_call' && i.name === 'ask_colleague').length;
@@ -901,6 +940,8 @@ describe('参谋运行时', () => {
     // 易谋 6 次（4 次请人看 + 写 + 交回），鸣璋 3 次，每次假模型记 100 输入
     assert.equal(t.inputTokens, 900);
     assert.equal(ms.filter((x) => x.kind === 'card').length, 1);
+    // 帮忙看的只给读工具：只回文字，不出卡（真实模型里鸣璋帮忙看时自己出过一张口吻检查卡）。
+    assert.ok(helperTools.size > 0 && [...helperTools].every((n) => n.startsWith('read_')), [...helperTools].join(','));
   });
 
   test('同时干活的事有上限：上限 1 时排队，一件做完下一件才开工', async () => {

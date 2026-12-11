@@ -12,7 +12,9 @@
 - 写工具按参谋分（`TOOL_RULES`）：诸葛 `make_week_review`（`weekly_review` → `generateWeekReview`）、`apply_adjustments`（`adjust_plan` → `applyWeekAdjustments`）；鸣璋 `check_tone`（只出卡）、`adjust_persona`（直接做记待确认 `putChatValue`，批过记已确认 `putUserValue`）；青衍 `suggest_campaign`（只出卡）、`campaign_retopic`（`campaign_adjust` → `draftTopics` + `writeTopics`，同老对话 retopic）；墨言 `write_replies`（说到价格走 `price_replies`，否则 `reply_comments`，只出卡）、`write_copy`（只出卡）。只出卡的不改计划、不登记制作。`putChatValue` 的会话 id 放宽为可空。
 - 回填叫醒：`PUT …/weeks/:week/fill` 写成功后，名单里的开通建一件诸葛的事（`source=event`，去重 `review:<周>`，周六以前 / 暂停 / 已生成不建），失败只记日志不影响回填，起流程失败留在排队、第二天到点开工补起；名单外照旧。老板贴评论让墨言回没有现成入口，只走对话。
 - 名单里不重复做：`scanOpsTopics` 跳过名单里的开通（选题只由易谋按到点开工写），回填后的老自动复盘改走诸葛；`ops-plan-swap` 等固定规则照旧。
-- 一件事里可以 `ask_colleague` 请别人看一眼：最多 3 次，记「谁请谁看」和回话，用量算进这件事。每份开通同时干活的事最多 3 件，超了排队。
+- 一件事里可以 `ask_colleague` 请别人看一眼：最多 3 次，记「谁请谁看」和回话，用量算进这件事；帮忙看的只给读工具、只回文字。每份开通同时干活的事最多 3 件，超了排队。
+- 一件事只交一次：同一件事里同一个写工具、同样参数已经递过奏折的不再递第二本；提示里要求交付物只交一次。复盘卡文案改成「N 项指标，达标 M 项」。
+- 真实模型（本地，同一 key / 模型，2026-12-11）：五位都走过对话，诸葛回填 → 复盘 → 调整奏折 → 批准 → 计划改了的链路通了；跑出来的问题（帮忙看的自己出卡、批过的又递一本、一件事交三张卡）已按上两条修，数字和内容问题见 13-todo。
 - 缺陷：`loadOpsPrompt` 只按当前目录找提示词，worker 在 `advisor/` 下跑，诸葛复盘、青衍换方向都会报「提示词缺失」。多找一处 `../server/prompts`。守卫「回填叫醒诸葛」。
 - 守卫：`advisor/test/advisor.test.ts`「鸣璋、青衍、墨言」「墨言写的回复说到价格」「回填叫醒诸葛」「名单里的开通不跑老的定时选题」「请别人看一眼」「同时干活的事有上限」；「@ 参谋」改成 @ 谁就由谁接。
 

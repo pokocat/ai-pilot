@@ -146,7 +146,7 @@ const WRITE_SPECS: Record<acts.WriteTool, { description: string; parameters: obj
     }, ['verdict', 'notes']),
   },
   adjust_persona: {
-    description: `改企业资料里老板的人设、口头禅或出镜方式（一次改一项）。直接做时记成待确认，老板在企业资料里确认；老板批过的记成已确认。${ASK_NOTE}`,
+    description: `改企业资料里老板的人设、口头禅或出镜方式（一次改一项）。只在老板要你改资料、或资料本身写错时用；老板只让你看口吻就用 check_tone，不顺手改资料。直接做时记成待确认，老板在企业资料里确认；老板批过的记成已确认。${ASK_NOTE}`,
     parameters: obj({
       key: { type: 'string', enum: ['persona', 'catchphrase', 'on_camera_style'], description: 'persona 人设；catchphrase 口头禅；on_camera_style 出镜方式' },
       value: { type: 'string', description: '新的说法，200 字以内' },
@@ -189,20 +189,18 @@ const WRITES: Record<AdvisorKey, acts.WriteTool[]> = {
   copy: ['write_replies', 'write_copy'],
 };
 /** 只出卡的工具（帮别人看一眼时能用的）：和 activities.ts 的 TOOL_RULES.cardOnly 一致。 */
-const CARD_ONLY = new Set<acts.WriteTool>(['check_tone', 'suggest_campaign', 'write_replies', 'write_copy']);
 
 const parseArgs = (v: unknown): Args => {
   if (v && typeof v === 'object') return v as Args;
   try { return typeof v === 'string' && v ? JSON.parse(v) as Args : {}; } catch { return {}; }
 };
 
-/** consult=true：别的参谋请他看一眼时用，只给出卡的工具，不递奏折（要批的那项只给文字意见）。 */
-function writeTools(grantId: string, taskId: string, who: AdvisorKey, consult = false): FunctionTool[] {
+function writeTools(grantId: string, taskId: string, who: AdvisorKey): FunctionTool[] {
   const workflowId = workflowInfo().workflowId;
-  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args, consult });
+  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args });
   // 需不需要先问老板，看这份开通现在的权限（每次调用前现读；墨言的回复按有没有说到价格分两项权限）。
-  const ask = (tool: acts.WriteTool) => async (args: Args) => !consult && (await A.permNow({ grantId, tool, args })) === 'confirm';
-  return WRITES[who].filter((t) => !consult || CARD_ONLY.has(t)).map((t) => actTool(t, WRITE_SPECS[t].description, WRITE_SPECS[t].parameters, run(t), ask(t)));
+  const ask = (tool: acts.WriteTool) => async (args: Args) => (await A.permNow({ grantId, tool, args })) === 'confirm';
+  return WRITES[who].map((t) => actTool(t, WRITE_SPECS[t].description, WRITE_SPECS[t].parameters, run(t), ask(t)));
 }
 
 // —— 出错怎么说 ——
@@ -358,7 +356,8 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   // 先占位置：同一份开通同时干活的事有上限，满了排队（任务板上是「排队」），隔一会儿再看。
   while (!(await A.claimSlot({ taskId }))) await sleep(limits.queuePollSeconds * 1000);
 
-  // 请别的参谋看一眼：在这件事里跑一遍那位参谋（只读和只出卡的工具，不递奏折），记一条「谁请谁看」和他的回话。每件事有次数上限。
+  // 请别的参谋看一眼：在这件事里跑一遍那位参谋（只给读工具，只回文字意见，不出卡、不递奏折），记一条「谁请谁看」和他的回话。每件事有次数上限。
+  // 2026-12-11 真实模型：给了出卡工具，鸣璋帮忙看时自己出了一张「口吻检查：这条」，一件事冒出两张卡，老板分不清哪张是交付。
   let consults = 0;
   const extra = { requests: 0, inputTokens: 0, outputTokens: 0 };
   const others = ADVISOR_CORE_KEYS.filter((k) => k !== who);
@@ -373,8 +372,8 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
       consults += 1;
       await A.postMessage({ grantId, dedupeKey: `consult:${taskId}:${callId}`, from: who, kind: 'dispatch', taskId, to, text: `${NAME[who]}请${NAME[to]}看一眼：${q.slice(0, 80)}` });
       const helper = new Agent({
-        name: to, model: to, tools: [...readTools(grantId, to), ...writeTools(grantId, taskId, to, true)],
-        instructions: `${prompts[to]}\n\n【这一次】${NAME[who]}在做一件事，请你帮忙看一眼。只回答他问的，给明确的意见，150 字以内；你那一摊要老板批的事这里不做，只说建议。`,
+        name: to, model: to, tools: readTools(grantId, to),
+        instructions: `${prompts[to]}\n\n【这一次】${NAME[who]}在做一件事，请你帮忙看一眼。只回答他问的，给明确的意见，150 字以内；这里只给文字意见，不出卡、不改计划。`,
       });
       const res = await r.run(helper, `${briefText(setup.brief)}\n\n【${NAME[who]}请你看】\n${q}`, { maxTurns: limits.maxTurns });
       const u = res.state.usage;
@@ -384,7 +383,11 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
       return { ok: true, advisor: to, answer: out || '没看出什么' };
     });
 
-  const agent = new Agent({ name: who, model: who, instructions: prompts[who], tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask] });
+  // 一件事只交一次：2026-12-11 真实模型里墨言一件事交了三张卡（两版回复 + 一张场景说明）、青衍批过的换方向又原样递了一本。
+  const agent = new Agent({
+    name: who, model: who, tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask],
+    instructions: `${prompts[who]}\n\n【做事】这件事的交付物只交一次：一张卡或一本奏折，交了就收尾说明，不要同一件事交几版、也不要把批过的再递一遍；老板要改会再说。`,
+  });
   const r = runner();
   let status = 'done';
   try {

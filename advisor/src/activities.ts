@@ -483,7 +483,8 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
       const order = orderId ? await prisma.casefileOrder.findFirst({ where: { id: orderId, opsGrantId: grantId }, select: ORDER_SELECT }) : null;
       if (orderId && !order) return { ok: false, problems: ['计划里没有这条内容，先用 read_plan 查 orderId'], fixable: true };
       const title = (order?.opsTopicJson as StoredTopic | null)?.title ?? null;
-      const head = title ? `《${title}》` : '这条';
+      // 没有选题标题时用日期指明哪条；查的是老板给的一段话就叫「这段话」（2026-12-11 真实模型：卡片标题出过「口吻检查：这条」）。
+      const head = title ? `《${title}》` : order ? `${mmdd(String(order.date))} 那条` : '这段话';
       const body = verdict === 'ok' ? `${head}的口吻对得上人设` : `${head}的口吻要调一调`;
       return {
         ok: true, card: { type: 'tone', title: `口吻检查：${head}`, body, items: [...notes, ...lines(a.lines, 3, 80).map((l) => `可以改成：${l}`)], suggestion: true },
@@ -525,7 +526,7 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
       const def = (PERSONA_KEYS as readonly string[]).includes(key) ? bizItemDef(key) : null;
       if (!def || !value) return { ok: false, problems: [`key 要是 ${PERSONA_KEYS.join(' / ')} 之一，value 写新的说法（200 字内）`], fixable: true };
       return {
-        ok: true, card: { type: 'persona', title: `${def.label}：${value.slice(0, 20)}`, body: value, items: lines([a.why], 1, 120), suggestion: false },
+        ok: true, card: { type: 'persona', title: `改「${def.label}」`, body: value, items: lines([a.why], 1, 120), suggestion: false },
         hash: null, orderId: null, apply: { kind: 'persona', key, value }, summary: `把企业资料里的「${def.label}」改成：${value}`,
         text: `「${def.label}」记成：${value}。`,
       };
@@ -572,7 +573,7 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
   }
 }
 
-export interface WriteInput { grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Args; consult?: boolean }
+export interface WriteInput { grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Args }
 
 type Done = { ok: boolean; problems?: string[]; [k: string]: unknown };
 
@@ -629,7 +630,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
         judgments: v.judgments ?? [], adjustments: (v.adjustments ?? []).map((x) => ({ id: x.id, title: x.title, desc: x.desc })),
       };
       const result: Done = { ok: true, week: v.week, metCount: v.metCount, targetCount: v.targets.length, adjustments: c.adjustments };
-      await board.appendAdvisorMessage(card(c, `第 ${v.week} 周复盘出来了：${v.targets.length} 项指标达标 ${v.metCount} 项。`, result));
+      await board.appendAdvisorMessage(card(c, `第 ${v.week} 周复盘出来了：${v.targets.length} 项指标，达标 ${v.metCount} 项。`, result));
       return result;
     }
     case 'adjust': {
@@ -680,7 +681,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
 /**
  * 执行写工具。同一流程的同一次调用只做一次（结果卡的去重键 effect:<流程>:<调用>，重试直接拿上次的结果）。
  * 递过奏折的：只有批准了才做，而且递折时的指纹变了（计划在批之前变了）就不做、在消息流里说明原因。
- * 没递奏折的：现在的权限必须是「直接做」。consult=true（别的参谋请他看一眼）时只做「直接做」的出卡工具，要批的只给意见。
+ * 没递奏折的：现在的权限必须是「直接做」。
  */
 export async function runWriteTool(input: WriteInput): Promise<unknown> {
   const effectKey = `effect:${input.workflowId}:${input.callId}`;
@@ -694,7 +695,6 @@ export async function runWriteTool(input: WriteInput): Promise<unknown> {
   const memorial = await board.findAdvisorMemorial(input.workflowId, input.callId);
   if (memorial && memorial.status !== 'approved') return { ok: false, problems: ['老板没有批准这件事，没做。不要再次提交'] };
   if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool, args: input.args })) === 'confirm') {
-    if (input.consult) return { ok: false, problems: ['这一项要老板批，帮忙看的时候不做，只用文字给意见'] };
     return { ok: false, problems: ['这件事要先问老板；权限刚改成了先问你，请重新调用一次，系统会递奏折'] };
   }
   const p = await prepareWrite(input.grantId, input.tool, input.args);
@@ -712,6 +712,13 @@ export async function runWriteTool(input: WriteInput): Promise<unknown> {
 
 // —— 奏折 ——
 
+/** 键排好序的 JSON：比较两次调用的参数是不是一样。 */
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+
 export type FileResult = { ok: true; memorialId: string; waitMs: number } | { ok: false; problems: string[] };
 
 /** 需要老板批的写工具被调用：先核参数（不合格的不打扰老板，交回模型改），再递一本奏折（同一次调用只递一本），任务标「等批准」。 */
@@ -721,8 +728,21 @@ export async function fileMemorial(input: WriteInput): Promise<FileResult> {
   const advisor = TOOL_RULES[input.tool].advisor;
   let m = hit;
   if (!m) {
+    // 同一件事里同一个工具、同样的参数已经递过：不再递第二本（2026-12-11 真实模型：青衍批过的换方向又原样调了一次）。
+    const same = (await prisma.advisorMemorial.findMany({ where: { workflowId: input.workflowId, tool: input.tool }, orderBy: { createdAt: 'asc' } }))
+      .find((x) => stableJson((x.argsJson as { input?: unknown } | null)?.input) === stableJson(input.args));
+    if (same) {
+      if (same.status !== 'pending') return { ok: false, problems: [`同样的内容这件事里已经递过（${same.status === 'approved' ? '老板批了，已经做了' : '老板没批'}），不要再提交，直接收尾说明`] };
+      m = same;
+    }
+  }
+  if (!m) {
     const p = await prepareWrite(input.grantId, input.tool, input.args);
     if (!p.ok) return { ok: false, problems: p.problems };
+    // 同一件事里同一条内容、同一个工具已经批过：换个说法也不再递（2026-12-11 真实模型：青衍批过 12-20 换方向，又换了几个字递一本）。老板没批的可以改了再递。
+    if (p.orderId && (await prisma.advisorMemorial.findFirst({ where: { workflowId: input.workflowId, tool: input.tool, orderId: p.orderId, status: 'approved' } }))) {
+      return { ok: false, problems: ['这条内容这件事里已经按你递的改过了（老板批了），不要再递，直接收尾说明'] };
+    }
     m = (await board.fileAdvisorMemorial({
       grantId: input.grantId, taskId: input.taskId, workflowId: input.workflowId, callId: input.callId, advisor, tool: input.tool,
       orderId: p.orderId, args: { card: p.card, input: input.args }, summary: p.summary, itemHash: p.hash, hours: limits.approvalHours,

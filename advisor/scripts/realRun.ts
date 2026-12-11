@@ -191,9 +191,11 @@ async function runB(i: number): Promise<BRun> {
   const reply = await until(() => prisma.advisorMessage.findFirst({ where: { grantId, dedupeKey: `reply:${seq}` } }), 5 * 60_000);
   const seconds = (Date.now() - t0.getTime()) / 1000;
   const handedOff = !!(await prisma.advisorMessage.findFirst({ where: { grantId, dedupeKey: `handoff:${seq}` } }));
-  console.log(`  问：${text}\n  ${handedOff ? '移交给易谋' : '诸葛自己回'}（${reply?.from ?? '-'}）：${(reply?.text ?? '').slice(0, 200)}`);
-  const ok = !!reply && reply.kind === 'text' && handedOff && reply.from === 'bian';
-  return { run: i, ok, handedOff, seconds, reply: reply?.text ?? '', usage: await usage(token, t0), note: !reply ? '5 分钟内没回' : reply.kind !== 'text' ? `回的是 ${reply.kind}` : handedOff ? '' : '没移交' };
+  // 五位都接上以后，诸葛可以移交给管那一摊的人（不一定是易谋），也可以派一件事出去；两种都算接住了。
+  const assigned = await prisma.advisorTask.findFirst({ where: { grantId, source: 'chat' } });
+  console.log(`  问：${text}\n  ${handedOff ? `移交给 ${reply?.from}` : assigned ? `诸葛派给 ${assigned.advisor}：${assigned.title}` : '诸葛自己回'}（${reply?.from ?? '-'}）：${(reply?.text ?? '').slice(0, 200)}`);
+  const ok = !!reply && reply.kind === 'text' && ((handedOff && reply.from !== 'jun') || (!!assigned && assigned.advisor !== 'jun'));
+  return { run: i, ok, handedOff, seconds, reply: reply?.text ?? '', usage: await usage(token, t0), note: !reply ? '5 分钟内没回' : reply.kind !== 'text' ? `回的是 ${reply.kind}` : ok ? '' : '没移交也没派事' };
 }
 
 const env = await TestWorkflowEnvironment.createLocal();
@@ -257,7 +259,7 @@ const cardText = (c: Record<string, unknown> | undefined) => !c ? null : {
 };
 
 const D_CASES = {
-  ip: { name: '鸣璋', card: 'tone', q: '我平时说话挺直的，视频里要不要装得温柔一点？', task: '帮我看看这句口播像不像我说话：「姐妹们！今天给大家带来超级无敌好看的美甲款式，赶紧冲！」' },
+  ip: { name: '鸣璋', card: 'tone', q: '我平时说话挺直的，视频里要不要装得温柔一点？', task: '你接一下：把计划里接下来要我出镜的那几条，按我平时说话的样子整体过一遍口吻，出一份检查结果' },
   grow: { name: '青衍', card: 'campaign', q: '老客户回头率不高，你觉得先从哪下手？', task: '帮我出一个下个月就能做的老带新活动' },
   copy: { name: '墨言', card: 'reply', q: '评论区有人说我家贵，一般怎么回比较好？', task: '帮我回这两条评论：「店在哪里？」「做一次能保持多久？」' },
 } as const;
