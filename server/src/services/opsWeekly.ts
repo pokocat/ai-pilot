@@ -11,7 +11,7 @@ import type {
 import { prisma } from '../db.js';
 import { businessFormLabel } from '../data/businessProfile.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
 import { OPS_CONTENT_KEYS, OPS_MODEL_DAILY_LIMIT, OPS_PLATFORMS, opsContentLabel, opsFunnelLabels, opsMetricBase, opsMetricLabel } from '../data/opsPlan.js';
 import { accountByGrant, accountTotal, appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
@@ -351,7 +351,7 @@ export async function generateWeekReview(user: Actor, grantId: string, rawWeek: 
   rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o))
     .forEach((o) => { const t = (o.contentType ?? 'persona') as OpsContentType; nextTypes.set(t, (nextTypes.get(t) ?? 0) + 1); });
   const rules = rulesFor(snapshotOf(row).rules ?? [], [...new Set([...view.posts.map((p) => p.contentType), ...nextTypes.keys()])]);
-  const out = await weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, leadsFromPosts, form }) });
+  const out = await retryThrownOnce(() => weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, leadsFromPosts, form }) }));
   if (!out.live) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');

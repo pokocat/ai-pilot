@@ -11,7 +11,7 @@ import type {
 import { prisma } from '../db.js';
 import { env } from '../env.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
 import {
   OPS_PLATFORMS, OPS_PLATFORM_LABELS, OPS_POST_FIELD_BY_PLAN_METRIC, OPS_POST_FIELDS_ALWAYS, OPS_POST_METRICS,
   OPS_RECOGNIZE_DAILY_LIMIT, opsFunnelLabels, type OpsPlatformKey,
@@ -265,11 +265,11 @@ export async function recognizeScreenshot(user: Actor, grantId: string, args: { 
   await reserveRecognize(row.id);
   const form = await userForm(user);
   const labels = opsFunnelLabels(form);
-  const out = await recognizeModel({
+  const out = await retryThrownOnce(() => recognizeModel({
     system: loadOpsPrompt('ops-plan-metrics-recognize.md'),
     user: `这是用户上传的短视频平台后台数据截图。第一步线索在这个用户这里叫「${labels[0]}」。请按要求读出数字。`,
     image: { mediaType: image.mime, base64: image.buf.toString('base64') },
-  });
+  }));
   if (!out.live) throw new OpsPlanError('识别暂时不可用，请直接填写', 503, 'AI_UNAVAILABLE');
   const fields = out.data ? cleanRecognized(out.data) : null;
   const readCount = fields ? fields.filter((f) => f.value != null).length : 0;

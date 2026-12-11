@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { OpsContentType, OpsPlanTopicsResult } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
 import { CHAT_TIMEOUT_MS } from '../llm/providerTimeouts.js';
 import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_METRIC_LABELS, OPS_OPEN_STATUSES, opsContentLabel, opsFormatText } from '../data/opsPlan.js';
 import { profileSnapshot } from './businessProfile.js';
@@ -215,14 +215,15 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
   const usedTitles = rows.filter((o) => !targetIds.has(o.id) && o.opsTopicJson)
     .map((o) => (o.opsTopicJson as unknown as StoredTopic).title).slice(-60);
 
-  const out = await topicsModel({
+  const args = {
     system: loadOpsPrompt('ops-plan-topics.md'),
     user: buildPrompt({
       grant: row, ev, missing, stageName: stages[stageIdx]?.name ?? '', stageMetrics: stages[stageIdx]?.metrics ?? [],
       rules: rulesFor(snapshot.rules ?? [], types), targets, lastWeek, usedTitles, directions: opts.directions ?? [],
       bossSaid: await bossSaid(user, row.id),
     }),
-  });
+  };
+  const out = await retryThrownOnce(() => topicsModel(args));
   if (!out.live) throw new OpsPlanError('出选题的服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new OpsPlanError('出选题的服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');

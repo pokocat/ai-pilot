@@ -186,8 +186,20 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
   const pendingTotal = [...pending.values()].reduce((a, b) => a + b, 0);
 
   const todayStart = new Date(`${today}T00:00:00+08:00`);
-  const chain: OpsTeamView['chain'] = replies.filter((r) => r.at >= todayStart).reverse()
-    .map((r) => ({ advisor: r.c.ops!.advisor, at: r.at.toISOString(), text: firstLine(r.c.ops!.action?.result ?? r.c.text ?? '') }));
+  const todayIso = todayStart.toISOString();
+  const chain: OpsTeamView['chain'] = [];
+  for (const r of replies) {
+    const o = r.c.ops!;
+    // 参谋这一步写他说的话；动作做成了才写结果（没做成的原因不算参谋说的）。
+    if (r.at >= todayStart) chain.push({ advisor: o.advisor, at: r.at.toISOString(), text: firstLine((o.action?.state === 'done' ? o.action.result : null) ?? r.c.text ?? '') });
+    // 你今天处理过的事（确认并做成了、或暂不处理），按你点的时间排进链里：「你 · 10:20 同意易谋的建议」。
+    const a = o.action;
+    if (a?.mode === 'confirm' && a.decidedAt && a.decidedAt >= todayIso && (a.state === 'done' || a.state === 'rejected')) {
+      const who = OPS_ADVISORS[o.advisor]?.name ?? '参谋';
+      chain.push({ advisor: null, at: a.decidedAt, text: a.state === 'done' ? `同意${who}的建议` : `暂不处理${who}的建议`, done: true });
+    }
+  }
+  chain.sort((x, y) => x.at.localeCompare(y.at));
   if (pendingTotal) chain.push({ advisor: null, at: now().toISOString(), text: `待你处理：${pendingTotal} 项` });
 
   return {

@@ -21,7 +21,7 @@ import type {
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
 import { BIZ_ITEMS, BIZ_MISSING_ORDER, BUSINESS_FORMS, bizItemDef } from '../data/businessProfile.js';
 import { GENERIC_INDUSTRY, INDUSTRY_PACKS } from '../data/industryPacks.js';
 import { BizProfileError, confirmedForms, confirmedIndustryKey, profileSnapshot, type ProfileSnapshot } from './businessProfile.js';
@@ -244,7 +244,7 @@ export async function runDiagnosis(user: Actor, rawPlans: unknown): Promise<BizD
   const ev = await gatherEvidence(user, snap);
   const missing = missingOf(snap);
   const system = loadPrompt();
-  const out = await diagModel({ system, user: userPrompt(ev, missing, candidates) });
+  const out = await retryThrownOnce(() => diagModel({ system, user: userPrompt(ev, missing, candidates) }));
   if (!out.live) throw new BizProfileError('诊断服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new BizProfileError('诊断服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');

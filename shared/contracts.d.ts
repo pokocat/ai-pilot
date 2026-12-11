@@ -4653,6 +4653,8 @@ export interface OpsChatAction {
   /** auto = 按权限直接做；confirm = 等你点。 */
   mode: 'auto' | 'confirm';
   result: string | null;
+  /** 你点确认或「暂不处理」的时间；直接做的动作、还没处理的没有。没做成（failed）的可以再确认一次重试。 */
+  decidedAt?: string | null;
 }
 export interface OpsReplyMeta {
   advisor: OpsAdvisorKey;
@@ -4750,7 +4752,11 @@ export interface OpsTeamView {
     cadence: OpsAdvisorCadence;
   }[];
   /** 今天的协作；最后一项 advisor=null 表示「待你处理」。 */
-  chain: { advisor: OpsAdvisorKey | null; at: string; text: string }[];
+  /**
+   * 今天的协作，按时间排。advisor=null 是你：done=true 是你今天处理过的事（「你 · 10:20 同意易谋的建议」）；
+   * 最后一项 advisor=null 且没有 done 表示「待你处理」。
+   */
+  chain: { advisor: OpsAdvisorKey | null; at: string; text: string; done?: boolean }[];
   upcoming: { key: string; at: string; advisor: OpsAdvisorKey; text: string; paused: boolean }[];
   specialists: OpsSpecialistCard[];
   dataAdvisors: { key: string; name: string; role: string; duty: string; needs: string }[];

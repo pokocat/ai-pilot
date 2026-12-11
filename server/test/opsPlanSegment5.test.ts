@@ -472,6 +472,62 @@ describe('动作：按权限直接做 / 先问你', () => {
     assert.equal(view.advisors.find((a: any) => a.key === 'bian').pending, 1);
   });
 
+  test('没做成的建议能再点重试或暂不处理；调模型第一下抛错自动再试一次；你处理过的事按时间进「今天的协作」（2026-12-10）', async () => {
+    const ctx = await setup();
+    assert.equal((await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/topics`, { token: ctx.token, body: { week: 2 } })).status, 200);
+    const t = (await rowsOf(ctx.g.grantId)).find((o) => o.opsTopicJson && o.date > dateKey())!;
+    const act = (id: string, decision: 'accept' | 'reject') =>
+      api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/chat/actions/${id}`, { token: ctx.token, body: { decision } });
+    const ask = async (direction: string) =>
+      (await reply(ctx, 'bian', `<ops>{"action":{"type":"retopic","params":{"taskId":"${t.id}","direction":"${direction}"}}}</ops>`)).m.id;
+    const invalid: TopicsModel = async () => ({ live: true, attempts: 2, data: null });
+
+    // 没做成：记下原因和你点的时间；再点一次就是重试，做成后再点 409。
+    __setOpsTopicsModelForTest(invalid);
+    const m1 = await ask('讲老客回头');
+    const failed = await act(m1, 'accept');
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.equal(failed.body.action.state, 'failed');
+    assert.ok(failed.body.action.result);
+    assert.ok(failed.body.action.decidedAt);
+    __setOpsTopicsModelForTest(topics('重试'));
+    const ok = await act(m1, 'accept');
+    assert.equal(ok.body.action.state, 'done');
+    assert.match(ok.body.action.result, /《重试\d+》/);
+    assert.equal((await act(m1, 'accept')).status, 409);
+
+    // 没做成的也能暂不处理，原因清掉。
+    __setOpsTopicsModelForTest(invalid);
+    const m2 = await ask('讲手艺');
+    assert.equal((await act(m2, 'accept')).body.action.state, 'failed');
+    const no = await act(m2, 'reject');
+    assert.equal(no.body.action.state, 'rejected');
+    assert.equal(no.body.action.result, null);
+
+    // 第一下抛错（网络、超时）：自动再试一次，用户看不到失败；两次都抛错才算没做成。
+    // 出选题每天有次数上限，上面已经用了 5 次，清零免得撞上。
+    await prisma.opsPlanGrant.update({ where: { id: ctx.g.grantId }, data: { topicGenCount: 0 } });
+    let calls = 0;
+    __setOpsTopicsModelForTest(async (args) => (++calls === 1 ? { live: true, attempts: 1, data: null } : topics('再试')(args)));
+    const m3 = await ask('讲环境');
+    assert.equal((await act(m3, 'accept')).body.action.state, 'done');
+    assert.equal(calls, 2);
+    calls = 0;
+    __setOpsTopicsModelForTest(async () => { calls++; return { live: true, attempts: 1, data: null }; });
+    const m4 = await ask('讲价格');
+    const down = await act(m4, 'accept');
+    assert.equal(down.body.action.state, 'failed');
+    assert.equal(calls, 2);
+
+    // 今天的协作：你处理过的三件按时间排进去（没做成的不算）；没做成的不算待你处理，所以链上没有「待你处理」这一步。
+    const team = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/team`, { token: ctx.token })).body;
+    const you = team.chain.filter((c: any) => c.advisor === null);
+    assert.deepEqual(you.map((c: any) => c.done), [true, true, true]);
+    const ats = team.chain.map((c: any) => c.at);
+    assert.deepEqual(ats, [...ats].sort());
+    assert.equal(team.pending, 0);
+  });
+
   test('声量AI 改设置（SETTINGS）：只收更大的版本号；同版重发算 applied；改到的权限盖掉军师页的改动；撤销后 revoked', async () => {
     const ctx = await setup({ produce_scripts: 'auto', adjust_plan: 'confirm' });
     const row = () => prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: ctx.g.grantId } });
