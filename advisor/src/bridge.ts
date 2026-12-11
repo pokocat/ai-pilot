@@ -19,4 +19,5 @@ export { gatherEvidence, missingOf } from '../../server/src/services/opsDiagnosi
 export { addDays, weekOf } from '../../server/src/services/opsSchedule.js';
 export { resolveRoute } from '../../server/src/services/aiRoutes.js';
 export { recordTokenUsage } from '../../server/src/services/usage.js';
+export { advisorAttachmentMaterial } from '../../server/src/services/advisorAttachments.js';
 export * from '../../server/src/data/advisorRuntime.js';

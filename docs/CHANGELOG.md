@@ -6,6 +6,16 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时第二步 A：给页面用的接口——附件、往前翻、未读、有用 / 没用、快捷问题、结果卡种类 · 影响面：新表 `advisor_reader` / `advisor_feedback`（注销和重置都清）；`shared/contracts.d.ts` 参谋运行时一段；新接口 `POST …/advisor/read`、`PUT …/advisor/messages/:seq/feedback`、`GET …/advisor/quick-asks`；`GET …/advisor/messages` 多 `before` / `limit`
+
+- 附件：老板发消息可以带 `refs`（同老对话：图片、知识、报告、项目、记忆；最多 9 个，图片只认自己的，不存在回 422 `REFERENCE_NOT_FOUND` + `missing`）和 `texts`（长文字附件，最多 3 份、每份 30000 字；正文仍限 2000 字，长的粘贴由页面转成文字附件）。参谋回话前先读材料：图片走老对话的看图规则（`chatImage` + `gateway.observeImageBatch`，结果存在那条消息上，重试不重读），文字附件每份给前 8000 字、合计 16000 字，截了就在材料里写明给了多少、还有多少没看到。读消息流原样带回 `refs` / `texts`。
+- 往前翻：`before=<seq>` 拿更早的一页，`hasMore` 说还有没有；不带参数拿最新一页。
+- 未读：每份开通一个「老板读到第几条」，`POST …/advisor/read` 只往前走；读消息流带 `unread`（条数 + 最新一条参谋消息是谁、前 40 字），老板自己的消息不算。
+- 有用 / 没用：`PUT …/advisor/messages/:seq/feedback`，`value` 为 `up` / `down` / `null`（取消），只能标参谋的消息；读消息流带回 `feedback`。
+- 快捷问题：`GET …/advisor/quick-asks`，用老参谋团的 `quickAsks` 按当前计划拼，按参谋分组。
+- 结果卡加 `type`（script / topics / review / plan_change / copy / reply / campaign / persona / tone / note），老的脚本卡读出来补 `type:'script'`；奏折视图多 `seconds`（附议，这一步恒为空数组，只占位）。
+- 守卫：`advisor/test/advisor.test.ts`「附件」「往前翻、未读、有用 / 没用」「快捷问题」；`server/test/accountDeletion.test.ts` 覆盖新表。
+
 ### 2026-12-11 · 参谋运行时第一步按评审改：写入与结果卡同一事务、等批按小段读库、@ 五位参谋、谁在干什么、易谋自己接活、对话收费开关 · 影响面：新表 `advisor_presence`；`GET …/advisor/messages` 多 `activity`、消息多 `to`；消息 kind 去掉 `decision` / `status`；`to` 收五位核心参谋；worker 连接池与并发
 
 - 缺陷：写进计划和结果卡原来分两步，中间进程没了，重试会把写成的说成「没执行」（写脚本看到已有选题、换题指纹对不上）。改成同一个事务；重试看到结果卡直接返回并再排一次登记。守卫「写进计划之后、活动返回之前出错重试」。

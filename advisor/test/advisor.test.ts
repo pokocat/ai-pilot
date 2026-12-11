@@ -19,6 +19,8 @@ import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailySt
 import { __setAdvisorModelForTest } from '../src/model.js';
 import { __failAfterWriteForTest, tidy } from '../src/activities.js';
 import { getQuotaState } from '../../server/src/services/tokenQuota.js';
+import { ingestChatImage } from '../../server/src/services/chatImage.js';
+import { __setAdvisorImageObserverForTest, advisorAttachmentMaterial } from '../../server/src/services/advisorAttachments.js';
 
 const QUEUE = 'advisor-test';
 let env: TestWorkflowEnvironment;
@@ -141,8 +143,9 @@ async function until<T>(fn: () => Promise<T | null | undefined | false>, what: s
 }
 const messages = (grantId: string) => prisma.advisorMessage.findMany({ where: { grantId }, orderBy: { seq: 'asc' } });
 const stream = async (token: string, grantId: string) => (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token })).body;
-const send = (token: string, grantId: string, text: string, crid: string, to?: string) =>
-  api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token, body: { text, clientRequestId: crid, ...(to ? { to } : {}) } });
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+const send = (token: string, grantId: string, text: string, crid: string, to?: string, extra: Record<string, unknown> = {}) =>
+  api('POST', `/api/ops-plan/grants/${grantId}/advisor/messages`, { token, body: { text, clientRequestId: crid, ...(to ? { to } : {}), ...extra } });
 const decide = (token: string, grantId: string, id: string, body: unknown) =>
   api('POST', `/api/ops-plan/grants/${grantId}/advisor/memorials/${id}/decision`, { token, body });
 const pendingMemorial = (grantId: string) => until(() => prisma.advisorMemorial.findFirst({ where: { grantId, status: 'pending' } }), '奏折');
@@ -195,6 +198,7 @@ beforeEach(async () => {
   calls.length = 0;
   slowWriteMs = 0;
   __failAfterWriteForTest(0);
+  __setAdvisorImageObserverForTest(null);
   brain = bianBrain;
 });
 
@@ -276,6 +280,9 @@ describe('参谋运行时', () => {
     const view = await stream(token, grantId);
     const mem = view.messages.find((x: { kind: string }) => x.kind === 'memorial');
     assert.equal(mem.memorial.status, 'approved', '奏折在原处带出最新状态');
+    assert.equal(mem.memorial.card.type, 'script', '结果卡带种类');
+    assert.deepEqual(mem.memorial.seconds, [], '附议这一步不做，留空');
+    assert.equal(view.messages.find((x: { kind: string }) => x.kind === 'card').card.type, 'script');
     assert.ok(mem.memorial.decidedAt);
     assert.equal(view.messages.find((x: { kind: string }) => x.kind === 'dispatch').to, 'bian');
     assert.deepEqual(view.activity, []);
@@ -585,6 +592,109 @@ describe('参谋运行时', () => {
       await setFeatureFlagPayload('ops-plan', {});
       __clearFeatureCache();
     }
+  });
+
+  test('附件：图片由看图模型读一遍（重试不重读）、文字附件超长截断写明、读消息流原样带回；别人的图 422', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const seen: string[] = [];
+    brain = (req, who) => { seen.push(all(req)); return say(who === 'jun' ? '图里的价目表我看了，套餐价偏低。' : '好'); };
+    let looks = 0;
+    __setAdvisorImageObserverForTest(async (args) => {
+      looks += 1;
+      return { result: args.images.map((i) => `[图${i.index}] 一张蓝底的价目表，写着单色 99 元`).join('\n'), usage: { inputTokens: 300, outputTokens: 40, cachedInput: 0, billableTokens: 340 }, provider: 'mock', model: 'fake-vision', providerInvoked: true };
+    });
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: token }, select: { tenantId: true } });
+    const img = await ingestChatImage({ tenantId: user.tenantId, userId: token, mime: 'image/png', buf: PNG, fileName: '价目表.png' });
+    const other = await openGrant();
+    const otherUser = await prisma.user.findUniqueOrThrow({ where: { id: other.token }, select: { tenantId: true } });
+    const stranger = await ingestChatImage({ tenantId: otherUser.tenantId, userId: other.token, mime: 'image/png', buf: PNG, fileName: '别人的.png' });
+
+    const bad = await send(token, grantId, '看看这张', 'crid-att-0', undefined, { refs: [{ kind: 'image', id: stranger.id, label: '别人的' }] });
+    assert.equal(bad.status, 422);
+    assert.equal(bad.body.code, 'REFERENCE_NOT_FOUND');
+    assert.deepEqual(bad.body.missing, [stranger.id]);
+    assert.equal((await send(token, grantId, '长文', 'crid-att-1', undefined, { texts: [1, 2, 3, 4].map(() => ({ text: 'x' })) })).status, 400, '文字附件最多 3 份');
+    assert.equal((await send(token, grantId, 'x'.repeat(2001), 'crid-att-2')).status, 400, '正文最多 2000 字');
+
+    const long1 = '甲'.repeat(9000);
+    const long2 = '乙'.repeat(9000);
+    const r = await send(token, grantId, '这是我的价目表和顾客评价，帮我看看', 'crid-att-3', undefined, {
+      refs: [{ kind: 'image', id: img.id, label: '价目表' }], texts: [{ name: '顾客评价', text: long1 }, { text: long2 }],
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(r.body.message.refs, [{ kind: 'image', id: img.id, label: '价目表' }]);
+    assert.deepEqual(r.body.message.texts.map((t: { name: string; chars: number }) => [t.name, t.chars]), [['顾客评价', 9000], ['文字附件 2', 9000]]);
+    await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${r.body.message.seq}`), '回复');
+    const prompt = seen[0];
+    assert.match(prompt, /单色 99 元/, '看图结果进了给参谋的材料');
+    assert.match(prompt, /你没有看到原图/);
+    assert.match(prompt, /只给了你前 8000 字，后面 1000 字没有给你看/);
+    assert.ok(!prompt.includes('甲'.repeat(8001)), '每份最多给 8000 字');
+    assert.equal(looks, 1);
+    await advisorAttachmentMaterial(grantId, r.body.message.seq);
+    assert.equal(looks, 1, '读过的图存在消息上，重试不再调看图模型');
+    const back = (await stream(token, grantId)).messages.find((m: { seq: number }) => m.seq === r.body.message.seq);
+    assert.equal(back.texts[0].text, long1, '读消息流带回原文');
+    assert.equal(back.refs[0].id, img.id);
+  });
+
+  test('往前翻、未读、有用 / 没用', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const LONG = '这周先把三条干货发出去，团购等第二周再挂，价格我们按你说的单色 99 元来定，别急着降价，先看数据';
+    brain = (_req, who) => say(who === 'jun' ? LONG : '好');
+    for (let i = 1; i <= 3; i++) {
+      const r = await send(token, grantId, `第 ${i} 问`, `crid-page-${i}`);
+      await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${r.body.message.seq}`), `第 ${i} 个回复`);
+    }
+    const page = async (q: string) => (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages${q}`, { token }));
+    let v = (await page('?limit=2')).body;
+    assert.deepEqual([v.messages.map((m: { seq: number }) => m.seq), v.hasMore, v.lastSeq], [[5, 6], true, 6], '都不带 = 最新一页');
+    v = (await page('?before=5&limit=2')).body;
+    assert.deepEqual([v.messages.map((m: { seq: number }) => m.seq), v.hasMore], [[3, 4], true]);
+    v = (await page('?before=3&limit=2')).body;
+    assert.deepEqual([v.messages.map((m: { seq: number }) => m.seq), v.hasMore], [[1, 2], false]);
+    v = (await page('?after=4')).body;
+    assert.deepEqual(v.messages.map((m: { seq: number }) => m.seq), [5, 6]);
+    assert.equal((await page('?after=1&before=3')).status, 400);
+
+    assert.equal(v.unread.count, 3, '三条参谋回复未读，老板自己发的不算');
+    assert.equal(v.unread.readSeq, 0);
+    assert.deepEqual([v.unread.latest.seq, v.unread.latest.advisor], [6, 'jun']);
+    assert.equal(v.unread.latest.text, [...LONG].slice(0, 40).join(''));
+    const read = (seq: number) => api('POST', `/api/ops-plan/grants/${grantId}/advisor/read`, { token, body: { seq } });
+    assert.equal((await read(4)).body.unread.count, 1);
+    assert.equal((await read(2)).body.unread.readSeq, 4, '只增不减');
+    assert.deepEqual([(await read(999)).body.unread.readSeq, (await read(999)).body.unread.count], [6, 0], '超过最大序号按最大记');
+    assert.equal((await api('POST', `/api/ops-plan/grants/${grantId}/advisor/read`, { token, body: { seq: -1 } })).status, 400);
+
+    const fb = (seq: number, value: unknown) => api('PUT', `/api/ops-plan/grants/${grantId}/advisor/messages/${seq}/feedback`, { token, body: { value } });
+    assert.deepEqual((await fb(2, 'up')).body, { seq: 2, feedback: 'up' });
+    const mark = async (seq: number) => (await page('')).body.messages.find((m: { seq: number }) => m.seq === seq).feedback;
+    assert.equal(await mark(2), 'up');
+    assert.equal(await mark(4), null);
+    assert.equal(await mark(1), null);
+    await fb(2, 'down');
+    assert.equal(await mark(2), 'down', '可以改');
+    await fb(2, null);
+    assert.equal(await mark(2), null, '可以取消');
+    assert.equal((await fb(1, 'up')).status, 400, '老板自己的话不能评价');
+    assert.equal((await fb(99, 'up')).status, 404);
+    assert.equal((await fb(2, 'meh')).status, 400);
+    const peer = await openGrant();
+    assert.equal((await api('PUT', `/api/ops-plan/grants/${grantId}/advisor/messages/2/feedback`, { token: peer.token, body: { value: 'up' } })).status, 404, '别人的开通碰不到');
+  });
+
+  test('快捷问题：按当前计划拼，五位都有，每位最多 2 条', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const r = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/quick-asks`, { token });
+    assert.equal(r.status, 200);
+    const by = new Map<string, number>();
+    for (const q of r.body.quickAsks as { advisor: string; text: string }[]) by.set(q.advisor, (by.get(q.advisor) ?? 0) + 1);
+    for (const k of ['ip', 'grow', 'copy']) assert.ok(by.get(k), `${k} 有快捷问题`);
+    assert.ok([...by.values()].every((n) => n <= 2));
   });
 
   test('名单外的开通走老路：新接口 409，老的参谋团对话照常', async () => {

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { ApplicationFailure } from '@temporalio/common';
 import type { AdvisorBrief, AdvisorScriptCard, AdvisorTaskStatus } from '../../shared/contracts';
 import {
-  ADVISOR_CONNECTED_KEYS, ORDER_SELECT, addDays, advisorGrantList, advisorLimits, advisorSettings, board,
+  ADVISOR_CONNECTED_KEYS, ADVISOR_PRESENCE_TTL_MS, ORDER_SELECT, addDays, advisorAttachmentMaterial, advisorGrantList, advisorLimits, advisorSettings, board,
   checkTopic, dateKey, gatherEvidence, grantTasks, isOpen, missingOf, now, permOf, prisma, profileSnapshot,
   queueRegistrationsQuietly, readOnboardingState, weekOf, writeTopics, type AdvisorLimits, type OrderRow, type StoredTopic,
 } from './bridge.js';
@@ -93,7 +93,15 @@ async function contextText(grantId: string, rows: Awaited<ReturnType<typeof boar
         const m = meta.memorialId ? ms.get(meta.memorialId) : undefined;
         return `${who}递了奏折：${m?.summary ?? r.text}（${m ? MEMORIAL_STATE[m.status] ?? m.status : '状态不明'}${m?.reason ? `，原因：${m.reason}` : ''}）`;
       }
-      default: return r.from === 'boss' && meta.to ? `老板（点名${NAME[meta.to] ?? meta.to}）：${r.text}` : `${who}：${r.text}`;
+      default: {
+        if (r.from !== 'boss') return `${who}：${r.text}`;
+        const refs = board.refsOf(r.metaJson);
+        const images = refs.filter((x) => x.kind === 'image').length;
+        const texts = board.textsOf(r.metaJson).length;
+        const extra = [meta.to ? `点名${NAME[meta.to] ?? meta.to}` : '', images ? `带了 ${images} 张图` : '', refs.length - images ? `引用了 ${refs.length - images} 份资料` : '', texts ? `带了 ${texts} 份文字附件` : '']
+          .filter(Boolean).join('，');
+        return `老板${extra ? `（${extra}）` : ''}：${r.text}`;
+      }
     }
   });
   const today = dateKey(now());
@@ -108,6 +116,19 @@ export async function postMessage(input: PostInput): Promise<{ seq: number; crea
   const meta = to ? { ...(rest.meta ?? {}), to } : rest.meta;
   const { row, created } = await board.appendAdvisorMessage({ ...rest, meta, text: text || '（没有内容）' });
   return { seq: row.seq, created };
+}
+
+/**
+ * 老板第 seq 条带的附件整理成给参谋看的材料（server 的 advisorAttachmentMaterial，规则同老对话）；没有附件返回 null。
+ * 有附件时先挂「正在看附件」。读图结果存在那条消息上，重试不再调看图模型。
+ */
+export async function attachmentMaterial(input: { grantId: string; seq: number; workflowId: string; advisor: string }): Promise<string | null> {
+  const msg = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.seq } } });
+  if (!msg || (!board.refsOf(msg.metaJson).length && !board.textsOf(msg.metaJson).length)) return null;
+  await board.setAdvisorPresence({
+    grantId: input.grantId, workflowId: input.workflowId, advisor: input.advisor as board.PresenceInput['advisor'], text: '正在看附件', ttlMs: ADVISOR_PRESENCE_TTL_MS,
+  });
+  return (await advisorAttachmentMaterial(input.grantId, input.seq)).text;
 }
 
 /** 这条流程干完了 / 停下来等批了 / 失败了：清掉「谁在干什么」。 */
@@ -307,7 +328,7 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Record<string, 
   };
   const contentLabel = (await grantTasks(await grantRow(grantId))).tasks.find((x) => x.id === order.id)?.contentLabel ?? '';
   const card: AdvisorScriptCard = {
-    action: tool === 'write_script' ? 'write' : 'swap', orderId: order.id, date: order.date, contentLabel,
+    type: 'script', action: tool === 'write_script' ? 'write' : 'swap', orderId: order.id, date: order.date, contentLabel,
     title: topic.title, why: topic.why, points: topic.points, topics: topic.topics ?? [], shots: topic.script!.shots, replaced: old?.title ?? null,
   };
   const summary = tool === 'write_script'

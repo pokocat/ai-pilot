@@ -23,6 +23,8 @@ export const inboxSignal = defineSignal<[AdvisorInboxItem]>(ADVISOR_SIGNALS.inbo
 export const decideSignal = defineSignal<[AdvisorDecideSignal]>(ADVISOR_SIGNALS.decide);
 
 const A = proxyActivities<typeof acts>({ startToCloseTimeout: '60s', retry: { maximumAttempts: 5, initialInterval: '1s' } });
+/** 看附件要调看图模型，最多 9 张分几批，给长一点。 */
+const L = proxyActivities<typeof acts>({ startToCloseTimeout: '300s', retry: { maximumAttempts: 3, initialInterval: '5s' } });
 
 // 定时起的流程拿不到客户端插件带的模型参数：超时和重试在这里给默认值。
 const runner = () => new TemporalOpenAIRunner({ defaultModelParams: { startToCloseTimeout: '240s', retry: { maximumAttempts: 3 } } });
@@ -191,8 +193,9 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     // @ 了易谋：直接由易谋接，不经诸葛。@ 了还没接上的：诸葛接话，照实说他还没接上。
     const start = t.to === 'bian' ? bianChat : jun;
     const note = !t.to || t.to === 'jun' ? '' : t.connected ? `，点名问${t.toName}` : `，点名找${t.toName}（${t.toName}这一步还没接上，由你照实告诉老板，能答的你先答）`;
-    const text = `${t.context}\n\n【老板刚发的${note}】\n${t.text}`;
     try {
+      const material = await L.attachmentMaterial({ grantId, seq, workflowId, advisor: start.name });
+      const text = `${t.context}\n\n【老板刚发的${note}】\n${t.text}${material ? `\n\n${material}` : ''}`;
       const res = await withBudget(limits, () => runner().run(start, text, { maxTurns: limits.maxTurns }));
       const last = res.lastAgent?.name === 'bian' ? 'bian' : 'jun';
       if (start === jun && last === 'bian') {

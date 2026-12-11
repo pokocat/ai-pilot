@@ -1241,8 +1241,8 @@ model AdvisorMessage {
   grantId   String
   seq       Int
   dedupeKey String
-  from      String // boss | jun | bian | system
-  kind      String // text | dispatch | handoff | card | memorial | decision | status | error
+  from      String // boss | jun | bian | ip | grow | copy | system
+  kind      String // text | dispatch | handoff | card | memorial | error（第一步存过 decision / status，已不再写）
   text      String
   taskId    String? // 属于哪件事（AdvisorTask.id）
   metaJson  Json?
@@ -1319,6 +1319,27 @@ model AdvisorPresence {
 
   @@index([grantId])
   @@map("advisor_presence")
+}
+
+/// 参谋运行时：老板读到第几条（只增不减），未读 = 之后参谋和系统发的条数。一份开通一行。
+model AdvisorReader {
+  grantId   String   @id
+  readSeq   Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@map("advisor_reader")
+}
+
+/// 参谋运行时：老板（开通的主人，一份开通只有一位）对一条参谋消息标的有用 / 没用（取消就删掉这一行）。
+model AdvisorFeedback {
+  id        String   @id @default(cuid())
+  grantId   String
+  seq       Int
+  value     String // up | down
+  updatedAt DateTime @updatedAt
+
+  @@unique([grantId, seq])
+  @@map("advisor_feedback")
 }
 
 /// 运营方案制作回执（声量AI → 军师，第三段，声量AI ops-plan-system-design.md §14.4）。防重 (source, receiptId)。

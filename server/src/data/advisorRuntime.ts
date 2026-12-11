@@ -20,6 +20,11 @@ export const ADVISOR_CORE_KEYS = ['jun', 'bian', 'ip', 'grow', 'copy'] as const;
 export const ADVISOR_CONNECTED_KEYS = ['jun', 'bian'] as const;
 /** 「谁在干什么」一次写下后的有效期：模型活动超时 240 秒再留点余量；每次调模型前续一次。 */
 export const ADVISOR_PRESENCE_TTL_MS = 5 * 60_000;
+/** 老板消息的长文字附件：每条最多 3 份、每份最多 30000 字（存原文）；给参谋看每份前 8000 字、合计 16000 字，超了在材料里写明截断。 */
+export const ADVISOR_TEXT_ATTACHMENTS_MAX = 3;
+export const ADVISOR_TEXT_ATTACHMENT_MAX = 30_000;
+export const ADVISOR_TEXT_READ_EACH = 8_000;
+export const ADVISOR_TEXT_READ_TOTAL = 16_000;
 export interface AdvisorDecideSignal { memorialId: string }
 
 /** 防失控与成本的默认值；运营可以在开关 payload 里改（advisorLimitsOf）。 */
