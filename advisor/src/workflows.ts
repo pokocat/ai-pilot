@@ -125,7 +125,7 @@ function readTools(grantId: string, who: AdvisorKey): FunctionTool[] {
  * 2026-12-11 联调：墨言收尾写「给诸葛的结论：……」「诸葛那边可以收了」，驳回、批准两条路都出现过。
  */
 const BOSS_TALK = '\n\n【说给老板听】你写出来的每句话都直接发给老板看：只说做了什么、结果怎样、老板接下来要做什么（没有就不说）。'
-  + '不写参谋之间的交接话，比如「给诸葛的结论」「诸葛那边可以收了」「交回给诸葛」，参谋们看得到同一条消息。';
+  + '不写参谋之间的交接话，比如「给诸葛的结论」「诸葛那边可以收了」「卡片已送到诸葛那里」，参谋们看得到同一条消息。';
 const ASK_NOTE = '权限是先问老板时系统会自动递奏折，你直接调用，不要自己先问。返回 ok=false 时按 problems 改了再调';
 const STRS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
 /** 每个写工具的说明和参数。属于哪位参谋、对应哪项权限、调哪个规则函数，见 activities.ts 的 TOOL_RULES。 */
@@ -202,11 +202,14 @@ const parseArgs = (v: unknown): Args => {
   try { return typeof v === 'string' && v ? JSON.parse(v) as Args : {}; } catch { return {}; }
 };
 
-function writeTools(grantId: string, taskId: string, who: AdvisorKey): FunctionTool[] {
+/** 一件事里「老板驳回并写了改法」的状态：重做过没有、按哪句改的（写工具判断要不要再问老板、递奏折时用）。 */
+interface Redo { done: boolean; reason: string | null }
+
+function writeTools(grantId: string, taskId: string, who: AdvisorKey, redo: Redo): FunctionTool[] {
   const workflowId = workflowInfo().workflowId;
-  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args });
-  // 需不需要先问老板，看这份开通现在的权限（每次调用前现读；墨言的回复按有没有说到价格分两项权限）。
-  const ask = (tool: acts.WriteTool) => async (args: Args) => (await A.permNow({ grantId, tool, args })) === 'confirm';
+  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args, revisedFor: redo.reason });
+  // 需不需要先问老板，看这份开通现在的权限（每次调用前现读；墨言的回复按有没有说到价格分两项权限，重做那一遍只看具体的数和优惠承诺）。
+  const ask = (tool: acts.WriteTool) => async (args: Args) => (await A.permNow({ grantId, tool, args, revised: !!redo.reason })) === 'confirm';
   return WRITES[who].map((t) => actTool(t, WRITE_SPECS[t].description, WRITE_SPECS[t].parameters, run(t), ask(t)));
 }
 
@@ -393,17 +396,16 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
       return { ok: true, advisor: to, answer: out || '没看出什么' };
     });
 
+  // 老板没批并写了原因：按原因重做一次（一件事最多一次，防止来回）；重做后再递的奏折带上老板的原因。
+  const redo: Redo = { done: false, reason: null };
   // 一件事只交一次：2026-12-11 真实模型里墨言一件事交了三张卡（两版回复 + 一张场景说明）、青衍批过的换方向又原样递了一本。
   const agent = new Agent({
-    name: who, model: who, tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask],
+    name: who, model: who, tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who, redo), ask],
     instructions: `${prompts[who]}\n\n【做事】这件事的交付物只交一次：一张卡或一本奏折，交了就收尾说明，不要同一件事交几版、也不要把批过的再递一遍；老板要改会再说。`
       + `例外只有一个：老板没批、并写了原因（就是改法），系统会告诉你照着改一次再交。${BOSS_TALK}`,
   });
   const r = runner();
   let status = 'done';
-  // 老板没批并写了原因：按原因重做一次（一件事最多一次，防止来回）；重做后再递的奏折带上老板的原因。
-  let redone = false;
-  let revisedFor: string | null = null;
   try {
     if (!setup.enabled) throw new Error('这份方案已经不在名单里');
     // 对话里开的事：老板那条消息带的附件（存下的看图结果、文字附件，截断规则同对话）拼在交接单后面，不重新看图。
@@ -416,7 +418,7 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
         const callId = (it.rawItem as { callId?: string }).callId ?? '';
         let args: Args = {};
         try { args = JSON.parse(it.arguments ?? '{}') as Args; } catch { /* 交给活动报参数不合格 */ }
-        const f = await A.fileMemorial({ grantId, taskId, workflowId, callId, tool: it.name as acts.WriteTool, args, revisedFor });
+        const f = await A.fileMemorial({ grantId, taskId, workflowId, callId, tool: it.name as acts.WriteTool, args, revisedFor: redo.reason });
         if (!f.ok) {
           result.state.reject(it, { message: `没有递奏折：${f.problems.join('；')}。按提示改好再调用；改不了就照实交回。` });
           continue;
@@ -431,15 +433,15 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
         if (o.status === 'approved') result.state.approve(it);
         else if (o.status === 'rejected') {
           const reason: string = (o.reason ?? '').trim();
-          if (reason && !redone) {
-            redone = true;
-            revisedFor = reason;
+          if (reason && !redo.done) {
+            redo.done = true;
+            redo.reason = reason;
             result.state.reject(it, {
               message: `老板没有批准，原因：${reason}。这就是老板给的改法，照着改一次再交：改完不再涉及要批的那件事（比如不再报价），就直接调用写工具出卡；`
                 + '还涉及，就照样调用（系统会再递一本，奏折上写明是按老板意见改的）。只能改这一次。看不出该怎么改，就不交了，收尾时跟老板说清楚卡在哪。',
             });
           } else {
-            result.state.reject(it, { message: `老板没有批准。${reason ? `原因：${reason}。` : ''}${redone ? '这是按老板意见改过一次之后的，' : ''}这条没有执行，不要再次提交，收尾时照实说。` });
+            result.state.reject(it, { message: `老板没有批准。${reason ? `原因：${reason}。` : ''}${redo.done ? '这是按老板意见改过一次之后的，' : ''}这条没有执行，不要再次提交，收尾时照实说。` });
           }
         }
         else result.state.reject(it, { message: '老板在有效期内没有批，奏折过期了，这条没有执行。不要再次提交，交回时照实说。' });

@@ -23,7 +23,7 @@ import { recordAuxUsage, type UsageMeta } from '../../server/src/services/usage.
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
 import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
 import { __setAdvisorModelForTest } from '../src/model.js';
-import { __failAfterWriteForTest, tidy } from '../src/activities.js';
+import { __failAfterWriteForTest, dropHandover, tidy } from '../src/activities.js';
 import { getQuotaState } from '../../server/src/services/tokenQuota.js';
 import { ingestChatImage } from '../../server/src/services/chatImage.js';
 import { __setAdvisorImageObserverForTest, advisorAttachmentMaterial } from '../../server/src/services/advisorAttachments.js';
@@ -347,10 +347,20 @@ describe('参谋运行时', () => {
     assert.equal(mem.memorial.reason, '这周先不发干货');
   });
 
+  test('收尾话去掉参谋之间的交接小句，其余原样', () => {
+    assert.equal(dropHandover('回复卡已交，请她私信说想法；卡片已送到诸葛那里。'), '回复卡已交，请她私信说想法。');
+    assert.equal(dropHandover('两条回复已出，一长一短。诸葛那边可以收了。'), '两条回复已出，一长一短。');
+    assert.equal(dropHandover('回复没交上去，老板没批。\n\n给诸葛的结论：这条没交付，方向和老板的意思有差。'), '回复没交上去，老板没批。\n\n方向和老板的意思有差。');
+    assert.equal(dropHandover('写好了 12-13《冷萃》，脚本已写进计划。'), '写好了 12-13《冷萃》，脚本已写进计划。');
+    assert.equal(dropHandover('交给诸葛。'), '交给诸葛。', '去完是空的就保留原文');
+  });
+
   test('驳回写了改法：参谋照着改一次再交（不涉及要批的就直接出卡，还涉及就再递一本并写明按哪句改的）；最多一次；没写原因不重做', async () => {
     const priced = { replies: [{ comment: '多少钱一杯？', reply: '冷萃 19 元，周六第二杯半价' }] };
     const fixed = { replies: [{ comment: '多少钱一杯？', reply: '起订 20 杯，具体私信我' }] };
-    const stillPriced = { replies: [{ comment: '多少钱一杯？', reply: '起订 20 杯，19 元一杯，私信我' }] };
+    const stillPriced = { replies: [{ comment: '多少钱一杯？', reply: '单杯 88 元起，私信我细说' }] };
+    // 重做那一遍只看具体的数和优惠承诺：只出现「价格」一类的词、模型自己标了 aboutPrice 也直接出卡。
+    const priceWordOnly = { replies: [{ comment: '多少钱一杯？', reply: '价格私信我，贵不贵看你要多少' }], aboutPrice: true };
     const lastOut = (req: ModelRequest) => { const r = items(req).filter((i) => i.type === 'function_call_result').pop(); return r ? JSON.stringify(r.output) : ''; };
     const copyBrain = (redo: unknown): Brain => (req, who) => {
       if (who !== 'copy') return say('无');
@@ -394,6 +404,20 @@ describe('参谋运行时', () => {
       await doneTask(grantId);
       assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 2, '第二次驳回后不再改');
       assert.equal((await cards(grantId)).length, 0);
+    }
+    // 2b) 改完只说「价格私信我」：没有数、没有承诺，直接出卡，不再递第二本
+    {
+      const { token, grantId } = await openGrant();
+      await allow([grantId]);
+      brain = copyBrain(priceWordOnly);
+      await send(token, grantId, '帮我回这条评论：多少钱一杯？', 'crid-redo-2b', 'copy');
+      const m = await pendingMemorial(grantId);
+      assert.equal((await decide(token, grantId, m.id, { approve: false, reason: '不要报单价，让他私信' })).status, 200);
+      await doneTask(grantId);
+      assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1, '只说价格私信的不再递');
+      const cs = await cards(grantId);
+      assert.equal(cs.length, 1);
+      assert.match(JSON.stringify(cardOf(cs[0])), /价格私信我/);
     }
     // 3) 没写原因：不重做
     {

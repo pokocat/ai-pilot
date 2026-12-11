@@ -224,9 +224,20 @@ export async function setTaskStatus(input: { taskId: string; status: AdvisorTask
 export interface UsageSnap { requests: number; inputTokens: number; outputTokens: number }
 
 /** 一件事收尾：易谋自己把结果发到消息流（诸葛不转述），任务标完成或失败。没做成照实说，不装作做完了。 */
+/**
+ * 收尾话里参谋之间的交接（「卡片已送到诸葛那里」「诸葛那边可以收了」「给诸葛的结论：」）按小句去掉：提示词约束过，
+ * 真实模型仍偶尔写（2026-12-11 复跑 2 遍里 1 遍）。只去含这些说法的那一小句，其余原样；去完是空的就保留原文。
+ */
+const HANDOVER = /[^，,；;。！？\n]*(给诸葛|交回(给)?诸葛|交给诸葛|送(到|给)诸葛|诸葛那[边里]|诸葛.{0,4}可以收)[^，,；;。！？\n]*[，,；;。！？]?/g;
+export function dropHandover(text: string): string {
+  const out = text.replace(HANDOVER, '').replace(/[，,；;]\s*(?=[。！？]|$)/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (!out) return text;
+  return /[。！？]$/.test(out) || !/[。！？]$/.test(text) ? out : `${out}。`;
+}
+
 export async function finishTask(input: { taskId: string; grantId: string; workflowId: string; ok: boolean; text: string; usage: UsageSnap | null }): Promise<void> {
   await board.clearAdvisorPresence(input.workflowId);
-  const text = input.ok ? tidy(input.text) : input.text;
+  const text = input.ok ? dropHandover(tidy(input.text)) : input.text;
   const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId }, select: { advisor: true } });
   await board.appendAdvisorMessage({
     grantId: input.grantId, dedupeKey: `result:${input.taskId}`, from: isAdvisorKey(t.advisor) ? t.advisor : 'bian', kind: input.ok ? 'text' : 'error', taskId: input.taskId, text: text || '这件事做完了。',
@@ -407,8 +418,16 @@ type Args = Record<string, unknown>;
 const PRICE_WORDS = /\d+\s*(元|块|折)|价格|价钱|多少钱|优惠|打折|团购|便宜|贵/;
 /** 回复里说到价格（模型自己标了，或者回复正文里有价格词）就走「涉及价格」那一项权限。 */
 const aboutPrice = (a: Args) => a.aboutPrice === true || (Array.isArray(a.replies) && (a.replies as Args[]).some((r) => PRICE_WORDS.test(String(r?.reply ?? ''))));
+/**
+ * 公开写出了具体的数或优惠承诺：数字 + 元/块/折/起、¥ 数字、免费、包邮、打折、团购、优惠这类。
+ * 只用在「老板驳回并写了改法之后重做的那一遍」：老板刚说完怎么回，只出现「价格私信我」「贵不贵看款式」这种没有数、没有承诺的，
+ * 直接出卡不再递第二本；真要防的是参谋替老板公开报了数。模型自己标的 aboutPrice 这一遍不单独作数，以正文为准。
+ */
+const PRICE_COMMIT = /\d+(\.\d+)?\s*(元|块|折|起)|[¥￥]\s*\d|免费|包邮|打折|团购|优惠|半价|特价|立减|满减|买.{0,3}送/;
+const pricePromised = (a: Args) => Array.isArray(a.replies) && (a.replies as Args[]).some((r) => PRICE_COMMIT.test(String(r?.reply ?? '')));
 
-export const TOOL_RULES: Record<WriteTool, { advisor: AdvisorKey; perm: (a: Args) => string | null; cardOnly: boolean }> = {
+/** perm 的 revised：这一遍是老板驳回并写了改法之后的重做。 */
+export const TOOL_RULES: Record<WriteTool, { advisor: AdvisorKey; perm: (a: Args, revised?: boolean) => string | null; cardOnly: boolean }> = {
   write_script: { advisor: 'bian', perm: () => 'produce_scripts', cardOnly: false },
   swap_topic: { advisor: 'bian', perm: () => 'swap_topics', cardOnly: false },
   make_week_review: { advisor: 'jun', perm: () => 'weekly_review', cardOnly: false },
@@ -417,15 +436,15 @@ export const TOOL_RULES: Record<WriteTool, { advisor: AdvisorKey; perm: (a: Args
   adjust_persona: { advisor: 'ip', perm: () => 'adjust_persona', cardOnly: false },
   suggest_campaign: { advisor: 'grow', perm: () => 'suggest_campaigns', cardOnly: true },
   campaign_retopic: { advisor: 'grow', perm: () => 'campaign_adjust', cardOnly: false },
-  write_replies: { advisor: 'copy', perm: (a) => (aboutPrice(a) ? 'price_replies' : 'reply_comments'), cardOnly: true },
+  write_replies: { advisor: 'copy', perm: (a, revised) => ((revised ? pricePromised(a) : aboutPrice(a)) ? 'price_replies' : 'reply_comments'), cardOnly: true },
   write_copy: { advisor: 'copy', perm: () => null, cardOnly: true },
 };
 export const isWriteTool = (t: unknown): t is WriteTool => typeof t === 'string' && t in TOOL_RULES;
 
 /** 这份开通现在的权限：auto 直接做，confirm 先递奏折。没有对应权限项的工具（write_copy）直接做。 */
-export async function permNow(input: { grantId: string; tool: WriteTool; args?: Args }): Promise<'auto' | 'confirm'> {
+export async function permNow(input: { grantId: string; tool: WriteTool; args?: Args; revised?: boolean }): Promise<'auto' | 'confirm'> {
   const rule = TOOL_RULES[input.tool];
-  const key = rule.perm(input.args ?? {});
+  const key = rule.perm(input.args ?? {}, input.revised);
   if (!key) return 'auto';
   const row = await grantRow(input.grantId);
   return permOf(await advisorSettings(row), rule.advisor, key);
@@ -754,7 +773,7 @@ export async function runWriteTool(input: WriteInput): Promise<unknown> {
   }
   const memorial = await board.findAdvisorMemorial(input.workflowId, input.callId);
   if (memorial && memorial.status !== 'approved') return { ok: false, problems: ['老板没有批准这件事，没做。不要再次提交'] };
-  if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool, args: input.args })) === 'confirm') {
+  if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool, args: input.args, revised: !!input.revisedFor })) === 'confirm') {
     return { ok: false, problems: ['这件事要先问老板；权限刚改成了先问你，请重新调用一次，系统会递奏折'] };
   }
   const p = await prepareWrite(input.grantId, input.tool, input.args);
