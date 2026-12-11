@@ -618,7 +618,7 @@ describe('参谋运行时', () => {
     assert.equal((await prisma.casefileOrder.findUniqueOrThrow({ where: { id: orderId } })).opsTopicJson !== null, true);
   });
 
-  test('批复的信号丢了：接口回 503，但库里已批，流程下一小段醒来照常执行（不拖到过期）', async () => {
+  test('批复的信号丢了：接口照常返回已批的奏折（不回 503），流程下一小段醒来读库照常执行（不拖到过期）', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId], { approvalPollMinutes: 0.05 }); // 3 秒一段
     await perm(grantId, { produce_scripts: 'confirm' });
@@ -630,7 +630,8 @@ describe('参谋运行时', () => {
     __setAdvisorSignalerForTest({ signalChat: real.signalChat, startTask: real.startTask, signalDecision: async () => { throw new Error('连不上'); } });
     try {
       const r = await decide(token, grantId, m.id, { approve: true });
-      assert.equal(r.status, 503);
+      assert.equal(r.status, 200, '库里已经批了，对老板就是批成了');
+      assert.equal(r.body.memorial.status, 'approved');
     } finally {
       __setAdvisorSignalerForTest(real);
     }

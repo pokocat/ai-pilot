@@ -196,7 +196,8 @@ const decisionSchema = z.object({ approve: z.boolean(), reason: z.string().max(2
 /**
  * 批复奏折：库里先定（只认待批且没到期的），再给那件事的流程发信号。批复不另写消息：状态在奏折上，读消息流时带出最新的。
  * 同样的批复重发：原样返回、再发一次信号（流程按库里的结果走，收两次没关系）。流程已经结束（找不到）不算错。
- * 信号发不出去回 503，但库里已经批了：流程每隔 approvalPollMinutes 自己醒来读库，最多晚这么一段。
+ * 信号发不出去不算失败：库里已经批了，流程每隔 approvalPollMinutes 自己醒来读库，最多晚这么一段；只记日志，照常返回奏折
+ * （回 503 页面会把一次成功的批复当成失败）。发消息那条不同，见 sendAdvisorMessage。
  */
 export async function decideAdvisor(user: Actor, grantId: string, memorialId: string, body: unknown) {
   const row = await advisorGrant(user, grantId, { active: true });
@@ -209,7 +210,9 @@ export async function decideAdvisor(user: Actor, grantId: string, memorialId: st
     await (await signaler()).signalDecision(m.workflowId, { memorialId: m.id });
   } catch (e) {
     // 按名字认（worker 和测试里可能是另一份 @temporalio/client 抛的）。
-    if ((e as Error)?.name !== 'WorkflowNotFoundError') throw unavailable(e);
+    if ((e as Error)?.name !== 'WorkflowNotFoundError') {
+      console.warn('[advisor] 批复已入库，通知流程没发出去，流程会按 approvalPollMinutes 自己读库', m.id, (e as Error)?.message);
+    }
   }
   return { memorial: memorialView(m), changed };
 }

@@ -1,0 +1,21 @@
+# 参谋运行时两份日志的轮转（docs/ADVISOR_RUNTIME_DEPLOYMENT.md §5）。装到 A 机：
+#   install -m 0644 deploy/cluster/junshi-advisor.logrotate /etc/logrotate.d/junshi-advisor && logrotate -d /etc/logrotate.d/junshi-advisor
+# 装之前先看 /etc/logrotate.d 里有没有已经管着 /var/log/junshi/*.log 的规则（API / scheduler 的日志在那台机上怎么轮转仓库里没有记录）：
+# 有通配规则就不要再装这份——同一个文件被两条规则管，logrotate 会报 duplicate log entry 并跳过。
+#
+# 两个服务都是 systemd StandardOutput=append 写文件，进程一直拿着文件句柄，所以用 copytruncate（不用重启、不用发信号）；
+# 截断那一瞬可能丢几行，可以接受。发布脚本认 worker 的 started 行是按发布前的文件长度往后读，轮转正好撞在发布的那几十秒里会读不到，重跑发布即可。
+# 量（2026-12-12 Mac mini 实测，info 级）：Temporal 每次启动头几分钟逐个认领 512 个分片，约 4.8 MB、1.5 万行（含一千多行 ERROR 级的 shard status unknown，正常）；
+# 之后空闲每分钟约 2.4 KB（一天约 3.5 MB）。worker 每条事件一行。
+# 按天轮转、单文件超过 100 MB 提前轮转，留 14 天（和 SLS 保留期一致）。
+/var/log/junshi/junshi-temporal.log /var/log/junshi/junshi-advisor.log {
+    daily
+    maxsize 100M
+    rotate 14
+    dateext
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

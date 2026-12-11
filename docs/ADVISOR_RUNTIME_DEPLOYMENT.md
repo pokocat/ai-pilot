@@ -9,7 +9,7 @@
   - `junshi-temporal`：自建 Temporal 服务端单实例，版本 **1.32.3**，只听私网 `10.20.1.215:7233`；数据在现有 RDS 实例上**单独两个库** `junshi_temporal`、`junshi_temporal_visibility`，**单独角色** `junshi_temporal`，不进 `junshi_prod`。
   - `junshi-advisor`：参谋 worker，一个实例，编译后的 JS（`advisor/dist/main.js` + 预打包的流程代码 `dist/workflow-bundle.js`），Node 24.14.1，连 `junshi_prod`（`junshi_app` 角色）和 Temporal。
 - A、B 两台的 API 进程都要连 `10.20.1.215:7233`（发消息 = `signalWithStart`）。
-- **单点**：A 机或 Temporal 挂了，参谋团对话不可用——发消息回 **503 `ADVISOR_RUNTIME_UNAVAILABLE`**。消息**先落库再通知**，503 里带 `saved:true` + `seq`，页面显示「消息已收到，参谋团暂时连不上，恢复后会接着回」；Temporal 恢复后 worker 每 60 秒把还没回的老板消息重新递一次（24 小时内的，只递名单里 active 的开通），页面不用重发。worker 挂了而 Temporal 在：消息照常进 Temporal，worker 起来后接着处理。正在跑的事、待批的奏折都在 Temporal 里，重启不丢。
+- **单点**：A 机或 Temporal 挂了，参谋团对话不可用——发消息回 **503 `ADVISOR_RUNTIME_UNAVAILABLE`**。消息**先落库再通知**，503 里带 `saved:true` + `seq`，页面显示「消息已收到，参谋团暂时连不上，恢复后会接着回」；Temporal 恢复后 worker 每 60 秒把还没回的老板消息重新递一次（24 小时内的，只递名单里 active 的开通），页面不用重发。批奏折不受影响：批复先入库，通知不到流程只记日志、照常返回，流程每 10 分钟自己读库，最多晚这么一段。worker 挂了而 Temporal 在：消息照常进 Temporal，worker 起来后接着处理。正在跑的事、待批的奏折都在 Temporal 里，重启不丢。
   这一期只给内部账号，接受这个单点；要对外放量前得先定高可用方案（见 `docs/agents/13-todo.md`）。
 
 ## 1. 上线前要定 / 要准备的
@@ -62,7 +62,14 @@ systemctl is-active junshi-temporal                                             
 # 从 B 机：nc -vz 10.20.1.215 7233 能连上
 ```
 
-`numHistoryShards` 固定 512，**第一次启动后永远不能改**（改了要换库重来）。
+`numHistoryShards` 固定 512，**第一次启动后永远不能改**（改了要换库重来）。定 512 的依据是实测（2026-12-12，Mac mini M 系列 10 核 16 GB、PG 18.6、本仓库 `config.yaml`，启动 5 分钟后取，CPU 取之后 60 秒的 CPU 时间增量）：
+
+| numHistoryShards | 常驻内存 | 空闲 CPU | 连接（主库 / 可见性库） | 启动日志 |
+|---|---|---|---|---|
+| 512 | 273 MiB | 单核 2.7% | 21 / 4 | 1.47 MB |
+| 64 | 166 MiB | 单核 2.1% | 20 / 5 | 0.70 MB |
+
+门槛是常驻内存超 1 GB 或空闲 CPU 持续超单核 10% 才降到 64，512 两项都远低于门槛，保持 512（以后量上来不用换库）。这是 macOS arm64 上的数，A 机是 Linux amd64，Go 程序量级相近但不完全一样。**上线前在 A 机核对可用内存**：A 机还跑着 API、quickreel、scheduler，`free -m` 看 available，Temporal 按实测留 512 MB；worker 的内存没量过，按一个 Node 进程先留 512 MB，合计 1 GB 以上的余量再装；装好后 `ps -o rss= -p $(systemctl show -p MainPID --value junshi-temporal)` 复核一次。
 
 **升级**：把 `install.sh` 里的 `VERSION` 和 sha256 换成下一个小版本（只能逐个小版本升，脚本会拒绝跳级），不带 `--first-install` 再跑一遍。会先更新表结构再重启；重启那几秒发消息回 503，消息已落库，恢复后补发。
 
@@ -81,13 +88,17 @@ systemctl is-active junshi-temporal                                             
    ADVISOR_TASK_QUEUE=advisor
    ```
    A 机装单元：`install -m 0644 deploy/cluster/junshi-advisor.service /etc/systemd/system/ && systemctl daemon-reload`（先不启用，发布脚本会写版本 drop-in 再启）。
-2. 提交一次 `deploy/cluster/production.json` 的 `advisor.enabled: true`（评审过的提交；发布工具只认已提交的配置）。
-3. 先看计划：
+2. **日志**（A 机，一次）。两个服务都 append 写 `/var/log/junshi/junshi-temporal.log`、`junshi-advisor.log`：
+   - **轮转**：先 `grep -rl '/var/log/junshi' /etc/logrotate.d/` 看 API / scheduler 的日志是不是已经被一条通配规则（`/var/log/junshi/*.log`）管着——仓库里没有它们的轮转记录。已有通配规则就**不装**下面这份（同一文件两条规则 logrotate 会报 duplicate 并跳过），只确认通配规则用的是 `copytruncate`；没有就装：`install -m 0644 deploy/cluster/junshi-advisor.logrotate /etc/logrotate.d/junshi-advisor && logrotate -d /etc/logrotate.d/junshi-advisor`（`-d` 只演练，输出里两份文件都列出来、没有 error 即可）。按天、超过 100 MB 提前、留 14 天、`copytruncate`（进程拿着句柄，不用重启）。
+   - **采集**：SLS 项目 `aibuzz-prod-1603478465921848` 现有 logstore `junshi-app`（14 天保留）采的是 API 日志，采集配置在 SLS 控制台，不在仓库。在 A 机所在机器组的采集配置里把这两个文件加进去（同一个 logstore，或新建 `junshi-advisor`，同样 14 天）；加完在 SLS 里查到 worker 的 `"event":"started"` 和 Temporal 的启动行才算接上。
+   - 量（Mac mini 实测，info 级）：Temporal 每次启动的头几分钟逐个认领 512 个分片，约 4.8 MB、1.5 万行，其中一千多行是 ERROR 级的 `shard status unknown`（正常现象）；之后空闲每分钟约 2.4 KB，一天约 3.5 MB。SLS 如果按 ERROR 配了告警，要把 `shard status unknown` 排除掉，否则每次重启 Temporal 都会误报。日志级别默认 info，`junshi-temporal.env` 里可设 `TEMPORAL_LOG_LEVEL=warn`（只验证过默认值能渲染，warn 没实测）。
+3. 提交一次 `deploy/cluster/production.json` 的 `advisor.enabled: true`（评审过的提交；发布工具只认已提交的配置）。
+4. 先看计划：
    ```bash
    bash scripts/deploy-prod.sh --plan
    ```
    计划里的 `advisor` 段会列两台的 worker 单元状态、正在跑的版本、`temporal_reachable`、`namespace_ok`、`pollers`（用 A 机的 `temporal` CLI 查；流程和活动各算一条，worker 没起时是 0）、`api_temporal_config_ok`，以及 `workflow_code_changed`（流程代码相对正在跑的 worker 有没有变）。`order` 里会多两步：切流前「用新流程代码重放在跑的流程」、最后「两台 API 之后换 worker」。
-4. 正式发布（带 `--schema-reviewed`，因为这次加了表）。advisor 相关的自动步骤：
+5. 正式发布（带 `--schema-reviewed`，因为这次加了表）。advisor 相关的自动步骤：
    - 构建节点在 server 构建后：`advisor` 里 `npm ci` → `typecheck` → `scripts/build.mjs`（编译到 `dist/`、把对 `server/src` 的引用改成 `server/dist`、预打包流程代码，写 `dist/build-info.json`）→ `npm prune --omit=dev`；产物和清单带 `advisor` 段（编译摘要 + 流程包 sha256）。
    - 分发后、**任何切流和重启之前**：在 A 机用新版的 `dist/replayCheck.js` 重放所有在跑的流程；有一个重放不过就停，什么都不改（见第 9 节）。
    - 两台 API、scheduler 都换完后：先确认 B 机没有在跑 worker，再在 A 机写 `junshi-advisor` 的版本 drop-in、重启。旧 worker 收到 SIGTERM 后**不再领新活、等手上的活动做完**（最多 300 秒，之后把剩下的交还 Temporal 由新 worker 重做；systemd `TimeoutStopSec=infinity` 不强杀），新进程日志里出现自己 PID 的 `{"service":"junshi-advisor","event":"started"}`、实际环境和版本目录都对上才算过；不过就还原旧 drop-in 并重启旧版。
@@ -176,5 +187,5 @@ node --env-file=/etc/junshi/junshi-advisor.env --import tsx scripts/advisorEnabl
 ## 13. 哪些是查文档得到的、哪些实测过
 
 - **查官方文档 / 发布页**：1.32.3 是 2026-12-07 的稳定版；sha256 取自官方 `checksums.txt`；`postgres12` 插件、schema 名、`setup-schema -v 0.0` + `update-schema`、namespace 建法、`numHistoryShards` 不可改、TS SDK 关停参数默认值（`shutdownGraceTime` 默认 0）、Worker Versioning / `patched()`。
-- **PG18**：官方测试矩阵只到 PG16（13.18 / 14.15 / 15.10 / 16.6），PG18 **官方未确认**（只有一个未合并的 PR 和一个 issue）。我们在 Mac mini 上用同版本服务端接 PG 18.6 实测（2026-12-11）：非超级用户管理账号建库建角色、库属主建表和 `btree_gin`、服务端起来建 namespace、advisor 测试连它跑、编译后的 worker 连它领活都通过；空闲时 `junshi_temporal` 占 25 条连接。服务端刚启动时日志里有一千多行 `shard status unknown`（512 个分片在认领），之后不再增长，是正常的。
+- **PG18**：官方测试矩阵只到 PG16（13.18 / 14.15 / 15.10 / 16.6），PG18 **官方未确认**（只有一个未合并的 PR 和一个 issue）。我们在 Mac mini 上用同版本服务端接 PG 18.6 实测（2026-12-11）：非超级用户管理账号建库建角色、库属主建表和 `btree_gin`、服务端起来建 namespace、advisor 测试连它跑、编译后的 worker 连它领活都通过；空闲时 `junshi_temporal` 占 25 条连接。服务端刚启动的头几分钟日志里有一千多行 `shard status unknown`（512 个分片在认领），之后不再增长，是正常的。分片数、内存、CPU、日志量的实测见 §3、§5。
 - **没在生产验证**：RDS 上 `btree_gin` 能否由库属主创建、RDS CA、安全组、实际连接数、`install.sh` 的 systemd 部分（只在 macOS 用 `--no-systemd` 跑过）、`deploy_cluster.py` 的 advisor 步骤（只有单元测试，没对真机跑过）。

@@ -146,7 +146,15 @@ sqltool "$TEMPORAL_VISIBILITY_DB_NAME" update-schema --schema-name postgresql/v1
 say "表结构已是 $VERSION 内置的最新版本"
 
 # —— 切 current、装单元、重启 ——
-ln -sfn "$RELEASE" "$ROOT/current.tmp" && mv -fh "$ROOT/current.tmp" "$ROOT/current" 2>/dev/null || mv -fT "$ROOT/current.tmp" "$ROOT/current"
+# 先建临时链接再原子改名（rename 覆盖旧链接本身，不跟进旧链接指向的目录）。GNU mv 用 -T，BSD/macOS mv 用 -h；按系统分开，不靠报错猜。
+rm -f "$ROOT/current.tmp"
+ln -s "$RELEASE" "$ROOT/current.tmp"
+case "$(uname -s)" in
+  Linux) mv -fT "$ROOT/current.tmp" "$ROOT/current" ;;
+  Darwin) mv -fh "$ROOT/current.tmp" "$ROOT/current" ;;
+  *) die "不支持的系统：$(uname -s)" ;;
+esac
+[ "$(readlink "$ROOT/current")" = "$RELEASE" ] || die "current 没切到 $RELEASE"
 if [ "$SYSTEMD" = 1 ]; then
   id junshi-temporal >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin junshi-temporal
   chown root:junshi-temporal "$ENV_FILE"; chmod 0640 "$ENV_FILE"

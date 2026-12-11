@@ -4960,7 +4960,7 @@ export interface AdvisorFeedbackRequest { value: AdvisorFeedbackValue | null; }
 export interface AdvisorFeedbackResult { seq: number; feedback: AdvisorFeedbackValue | null; }
 /** GET …/advisor/quick-asks：输入框上方的快捷问题，按当前计划拼，每位最多 2 条（和老对话的 quickAsks 同一套）。 */
 export interface AdvisorQuickAsksView { quickAsks: { advisor: AdvisorCoreKey; text: string }[]; }
-/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。 */
+/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。参谋运行时连不上不影响批复（库里已批，流程自己读库），照常返回。 */
 export interface AdvisorDecisionRequest { approve: boolean; reason?: string; }
 export type AdvisorTaskStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed';
 export interface AdvisorTaskView {

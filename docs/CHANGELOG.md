@@ -6,6 +6,15 @@
 
 ## 变更日志
 
+### 2026-12-12 · 参谋运行时上线准备评审补丁：周六必红的用例、批复不回 503、日志轮转、install.sh 切换
+
+- 用例「名单里的开通不跑老的定时选题，名单外照旧」北京时间周六、周日 18:00 前必红：方案前 2 天是准备期（`OPS_PREP_DAYS`），周六开的方案第一条内容落到下周一、本周没有内容，而老的定时选题周末 18:00 前只出本周——产品规则如此，不是缺陷；用例用「现在」开方案又按「现在」扫，才随日子变。改成方案 2026-12-07（周一）开始、`runWithNow` 钉在周三 10:00 扫。修好后北京时间周六 00:36 在 Mini 上跑 36/36。
+- 批奏折时通知流程失败不再回 503：库里已批，流程每 `approvalPollMinutes` 自己读库，只记日志、照常返回奏折（回 503 页面会把成功的批复当失败）。发消息那条仍是 503 + `saved:true`。
+- `deploy/cluster/junshi-advisor.logrotate`：两份新日志按天、超 100 MB 提前、留 14 天、`copytruncate`；手册首次上线加「日志」一步（先查 A 机有没有通配规则，再装；SLS 采集配置加这两个文件；Temporal 启动时的 `shard status unknown` 不要触发告警）。
+- `install.sh` 切 `current`：按 `uname` 分 GNU `mv -T` / BSD `mv -h`，切完核对 `readlink`，不再靠报错区分系统。
+- numHistoryShards 保持 512（Mac mini、PG 18.6 实测，启动 5 分钟后）：512 分片常驻 273 MiB、空闲 CPU 单核 2.7%；64 分片 166 MiB、2.1%；都远低于「1 GB / 单核 10%」的改小门槛。手册加「上线前在 A 机核对可用内存」。日志实测：启动头几分钟约 4.8 MB，之后空闲约 2.4 KB/分钟；`config.yaml` 的日志级别改成可由 `TEMPORAL_LOG_LEVEL` 覆盖（默认仍 info）。
+- 影响面：一条测试、批复接口失败路径、部署文件和手册。
+
 ### 2026-12-11 · 参谋运行时上线准备：自建 Temporal、编译后的 worker、发布接入、连不上时补发
 
 - 新手册 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md`：按第一次上线顺序写（库和角色 → 装 Temporal → namespace → 加表 → 带 worker 发布 → 路由和名单 → 开开关 → 发一条验收），含回滚、排查、连接数预算、改流程代码的规则。本次只写代码、脚本和文档，没碰线上。
@@ -14,7 +23,7 @@
 - 发布：`production.json` 加 `advisor` 段（`enabled:false`，装好 Temporal 后评审提交再开）；`deploy_cluster.py` / `cluster_remote.py` 构建 advisor、切流前用新流程包重放在跑的流程（`dist/replayCheck.js`，失败停发布）、两台 API 之后换 worker、`--plan` 列 worker 与 Temporal 状态和流程代码是否变化；`test_release.py` 加 9 例（31 例全绿）；Temporal 探针用 A 机装的 `temporal` CLI，不依赖正在跑的旧版 API。
 - Temporal 连不上：503 `ADVISOR_RUNTIME_UNAVAILABLE` 带 `saved:true` + `seq`（契约 `AdvisorSendUnavailable`，只加类型）；worker 每分钟补发 24 小时内没回的老板消息（`advisor/src/recovery.ts`）。
 - 开开关：`server/scripts/advisorEnable.ts`（`npm run advisor:enable`）默认只读，`--add/--remove/--on/--off` 要 `--apply` 才写，名单只能显式传；`--on` 前检查表、路由、名单、Temporal 和 worker 在线。模型路由走运营后台现成的「参谋运行时」用途。
-- 验证（Mac mini，devq 任务内临时起、结束即停）：临时 PG 18.6 上用「非超级用户 + CREATEDB/CREATEROLE」的管理账号跑 `create-databases.sql` 通过；`install.sh --no-systemd` 核对官方 darwin_arm64 包 sha256、库属主跑 setup/update-schema 到 1.19 / 1.14、属主自己建出 `btree_gin`，重复 `--first-install` 被拒、再跑幂等；temporal-server 1.32.3 起在 PG18 上、建 namespace（168h），空闲连接 25 条；advisor 测试 36 例连这台真服务端跑 35 过（唯一失败是北京时间周六零点后必红的「名单外照旧出选题」，与本次无关，见 13-todo）；`npm run build` 出 `dist/` + 流程包，`NODE_ENV=production node dist/main.js` 连上并有 poller，SIGTERM 退出码 0；`dist/replayCheck.js`、`advisorEnable.ts`（只读、`--on` 检查不过拒绝）跑通，`advisorEnable.ts` 类型检查 0；`test_release.py` 31 例全绿、`bash -n` 通过。PG18 不在 Temporal 官方测试矩阵（只到 PG16），以上是我们自己实测。没在 Linux/systemd、RDS 上跑过。
+- 验证（Mac mini，devq 任务内临时起、结束即停）：临时 PG 18.6 上用「非超级用户 + CREATEDB/CREATEROLE」的管理账号跑 `create-databases.sql` 通过；`install.sh --no-systemd` 核对官方 darwin_arm64 包 sha256、库属主跑 setup/update-schema 到 1.19 / 1.14、属主自己建出 `btree_gin`，重复 `--first-install` 被拒、再跑幂等；temporal-server 1.32.3 起在 PG18 上、建 namespace（168h），空闲连接 25 条；advisor 测试 36 例连这台真服务端跑 35 过（唯一失败是北京时间周六零点后必红的「名单外照旧出选题」，原因和修法见下一条）；`npm run build` 出 `dist/` + 流程包，`NODE_ENV=production node dist/main.js` 连上并有 poller，SIGTERM 退出码 0；`dist/replayCheck.js`、`advisorEnable.ts`（只读、`--on` 检查不过拒绝）跑通，`advisorEnable.ts` 类型检查 0；`test_release.py` 31 例全绿、`bash -n` 通过。PG18 不在 Temporal 官方测试矩阵（只到 PG16），以上是我们自己实测。没在 Linux/systemd、RDS 上跑过。
 - 影响面：新部署文件与脚本；API 发消息 503 多带两个字段；worker 运行方式。线上没有任何改动。
 
 ### 2026-12-11 · 参谋运行时：人设几项合成一本奏折；对老板称「你」
