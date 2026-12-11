@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { OpsCommentsResult, OpsPlanTask, OpsPostComment, OpsPostMetrics } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
 import { OPS_COMMENT_BATCH, OPS_COMMENT_DAILY_LIMIT, OPS_LEAD_ADVISOR_NAME, opsFunnelLabels, opsMetricBase, opsMetricLabel } from '../data/opsPlan.js';
 import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
 import { normalizeMetrics, userForm } from './opsMetrics.js';
@@ -134,7 +134,7 @@ export async function generateComments(user: Actor, grantId: string, body: unkno
   if (!batch.length) return { comments: [], skipped };
   await reserve(row.id);
   const prompt = batch.map((t, i) => [`【第 ${i + 1} 条】id=${t.id}`, ...facts.get(t.id)!.lines].join('\n')).join('\n\n');
-  const res = await commentModel({ system: loadOpsPrompt('ops-plan-post-comment.md'), user: prompt });
+  const res = await retryThrownOnce(() => commentModel({ system: loadOpsPrompt('ops-plan-post-comment.md'), user: prompt }));
   if (!res.live) throw new OpsPlanError('点评暂时不可用', 503, 'AI_UNAVAILABLE');
   if (!res.data) throw new OpsPlanError('这次没写出点评，请稍后再试', 502, 'OPS_COMMENT_FAILED');
   const at = now().toISOString();

@@ -6,6 +6,78 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时：人设几项合成一本奏折；对老板称「你」
+
+- `adjust_persona` 加 `items`（一次多项）：老板一句话交代的人设、口头禅、出镜方式一本奏折批一次，批准一起记成已确认；奏折标题收短成「定人设：人设、口头禅、出镜方式 3 项」，新内容放卡片正文。
+- 契约 `AdvisorPersonaCard` 加 `entries: { itemKey, label, value }[]`（新类型 `AdvisorPersonaKey`）；`itemKey` 改为第一项，保留给只看一项的页面。
+- 「说给老板听」补一句：对老板称「你」，不说「老板」。
+- 人设写完回给模型的结果带 `note`：批过的已是已确认、收尾不提再确认；直接做的才提醒去企业资料确认。
+- 影响面：advisor 工具参数、鸣璋提示词、人设卡契约（只加字段）。
+
+### 2026-12-11 · 参谋运行时联调修正：驳回按改法重做一次、收尾只对老板说、「写进计划」不说「已交给制作」
+
+- 老板驳回并写了原因：参谋照着改一次再交（不涉及要批的直接出卡；还涉及再递一本，摘要写明按哪句改的）；一件事最多一次，没写原因不重做。重做那一遍的回复只有写出具体的数或优惠承诺才再递（「价格私信我」直接出卡）；第一遍凡说到价格照旧要批。
+- 所有给老板看的参谋消息（对话回复、干活说明、收尾）都加「说给老板听」：只说结果和老板下一步，不写「给诸葛的结论」「诸葛那边可以收了」；收尾话另由 `dropHandover` 去掉交接小句兜底。
+- 诸葛加读工具 `read_todo`：老板这边的待办（说明生意、人设没定 / 待确认、企业素材提醒、待批、待确认、要拍、待回填），老板问「我要做什么」先读它。
+- `write_script` / `swap_topic` / `campaign_retopic` 的回话和工具说明改成「脚本已写进计划，发布前一晚由 Agent 制作」，和页面「已排期」一致。
+- 诸葛提示：老板说的和计划对不上时先查、告诉老板现在排的是什么、问要不要换，老板明确要换再派。
+- 影响面：advisor 流程与提示词；契约不变。
+
+### 2026-12-11 · 参谋运行时本机联调脚本
+
+- `advisor/scripts/devStack.ts`（`npm run dev:stack`）：一个前台进程起本机 Temporal 开发服务（127.0.0.1:7233 / default，控制台 :8233）和参谋 worker，收信号两个都收干净；只用于本机联调。
+- `server/scripts/advisorDevPrepare.ts`（`npm run advisor:dev-prepare -- <开通 id>`）：给联调库配 `advisor` 路由（指到 OPENAI_* 环境变量的端点）、开 `advisor-runtime` 并加名单、打印五位参谋权限；幂等，不动结构、不删业务数据、不打印 key。
+- 影响面：只加脚本和 npm script，运行时代码不变。用法见 `docs/agents/11-build-run-verify.md` 参谋运行时一节。
+
+### 2026-12-11 · 参谋运行时第二步 B：鸣璋、青衍、墨言接上，诸葛自己做复盘和调整，回填叫醒诸葛，转手和同时干活有上限 · 影响面：`advisor_task.source` 多 `event`、`advisor` 收五位、多 `sourceSeq`；`advisor_message` 多 `rev`；`ADVISOR_DEFAULTS` 多 `taskConcurrency` / `maxConsults` / `queuePollSeconds`；名单里的开通不再跑 `ops-plan-topics` 和回填后的老自动复盘；`loadOpsPrompt` 多找 `../server/prompts`；新提示词 `server/prompts/advisor-{ip,grow,copy}.md`
+
+- 五位都接上：对话里 @ 谁由谁直接接，没 @ 由诸葛接、问到谁那一摊移交给谁（`transfer_to_<key>`）；诸葛 `assign_task` 派给任意一位（含自己），另外四位 `take_task` 自己接。去掉「还没接上」的说法。
+- 写工具按参谋分（`TOOL_RULES`）：诸葛 `make_week_review`（`weekly_review` → `generateWeekReview`）、`apply_adjustments`（`adjust_plan` → `applyWeekAdjustments`）；鸣璋 `check_tone`（只出卡）、`adjust_persona`（直接做记待确认 `putChatValue`，批过记已确认 `putUserValue`）；青衍 `suggest_campaign`（只出卡）、`campaign_retopic`（`campaign_adjust` → `draftTopics` + `writeTopics`，同老对话 retopic）；墨言 `write_replies`（说到价格走 `price_replies`，否则 `reply_comments`，只出卡）、`write_copy`（只出卡）。只出卡的不改计划、不登记制作。`putChatValue` 的会话 id 放宽为可空。
+- 回填叫醒：`PUT …/weeks/:week/fill` 写成功后，名单里的开通建一件诸葛的事（`source=event`，去重 `review:<周>`，周六以前 / 暂停 / 已生成不建），失败只记日志不影响回填，起流程失败留在排队、第二天到点开工补起；名单外照旧。老板贴评论让墨言回没有现成入口，只走对话。
+- 名单里不重复做：`scanOpsTopics` 跳过名单里的开通（选题只由易谋按到点开工写），回填后的老自动复盘改走诸葛；`ops-plan-swap` 等固定规则照旧。
+- 一件事里可以 `ask_colleague` 请别人看一眼：最多 3 次，记「谁请谁看」和回话，用量算进这件事；帮忙看的只给读工具、只回文字。每份开通同时干活的事最多 3 件，超了排队。
+- 一件事只交一次：同一件事里同一个写工具、同样参数已经递过奏折的不再递第二本；提示里要求交付物只交一次。复盘卡文案改成「N 项指标，达标 M 项」。
+- 读消息流多 `rev` / `updated`，请求可带 `changedSince`：奏折在别处批复、到期后，按 `after` 轮询的页面也能知道旧的那条变了（`advisor_message.rev`，契约 `AdvisorMessagesView`）。
+- 对话里派出去或自己接下的事记 `advisor_task.sourceSeq`，开工时把老板那条消息的附件（存下的看图结果、文字附件）拼进给参谋的材料；`AdvisorTaskView.sourceSeq` 带出。
+- 到点开工从今天起看（换内核后当天还空着的没人补）；同时补起 3 天内所有来源还在排队的事。回填叫醒起流程失败隔 1 秒重试一次，还失败才等到点开工。
+- 诸葛复盘、按复盘调整、青衍按活动重出选题的模型调用记成 `kind=advisor`（`UsageMeta.auxKind`，`agentKey=advisor:<参谋>:<哪一步>`）；老网页路径照旧 `aux`。
+- 人设结果卡（`AdvisorPersonaCard`，原来混在 `AdvisorTextCard` 里）多 `itemKey`、`confirmed`：页面在卡上放「去确认」入口，不用按标题猜改的哪一项。
+- 墨言提示：老板没让说的价格、优惠不主动提（真实模型复跑 3 遍，回地址不再报价）。
+- 真实模型（本地，同一 key / 模型，2026-12-11）：五位都走过对话，诸葛回填 → 复盘 → 调整奏折 → 批准 → 计划改了的链路通了；跑出来的问题（帮忙看的自己出卡、批过的又递一本、一件事交三张卡）已按上两条修，数字和内容问题见 13-todo。
+- 缺陷：`loadOpsPrompt` 只按当前目录找提示词，worker 在 `advisor/` 下跑，诸葛复盘、青衍换方向都会报「提示词缺失」。多找一处 `../server/prompts`。守卫「回填叫醒诸葛」。
+- 守卫：`advisor/test/advisor.test.ts`「鸣璋、青衍、墨言」「墨言写的回复说到价格」「回填叫醒诸葛」「名单里的开通不跑老的定时选题」「请别人看一眼」「同时干活的事有上限」；「@ 参谋」改成 @ 谁就由谁接。
+
+### 2026-12-11 · 参谋运行时第二步 A：给页面用的接口——附件、往前翻、未读、有用 / 没用、快捷问题、结果卡种类 · 影响面：新表 `advisor_reader` / `advisor_feedback`（注销和重置都清）；`shared/contracts.d.ts` 参谋运行时一段；新接口 `POST …/advisor/read`、`PUT …/advisor/messages/:seq/feedback`、`GET …/advisor/quick-asks`；`GET …/advisor/messages` 多 `before` / `limit`
+
+- 附件：老板发消息可以带 `refs`（同老对话：图片、知识、报告、项目、记忆；最多 9 个，图片只认自己的，不存在回 422 `REFERENCE_NOT_FOUND` + `missing`）和 `texts`（长文字附件，最多 3 份、每份 30000 字；正文仍限 2000 字，长的粘贴由页面转成文字附件）。参谋回话前先读材料：图片走老对话的看图规则（`chatImage` + `gateway.observeImageBatch`，结果存在那条消息上，重试不重读），文字附件每份给前 8000 字、合计 16000 字，截了就在材料里写明给了多少、还有多少没看到。读消息流原样带回 `refs` / `texts`。
+- 往前翻：`before=<seq>` 拿更早的一页，`hasMore` 说还有没有；不带参数拿最新一页。
+- 未读：每份开通一个「老板读到第几条」，`POST …/advisor/read` 只往前走；读消息流带 `unread`（条数 + 最新一条参谋消息是谁、前 40 字），老板自己的消息不算。
+- 有用 / 没用：`PUT …/advisor/messages/:seq/feedback`，`value` 为 `up` / `down` / `null`（取消），只能标参谋的消息；读消息流带回 `feedback`。
+- 快捷问题：`GET …/advisor/quick-asks`，用老参谋团的 `quickAsks` 按当前计划拼，按参谋分组。
+- 结果卡加 `type`（script / topics / review / plan_change / copy / reply / campaign / persona / tone / note），老的脚本卡读出来补 `type:'script'`；奏折视图多 `seconds`（附议，这一步恒为空数组，只占位）。
+- 守卫：`advisor/test/advisor.test.ts`「附件」「往前翻、未读、有用 / 没用」「快捷问题」；`server/test/accountDeletion.test.ts` 覆盖新表。
+
+### 2026-12-11 · 参谋运行时第一步按评审改：写入与结果卡同一事务、等批按小段读库、@ 五位参谋、谁在干什么、易谋自己接活、对话收费开关 · 影响面：新表 `advisor_presence`；`GET …/advisor/messages` 多 `activity`、消息多 `to`；消息 kind 去掉 `decision` / `status`；`to` 收五位核心参谋；worker 连接池与并发
+
+- 缺陷：写进计划和结果卡原来分两步，中间进程没了，重试会把写成的说成「没执行」（写脚本看到已有选题、换题指纹对不上）。改成同一个事务；重试看到结果卡直接返回并再排一次登记。守卫「写进计划之后、活动返回之前出错重试」。
+- 缺陷：批复先写库再发信号，信号丢了流程会一直等到奏折到期才执行。改成每 `approvalPollMinutes`（默认 10 分钟）醒一次读库，信号只是让它早醒；到期按奏折的到期时间判断。守卫「批复的信号丢了」。
+- 接口：`to` 收五位核心参谋（原来 @ 鸣璋直接 400）；@ 易谋由他直接接，@ 还没接上的由诸葛照实说；`to` 随消息存进消息流。读消息流同时带 `activity`（正在输入 / 正在写脚本 / 正在整理），存在新表 `advisor_presence`，调模型前写、干完 / 递奏折 / 失败清，5 分钟没续就不算。批复和过期不再另写消息，状态在奏折上。
+- 对话里的易谋能用 `take_task` 自己接活（记「易谋接下这件事」，权限和奏折照旧），提示词去掉「请老板让诸葛派给你」；一件事做完不再调模型问诸葛（每件省一次请求）；到点开工不再跳过要拍的内容。
+- 对话收费跟老参谋团同一个开关 `advisorRequireJunshiPlan`：开着时要套餐和额度，回完按真实 token 扣一次；任务不扣。
+- worker 自己的 Prisma 连接池默认 3 条、活动并发默认 4（`docs/DEPLOYMENT.md` §5.4）。
+- 测试：`advisor/test/advisor.test.ts` 18 例全绿（Mac mini Node 24，新加写入后重试、信号丢失、@ 参谋、易谋接活、谁在干什么、收费开关）；server / advisor tsc 0 错；server `accountDeletion` + `aiRoutes` 22/22。顺带修了假模型认不出工具成功的问题（原来所有「交回」都走了「没执行」那一支，旧用例没断言到）。
+- 真实模型（本机测试库，OneToken `deepseek-v4.1-flash`，本机 Node 25）：到点开工 → 奏折 → 批准 3/3（13.6–17.6 秒，4 次请求，约 1.06 万输入 / 0.8–1.3 千输出，诸葛不再多一次）；对话移交 3/3（14.6–15.6 秒，3–4 次，4.9–6.8 千输入）；@ 易谋 → 易谋接活 → 奏折 → 批准 3/3（23–27 秒，对话加任务共 7–8 次，1.56–1.84 万输入 / 2.0–2.5 千输出）。补一句提示词（写工具 ok=true 就是已经写好）后又各跑 2 遍全过，交回里不再出现「等老板批」。
+
+### 2026-12-11 · 参谋运行时第一步（诸葛 + 易谋，名单内的开通）· 影响面：新包 `advisor/`（独立 worker）；三张新表；`/api/ops-plan/grants/:id/advisor/*` 四个接口；模型新用途 `advisor`；`token_usage.kind='advisor'`；FeatureFlag `advisor-runtime`
+
+- 照声量AI 仓库 `docs/advisor-agent-architecture.md` §12.1 做：OpenAI Agents SDK（TS，0.22.0）+ Temporal 1.28 + `@temporalio/openai-agents` 2.0.0，独立进程 `advisor/`（要 zod 4），API 进程只加 `@temporalio/client`。工程约束见 `docs/agents/08-backend.md` §8.5。
+- 对话：每份开通一条流程，诸葛可移交给易谋（易谋直接回）或派活（交接单五行）；另外三位参谋没接，诸葛照实说。任务：易谋读资料、读计划、写脚本 / 换题；`confirm` 递奏折等批（批准、驳回、过期），`auto` 直接做留卡；批的时候计划变了就不执行。每天 09:00 到点开工（Temporal Schedule，暂停的跳过）。
+- 新表 `advisor_message` / `advisor_task` / `advisor_memorial`，进 `resetBusinessData`，注销 purge 随开通删（`docs/agents/10-database.md`）。契约 `shared/contracts.d.ts`「参谋运行时第一步」。运营后台模型页多一个用途「参谋运行时」（只接 OpenAI 兼容方言），Token 用量页非用户用量多一栏。
+- 只对 FeatureFlag `advisor-runtime` 的 `payload.grants` 名单开放，名单外 409 `ADVISOR_NOT_ENABLED`、老参谋团对话照旧；Temporal 连不上 503 `ADVISOR_RUNTIME_UNAVAILABLE`，不回落。
+- 测试：`advisor/test/advisor.test.ts` 12 例（本地 Temporal 开发服务 + 假模型：移交、派活批准、重复批复、驳回、过期、等批时重启、干到一半重启、到点开工含暂停、模型失败、请求数上限、名单外、Temporal 连不上），Mac mini Node 24 全绿；server `accountDeletion` + `aiRoutes` 22/22；server / advisor tsc 0 错。
+- 真实模型（本机测试库 `junshi_test_advisor`，OneToken `deepseek-v4.1-flash`，本机 Node 25）：「到点开工 → 易谋写脚本 → 奏折 → 批准 → 写进计划、登记进发件箱」3/3，每遍 14–17 秒、易谋 4 次请求、约 1.02 万输入 / 0.8–1.3 千输出 token，另有诸葛收到做完通知 1 次（约 490 输入，回「无」不说话）；「对话里诸葛移交给易谋」3/3，9–14 秒、3–4 次请求、3.5–5.2 千输入 / 0.6–0.7 千输出 token。三条脚本的标题、5–6 镜和讲的卖点都来自企业资料，没编数字。
+- 还没做 / 没验的记在 `docs/agents/13-todo.md` 顶部。
+
 ### 2026-12-09 · 运营方案：军师在服务端登记制作记录给声量AI · 影响面：新定时任务 `ops-plan-register`；发件箱多一种 `register`；`casefile_order.opsRegisteredHash`（纯加法，需 `db push`）
 
 - 统筹定：制作记录不再等用户打开页面才登记。今天起 8 天内、出好选题、还没发布的任务，由军师调声量AI `POST /api/s2s/ops-plan/productions`（声量AI 2442d739d，§14.10）登记，周日 21:00 就能开周一的工。每条的写法照抄声量AI 前端 `toRegisterTasks`，两边发同一份内容。

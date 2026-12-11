@@ -1293,6 +1293,19 @@ export function structuredBillTokens(o: { ok: boolean; attempts: number; estToke
 }
 
 /**
+ * 第一轮调用就抛错（网络断开、超时、上游 5xx：attempts === 1 且没有结果）时自动再调一次。
+ * 模型答了但没过校验（已经走过修复轮，attempts === 2）不重试；没有可用模型（live=false）也不重试。
+ * 返回第二次的结果，两次都抛错时仍是 attempts === 1，调用方照旧判「暂时不可用」。
+ * 用在用户在等结果的地方（运营方案的诊断、选题、复盘、点评、截图识别），2026-12-10 联调时诊断偶发网络错误要用户手动点重试。
+ */
+export async function retryThrownOnce<T>(call: () => Promise<StructuredOutcome<T>>): Promise<StructuredOutcome<T>> {
+  const first = await call();
+  if (!first.live || first.data != null || first.attempts !== 1) return first;
+  console.warn('[gateway] structured call threw on the first round, retrying once');
+  return call();
+}
+
+/**
  * 结构化生成：文本 → schema 校验；失败则把校验错误回喂、只修复一轮；仍失败返回 null（调用方兜底）。
  * 无真实 provider（含测试/mock）或任何异常 → null，绝不伪造（沿用 extractInsights/completeJson 口径）。
  * 非计费消费者（forces/casefile/knowledgePipeline 等）用这个薄封装即可；计费路径改用 structuredMetered 拿 attempts。

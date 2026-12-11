@@ -40,7 +40,8 @@ export async function opsPlanEnabled(): Promise<boolean> {
 }
 
 export class OpsPlanError extends Error {
-  constructor(message: string, readonly statusCode: number, readonly code: string) { super(message); }
+  /** extra：随错误一起回给客户端的字段（如 REFERENCE_NOT_FOUND 的 missing）。 */
+  constructor(message: string, readonly statusCode: number, readonly code: string, readonly extra?: Record<string, unknown>) { super(message); }
 }
 
 // —— 请求校验 ——

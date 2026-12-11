@@ -64,6 +64,7 @@ repo/
 ├── deploy/             # 部署模板：nginx.conf.example（★分 A 主配置 + B 站点两段，两段都要改）· junshi-api.service · Dockerfile.server · docker-compose.yml · monitoring/
 ├── app/                # 微信原生小程序（weapp-native）+ Taro/React H5（src）+ PC 工作台（src/pc），共享同一后端契约
 ├── server/             # 后端 API：Fastify + Prisma + PostgreSQL + LLM Gateway（src/app.ts 工厂 + test/ 集成测试）
+├── advisor/            # 参谋运行时 worker（OpenAI Agents SDK + Temporal，独立进程，调 server/src 规则函数；§8.5）
 ├── admin/              # 运营后台：Vite + React + TS（DESIGN.md 是设计系统与工程合规真源）
 ├── loadtest/           # 隔离压测：Docker Compose + 内网网关 + k6 只读场景
 └── project/            # 原始高保真原型（设计事实来源，勿改）

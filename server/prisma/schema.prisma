@@ -1234,6 +1234,119 @@ model OpsPlanOutbox {
   @@map("ops_plan_outbox")
 }
 
+/// 参谋运行时（第一步，2026-12-11）：一份开通的消息流。老板说的话、参谋说的话、派活和移交、奏折、批复、结果卡都在这一条流里。
+/// seq 每份开通从 1 往上编；dedupeKey 保证同一步重试不会写两遍（锁 advisormsg:<grantId>）。只追加，不改不删（注销时随开通一并删）。
+model AdvisorMessage {
+  id        String   @id @default(cuid())
+  grantId   String
+  seq       Int
+  dedupeKey String
+  from      String // boss | jun | bian | ip | grow | copy | system
+  kind      String // text | dispatch | handoff | card | memorial | error（第一步存过 decision / status，已不再写）
+  text      String
+  taskId    String? // 属于哪件事（AdvisorTask.id）
+  metaJson  Json?
+  // 变更号：这条已经发出去之后显示又变了（目前只有奏折批复 / 驳回 / 过期）记成这份开通的下一个变更号；0 = 发出后没变过。
+  // 轮询按 changedSince 拿 updated，就能发现旧消息变了（另一台设备批的、到期的）。只在消息锁里分配，提交顺序和号的顺序一致。
+  rev       Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@unique([grantId, seq])
+  @@unique([grantId, dedupeKey])
+  @@index([grantId, rev])
+  @@map("advisor_message")
+}
+
+/// 参谋运行时：任务板。一件事一条，对应一条 Temporal 流程（workflowId 唯一）；状态只由那条流程改。
+model AdvisorTask {
+  id           String    @id @default(cuid())
+  grantId      String
+  dedupeKey    String // 到点开工 make:<内容 id>:<日期>；对话派活 chat:<流程>:<工具调用>；回填叫醒诸葛 review:<周>
+  source       String // schedule | chat | event
+  advisor      String // 交给谁：jun | bian | ip | grow | copy
+  orderId      String? // 关联哪条内容（CasefileOrder.id）
+  sourceSeq    Int? // 对话里派出去或自己接下的：老板那条消息的序号。开工时把那条带的附件（存下的看图结果、文字附件）拼进给参谋的材料
+  title        String
+  briefJson    Json // 交接单五行：goal / basis / decided / deliver / returnTo
+  status       String    @default("queued") // queued（含排队等位置）| running | waiting | done | failed
+  workflowId   String    @unique
+  resultText   String?
+  error        String?
+  requests     Int       @default(0) // 这件事已经发给模型的请求数（上限见 advisor-runtime 开关）
+  inputTokens  Int       @default(0)
+  outputTokens Int       @default(0)
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([grantId, dedupeKey])
+  @@index([grantId, createdAt])
+  @@map("advisor_task")
+}
+
+/// 参谋运行时：奏折。需要老板批的一次工具调用；(workflowId, callId) 唯一。
+/// 批复只认 pending 且没到期的；过期（expired）和已处理（approved / rejected）的不能再批。
+model AdvisorMemorial {
+  id         String    @id @default(cuid())
+  grantId    String
+  taskId     String
+  workflowId String
+  callId     String
+  advisor    String
+  tool       String // write_script | swap_topic
+  orderId    String?
+  argsJson   Json
+  summary    String
+  itemHash   String? // 递奏折时那条内容的指纹：批准时变了就不执行
+  status     String    @default("pending") // pending | approved | rejected | expired
+  reason     String? // 驳回原因，≤ 60 字
+  expiresAt  DateTime
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@unique([workflowId, callId])
+  @@index([grantId, status])
+  @@map("advisor_memorial")
+}
+
+/// 参谋运行时：谁正在输入、在干什么（读消息流时一起带出）。一条流程一行，开始调模型时写、干完 / 递奏折 / 失败时删；
+/// 进程没了删不掉的靠 expiresAt 兜底（读的时候只认没过期的），不会一直挂着「正在输入」。
+model AdvisorPresence {
+  id         String   @id @default(cuid())
+  grantId    String
+  workflowId String   @unique
+  advisor    String // jun | bian
+  text       String // 正在输入 / 正在写脚本 / 正在整理
+  taskId     String?
+  since      DateTime
+  expiresAt  DateTime
+
+  @@index([grantId])
+  @@map("advisor_presence")
+}
+
+/// 参谋运行时：老板读到第几条（只增不减），未读 = 之后参谋和系统发的条数。一份开通一行。
+model AdvisorReader {
+  grantId   String   @id
+  readSeq   Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@map("advisor_reader")
+}
+
+/// 参谋运行时：老板（开通的主人，一份开通只有一位）对一条参谋消息标的有用 / 没用（取消就删掉这一行）。
+model AdvisorFeedback {
+  id        String   @id @default(cuid())
+  grantId   String
+  seq       Int
+  value     String // up | down
+  updatedAt DateTime @updatedAt
+
+  @@unique([grantId, seq])
+  @@map("advisor_feedback")
+}
+
 /// 运营方案制作回执（声量AI → 军师，第三段，声量AI ops-plan-system-design.md §14.4）。防重 (source, receiptId)。
 model OpsPlanReceipt {
   id          String   @id @default(cuid())

@@ -1,0 +1,41 @@
+{
+  "name": "junshi-advisor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "军师 · 参谋运行时（Temporal worker）：OpenAI Agents SDK 跑诸葛和易谋，Temporal 管调度和持久化；业务规则调 ../server 里的函数。",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --env-file=../server/.env.test --import ../server/test/hermeticEnv.mjs --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "trigger:daily": "tsx src/triggerDaily.ts",
+    "dev:stack": "tsx scripts/devStack.ts",
+    "realrun": "tsx scripts/realRun.ts"
+  },
+  "dependencies": {
+    "@openai/agents-core": "0.22.0",
+    "@openai/agents-openai": "0.22.0",
+    "@temporalio/activity": "1.28.0",
+    "@temporalio/client": "1.28.0",
+    "@temporalio/common": "1.28.0",
+    "@temporalio/openai-agents": "2.0.0",
+    "@temporalio/worker": "1.28.0",
+    "@temporalio/workflow": "1.28.0",
+    "openai": "7.72.0",
+    "tsx": "^4.19.2",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@temporalio/testing": "1.28.0",
+    "@types/node": "^22.9.0",
+    "typescript": "^5.6.3"
+  },
+  "overrides": {
+    "@openai/agents-core": "0.22.0",
+    "@openai/agents-openai": "0.22.0"
+  }
+}

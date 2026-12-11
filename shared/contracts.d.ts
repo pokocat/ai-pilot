@@ -4653,6 +4653,8 @@ export interface OpsChatAction {
   /** auto = 按权限直接做；confirm = 等你点。 */
   mode: 'auto' | 'confirm';
   result: string | null;
+  /** 你点确认或「暂不处理」的时间；直接做的动作、还没处理的没有。没做成（failed）的可以再确认一次重试。 */
+  decidedAt?: string | null;
 }
 export interface OpsReplyMeta {
   advisor: OpsAdvisorKey;
@@ -4750,10 +4752,231 @@ export interface OpsTeamView {
     cadence: OpsAdvisorCadence;
   }[];
   /** 今天的协作；最后一项 advisor=null 表示「待你处理」。 */
-  chain: { advisor: OpsAdvisorKey | null; at: string; text: string }[];
+  /**
+   * 今天的协作，按时间排。advisor=null 是你：done=true 是你今天处理过的事（「你 · 10:20 同意易谋的建议」）；
+   * 最后一项 advisor=null 且没有 done 表示「待你处理」。
+   */
+  chain: { advisor: OpsAdvisorKey | null; at: string; text: string; done?: boolean }[];
   upcoming: { key: string; at: string; advisor: OpsAdvisorKey; text: string; paused: boolean }[];
   specialists: OpsSpecialistCard[];
   dataAdvisors: { key: string; name: string; role: string; duty: string; needs: string }[];
 }
 export interface OpsAdvisorSettingWrite { cadence?: OpsAdvisorCadence; grants?: Record<string, 'auto' | 'confirm'>; }
 export interface OpsUpcomingPauseWrite { key: string; paused: boolean; }
+
+/* —— 参谋运行时：消息流、任务板、奏折（docs/agents/08-backend.md §8.5；只对 advisor-runtime 名单里的开通） —— */
+/** 五位核心参谋：诸葛、易谋、鸣璋、青衍、墨言。 */
+export type AdvisorCoreKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+/** 谁说的：老板、五位参谋、系统（方案不在名单里这类提示）。 */
+export type AdvisorSpeaker = 'boss' | AdvisorCoreKey | 'system';
+/**
+ * text 说话（老板的、参谋的）；dispatch 派活 / 接活 / 请别人看一眼（from → to 一句做什么）；handoff 移交（from → to）；card 结果卡；
+ * memorial 奏折（批复不另写消息，状态在 memorial 上，读的时候是最新的；批准后的后续是新消息）；error 没做成。
+ */
+export type AdvisorMessageKind = 'text' | 'dispatch' | 'handoff' | 'card' | 'memorial' | 'error';
+/** 交接单五行。 */
+export interface AdvisorBrief { goal: string; basis: string; decided: string; deliver: string; returnTo: string; }
+
+/**
+ * 结果卡的种类，页面按 type 画。script 脚本、topics 选题、review 周复盘、plan_change 计划调整、copy 文案、reply 评论回复、
+ * campaign 活动建议、persona 人设建议、tone 口吻检查、note 其它整理。
+ * 第一步存下的脚本卡没有 type 字段，读的时候按 script 补上。
+ */
+export type AdvisorCardType = 'script' | 'topics' | 'review' | 'plan_change' | 'copy' | 'reply' | 'campaign' | 'persona' | 'tone' | 'note';
+/** 结果卡：一条脚本（写脚本 / 换选题）。 */
+export interface AdvisorScriptCard {
+  type: 'script';
+  action: 'write' | 'swap';
+  orderId: string;
+  date: string;
+  contentLabel: string;
+  title: string;
+  why: string;
+  points: string[];
+  topics: string[];
+  shots: { visual: string; line: string; seconds: number; shoot: boolean }[];
+  /** 换选题：换掉的那个标题。 */
+  replaced?: string | null;
+}
+/** 选题：给某段日期出的几个选题（还没写进计划时 orderId 为 null）。 */
+export interface AdvisorTopicsCard {
+  type: 'topics';
+  title: string;
+  items: { orderId: string | null; date: string | null; contentLabel: string | null; title: string; why: string }[];
+}
+/** 周复盘：第几周、达标几项、判断和建议的调整（详情页用 GET …/weeks/:week/review）。 */
+export interface AdvisorReviewCard {
+  type: 'review';
+  title: string;
+  week: number;
+  startDate: string;
+  endDate: string;
+  metCount: number;
+  targetCount: number;
+  judgments: { kind: 'effective' | 'improve' | 'hold'; text: string }[];
+  adjustments: { id: string; title: string; desc: string }[];
+}
+/** 计划调整：按复盘改了下一周哪些内容。 */
+export interface AdvisorPlanChangeCard {
+  type: 'plan_change';
+  title: string;
+  week: number;
+  changes: { adjustmentId: string; taskId: string; date: string | null; before: string | null; after: string | null }[];
+}
+/**
+ * 文字类：文案、评论回复、活动建议、人设建议、口吻检查、其它整理。suggestion = true 表示只是建议，没有改任何数据
+ * （要老板自己去改，或者这一项还没有对应的写入）。
+ */
+export interface AdvisorTextCard {
+  type: 'copy' | 'reply' | 'campaign' | 'tone' | 'note';
+  title: string;
+  body: string;
+  items: string[];
+  suggestion: boolean;
+}
+/**
+ * 鸣璋改企业资料里老板的人设 / 口头禅 / 出镜方式（adjust_persona），一张卡可以带几项（老板一句话交代的合成一本奏折）。
+ * title：一项是「改「人设」」，几项是「定人设：人设、口头禅、出镜方式 3 项」。body：一项是新的说法；几项是「人设：…」逐行。items 是为什么改。
+ * entries：改了哪几项、各自的新说法（「去确认」逐项跳到企业资料，确认接口 POST /business-profile/items/:key/confirm）。
+ * itemKey：第一项的 key（只改一项时就是它；保留给只看一项的页面）。
+ * confirmed：true = 老板批过奏折，已记成已确认；false = 直接做的，记成待确认（已经生效，企业资料里挂着待确认，等老板确认或删除）。
+ * 奏折上预览的卡（还没批）confirmed 为 false：那时还没写进去。
+ */
+export interface AdvisorPersonaCard {
+  type: 'persona';
+  title: string;
+  body: string;
+  items: string[];
+  suggestion: false;
+  itemKey: AdvisorPersonaKey;
+  confirmed: boolean;
+  entries: { itemKey: AdvisorPersonaKey; label: string; value: string }[];
+}
+export type AdvisorPersonaKey = Extract<BizProfileItemKey, 'persona' | 'catchphrase' | 'on_camera_style'>;
+export type AdvisorCard = AdvisorScriptCard | AdvisorTopicsCard | AdvisorReviewCard | AdvisorPlanChangeCard | AdvisorTextCard | AdvisorPersonaCard;
+
+export type AdvisorMemorialStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+/** 奏折上别的参谋补的一句意见（附议）。这一步不做，恒为空数组；页面可以先按这个结构留位置。 */
+export interface AdvisorMemorialSecond { advisor: AdvisorCoreKey; text: string; at: string; }
+export interface AdvisorMemorialView {
+  id: string;
+  taskId: string;
+  /** 谁递的。 */
+  advisor: AdvisorCoreKey;
+  /** 要批的是哪个工具（write_script / swap_topic / adjust_plan …），页面不靠它画，画卡片看 card.type。 */
+  tool: string;
+  summary: string;
+  card: AdvisorCard | null;
+  status: AdvisorMemorialStatus;
+  /** 驳回原因，≤ 60 字。 */
+  reason: string | null;
+  expiresAt: string;
+  decidedAt: string | null;
+  seconds: AdvisorMemorialSecond[];
+}
+
+/**
+ * 老板消息带的东西。refs 和老对话同一套（MessageRef；图片先 POST /chat/image-upload 拿 id，kind='image'，
+ * 历史消息里的图按 id 从 GET /api/studio-web/references/:id 取）；texts 是粘贴进来超过 2000 字、不进输入框的长文字，
+ * 读的时候原文带回。参谋看图片靠看图模型先读一遍，看文字附件每份最多读前 8000 字、合计 16000 字，超了会在给参谋的材料里写明截断。
+ */
+export interface AdvisorTextAttachment { name: string; text: string; }
+export interface AdvisorTextAttachmentView { name: string; text: string; chars: number; }
+/** 老板对一条参谋消息的评价：有用 / 没用，没标是 null。 */
+export type AdvisorFeedbackValue = 'up' | 'down';
+export interface AdvisorMessage {
+  /** 这份开通内从 1 往上编。 */
+  seq: number;
+  from: AdvisorSpeaker;
+  kind: AdvisorMessageKind;
+  text: string;
+  taskId: string | null;
+  at: string;
+  /** 老板的消息：点名给谁（没点名 null）；dispatch / handoff：交给谁。其余 null。 */
+  to: AdvisorCoreKey | null;
+  /** 老板的消息带的引用（图片等），没有是空数组。 */
+  refs: MessageRef[];
+  /** 老板的消息带的长文字附件，没有是空数组。 */
+  texts: AdvisorTextAttachmentView[];
+  /** 参谋的消息（from 是五位之一）：老板本人标的有用 / 没用；其它消息恒 null。 */
+  feedback: AdvisorFeedbackValue | null;
+  /** kind = card 时有。 */
+  card?: AdvisorCard | null;
+  /** kind = memorial 时有，状态是读的时候的最新状态。 */
+  memorial?: AdvisorMemorialView | null;
+  /** kind = dispatch 时有。 */
+  brief?: AdvisorBrief | null;
+}
+/** 谁正在输入、在干什么。干完、递了奏折、失败都会清掉；进程没了清不掉的最多挂 5 分钟。 */
+export interface AdvisorActivity {
+  advisor: AdvisorCoreKey;
+  /** 用户看得懂的话：正在输入 / 正在写脚本 / 正在整理 / 正在复盘 …。 */
+  text: string;
+  since: string;
+  taskId: string | null;
+}
+/**
+ * 未读：老板读到第几条（POST …/advisor/read 上报，只增不减），之后参谋和系统发的条数；老板自己发的不算。
+ * latest 是最新一条参谋消息（不管读没读），给手机悬浮按钮弹出的那句话用，text 是前 40 字。
+ */
+export interface AdvisorUnread {
+  readSeq: number;
+  count: number;
+  latest: { seq: number; advisor: AdvisorCoreKey; text: string; at: string } | null;
+}
+/**
+ * GET …/advisor/messages?after=<seq> | before=<seq> &limit=<n>（limit 默认 100，最多 200）：
+ * 都不带 = 最新一页；after = 比它新的（轮询）；before = 比它旧的一页（往前翻）。hasMore = 这一页前面还有更旧的。
+ * activity、unread 是读的这一刻的状态。
+ * 旧消息变了（奏折在别处批复 / 驳回 / 到期）：rev 是这份开通现在的变更号（只增，0 = 还没变过）；
+ * 轮询带 &changedSince=<上次拿到的 rev>，updated 给出那之后显示变了的旧消息（整条重给，按 seq 替换；messages 里已有的不重复给；最多 200 条）。
+ * 不带 changedSince 时 updated 为空。有用 / 没用不算变更（老板自己标的，页面本地已知）。
+ */
+export interface AdvisorMessagesView {
+  messages: AdvisorMessage[];
+  lastSeq: number;
+  hasMore: boolean;
+  rev: number;
+  updated: AdvisorMessage[];
+  activity: AdvisorActivity[];
+  unread: AdvisorUnread;
+}
+/**
+ * POST …/advisor/messages。同一 clientRequestId 重发返回原来那条（replay=true），不再记一次条数。
+ * to：@ 了谁（五位核心参谋之一）。不带由诸葛判断交给谁；带了由那位直接接话。
+ * text ≤ 2000 字；refs ≤ 9 份（图片 ≤ 9 张，合计 ≤ 24MB，图片要是本人传的，取不到回 422 REFERENCE_NOT_FOUND + missing）；
+ * texts ≤ 3 份、每份 ≤ 30000 字。
+ */
+export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: AdvisorCoreKey; refs?: MessageRef[]; texts?: AdvisorTextAttachment[]; }
+export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; }
+/** POST …/advisor/read：读到第几条。比库里的小就不动。 */
+export interface AdvisorReadRequest { seq: number; }
+export interface AdvisorReadResult { unread: AdvisorUnread; }
+/** PUT …/advisor/messages/:seq/feedback：标有用 / 没用，value = null 取消。只能标参谋的消息。 */
+export interface AdvisorFeedbackRequest { value: AdvisorFeedbackValue | null; }
+export interface AdvisorFeedbackResult { seq: number; feedback: AdvisorFeedbackValue | null; }
+/** GET …/advisor/quick-asks：输入框上方的快捷问题，按当前计划拼，每位最多 2 条（和老对话的 quickAsks 同一套）。 */
+export interface AdvisorQuickAsksView { quickAsks: { advisor: AdvisorCoreKey; text: string }[]; }
+/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。 */
+export interface AdvisorDecisionRequest { approve: boolean; reason?: string; }
+export type AdvisorTaskStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed';
+export interface AdvisorTaskView {
+  id: string;
+  /** schedule 到点开工；chat 对话里派的 / 接的；event 事件叫醒（老板回填了一周数据、发来要回复的评论）。 */
+  source: 'schedule' | 'chat' | 'event';
+  advisor: AdvisorCoreKey;
+  orderId: string | null;
+  /** 对话里派的 / 接的：老板哪一条消息引出的（那条带的附件会拼进参谋的材料）；其他来源为 null。 */
+  sourceSeq: number | null;
+  title: string;
+  brief: AdvisorBrief;
+  /** queued 包括同一份开通同时在跑的件数到上限、在排队的。 */
+  status: AdvisorTaskStatus;
+  resultText: string | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  memorials: AdvisorMemorialView[];
+}
+export interface AdvisorTasksView { tasks: AdvisorTaskView[]; }

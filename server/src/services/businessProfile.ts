@@ -562,8 +562,8 @@ export async function putUserValues(user: Actor, entries: Array<[BizItemDef, str
   return ids;
 }
 
-/** 对话里随口说的：记成待确认，不动已确认值和列。 */
-export async function putChatValue(user: Actor, def: BizItemDef, text: string, sessionId: string): Promise<void> {
+/** 对话里随口说的：记成待确认，不动已确认值和列。sessionId：老对话的会话；参谋运行时没有会话，传 null。 */
+export async function putChatValue(user: Actor, def: BizItemDef, text: string, sessionId: string | null): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await lockKey(tx, user.id, def.factKey);
     const current = await activeIn(tx, user, def.factKey);

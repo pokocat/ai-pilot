@@ -25,9 +25,13 @@ import { normalizeThinkingBudget, normalizeThinkingMode } from '../llm/thinking.
 import type { AiProvider } from '../llm/schema.js';
 
 /** 用途。三期的主要功能收益就是这一层——旧结构只有「一个全局配置」。 */
-export type AiPurpose = 'chat' | 'deliverable' | 'aux' | 'embedding' | 'rerank' | 'moderation';
+/**
+ * advisor：参谋运行时（advisor/ 包，2026-12-11）。走 OpenAI 兼容的 Chat Completions + 工具调用，
+ * 端点必须在兼容接口上支持 tools；没配这条路由时参谋运行时的任务显式失败，不回落到 chat。
+ */
+export type AiPurpose = 'chat' | 'deliverable' | 'aux' | 'embedding' | 'rerank' | 'moderation' | 'advisor';
 
-export const PURPOSES: AiPurpose[] = ['chat', 'deliverable', 'aux', 'embedding', 'rerank', 'moderation'];
+export const PURPOSES: AiPurpose[] = ['chat', 'deliverable', 'aux', 'embedding', 'rerank', 'moderation', 'advisor'];
 
 export interface RouteEndpoint {
   id: string;

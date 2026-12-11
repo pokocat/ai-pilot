@@ -9,7 +9,8 @@ import { z } from 'zod';
 import type { OpsContentType, OpsPlanTopicsResult } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { now, dateKey } from './clock.js';
-import { structuredMetered } from '../llm/gateway.js';
+import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
+import type { UsageMeta } from './usage.js';
 import { CHAT_TIMEOUT_MS } from '../llm/providerTimeouts.js';
 import { OPS_MATERIAL_LABEL, OPS_MODEL_DAILY_LIMIT, OPS_METRIC_LABELS, OPS_OPEN_STATUSES, opsContentLabel, opsFormatText } from '../data/opsPlan.js';
 import { profileSnapshot } from './businessProfile.js';
@@ -18,6 +19,7 @@ import { gatherEvidence, missingOf, verifyBasis, type Evidence } from './opsDiag
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, statusOf, userGrant, type OrderRow, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { isFeatureEnabled } from './featureFlag.js';
+import { advisorGrantList } from './advisorFlag.js';
 import { queueRegistrationsQuietly } from './opsRegister.js';
 
 type Actor = { id: string; tenantId: string };
@@ -42,11 +44,11 @@ const TopicItem = z.object({
 });
 const TopicsSchema = z.object({ tasks: z.array(z.unknown()).max(40) });
 type TopicsRaw = z.infer<typeof TopicsSchema>;
-export type TopicsModel = (args: { system: string; user: string }) => Promise<{ data: TopicsRaw | null; attempts: number; live: boolean }>;
+export type TopicsModel = (args: { system: string; user: string; usageMeta?: UsageMeta }) => Promise<{ data: TopicsRaw | null; attempts: number; live: boolean }>;
 
 const MODEL_CHARS = 14_000;
 const defaultModel: TopicsModel = (args) => structuredMetered(TopicsSchema, {
-  system: args.system, user: args.user, maxChars: MODEL_CHARS + 200, maxTokens: 6000, allowAux: false,
+  system: args.system, user: args.user, maxChars: MODEL_CHARS + 200, maxTokens: 6000, allowAux: false, usageMeta: args.usageMeta,
   // 一周 7 条连脚本要几千 token：走全局缺省（线上 60s）会在上游慢时整单超时（2026-12-09 真实模型验证，
   // 便宜模型 20–190 秒）。给到对话的 150s，仍在 nginx 180s 之内；出选题都在请求里同步跑。
   timeoutMs: CHAT_TIMEOUT_MS,
@@ -59,7 +61,8 @@ const promptCache = new Map<string, string>();
 export function loadOpsPrompt(name: string): string {
   const hit = promptCache.get(name);
   if (hit) return hit;
-  for (const p of [resolve(process.cwd(), 'prompts', name), resolve(process.cwd(), 'server', 'prompts', name)]) {
+  // 第三个是参谋运行时的 worker：它在 advisor/ 目录下跑，周复盘、按复盘重出选题也走这里读提示词。
+  for (const p of [resolve(process.cwd(), 'prompts', name), resolve(process.cwd(), 'server', 'prompts', name), resolve(process.cwd(), '..', 'server', 'prompts', name)]) {
     try {
       const t = readFileSync(p, 'utf8').trim();
       if (t) { promptCache.set(name, t); return t; }
@@ -189,6 +192,8 @@ export interface TopicRunOptions {
   skipReserve?: boolean;
   /** 周调整：已做好、还没发布的（待确认 / 已确认）也改选题，之后放回待确认。 */
   includeMade?: boolean;
+  /** 记账口径（参谋运行时给；不给 = 照旧记成 aux）。 */
+  usageMeta?: UsageMeta;
 }
 
 /** 生成并核对，返回每条任务的新选题；不写库。模型失败抛 503 / 502。 */
@@ -215,14 +220,16 @@ export async function draftTopics(row: OpsPlanGrant, week: number, opts: TopicRu
   const usedTitles = rows.filter((o) => !targetIds.has(o.id) && o.opsTopicJson)
     .map((o) => (o.opsTopicJson as unknown as StoredTopic).title).slice(-60);
 
-  const out = await topicsModel({
+  const args = {
     system: loadOpsPrompt('ops-plan-topics.md'),
     user: buildPrompt({
       grant: row, ev, missing, stageName: stages[stageIdx]?.name ?? '', stageMetrics: stages[stageIdx]?.metrics ?? [],
       rules: rulesFor(snapshot.rules ?? [], types), targets, lastWeek, usedTitles, directions: opts.directions ?? [],
       bossSaid: await bossSaid(user, row.id),
     }),
-  });
+    usageMeta: opts.usageMeta,
+  };
+  const out = await retryThrownOnce(() => topicsModel(args));
   if (!out.live) throw new OpsPlanError('出选题的服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new OpsPlanError('出选题的服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
@@ -330,8 +337,11 @@ export async function scanOpsTopics(): Promise<number> {
   if (!(await isFeatureEnabled('ops-plan'))) return 0;
   const clock = shanghaiClock(now());
   const grants = await prisma.opsPlanGrant.findMany({ where: { status: 'active', userId: { not: null }, startAt: { not: null } }, take: 200, orderBy: { appliedAt: 'asc' } });
+  // 参谋运行时名单里的开通：选题和脚本由易谋按「到点开工」写（docs/agents/08-backend.md §8.5），这里不再各做一遍。
+  const runtime = new Set(await advisorGrantList());
   let done = 0;
   for (const g of grants) {
+    if (runtime.has(g.id)) continue;
     if (g.endAt && dateKey(g.endAt) < clock.date) continue;
     const tried = (g.topicAutoJson as { date?: string; weeks?: number[] } | null) ?? null;
     const triedWeeks = tried?.date === clock.date ? tried.weeks ?? [] : [];

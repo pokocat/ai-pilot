@@ -48,7 +48,7 @@ export const ACCOUNT_DELETION_POLICY = {
     // purge 时只断开与本地账号的关联（见 redactRetained）。identityUid 是跨产品化名标识，对账必需。
     'ExternalPlanGrant',
     // 声量AI 运营方案的开通（2026-12-10）：同上是对方的订单账，保留行、订单号与金额，purge 时断开本地账号；
-    // 跟着这份开通存的复盘、参谋设置、暂停项是这个人的经营数据与偏好，一并删（见 redactRetained）。
+    // 跟着这份开通存的复盘、参谋设置、暂停项、参谋运行时的消息流 / 任务板 / 奏折是这个人的经营数据与偏好，一并删（见 redactRetained）。
     'OpsPlanGrant',
   ],
   identity: ['User', 'Tenant'],
@@ -150,6 +150,13 @@ async function redactRetained(tx: Tx, userId: string, tenantId: string, deleteTe
     await tx.opsPlanWeekReview.deleteMany({ where: { grantId: { in: opsGrantIds } } });
     await tx.opsAdvisorSetting.deleteMany({ where: { grantId: { in: opsGrantIds } } });
     await tx.opsUpcomingPause.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    // 参谋运行时（2026-12-11）：消息流、任务板、奏折都是这个人和参谋团的对话与安排，随开通一并删。
+    await tx.advisorMessage.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorPresence.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorReader.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorFeedback.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorMemorial.deleteMany({ where: { grantId: { in: opsGrantIds } } });
+    await tx.advisorTask.deleteMany({ where: { grantId: { in: opsGrantIds } } });
   }
   await tx.opsPlanGrant.updateMany({
     where: { userId },

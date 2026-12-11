@@ -442,7 +442,11 @@ async function execute(user: Actor, row: OpsPlanGrant, sessionId: string, a: Ops
 }
 
 async function runAction(user: Actor, row: OpsPlanGrant, messageId: string, sessionId: string, from: OpsChatAction['mode'], note?: string): Promise<OpsChatAction | null> {
-  const claimed = await patchAction(messageId, (a) => (a.state === 'pending' && a.mode === from ? { ...a, state: 'running' } : null));
+  // 「先问你」的动作没做成（failed）时，你可以再点一次重试；直接做的动作不在这里重试。
+  // decidedAt 记你点的时间，参谋团页的「今天的协作」靠它画「你 · 10:20 …」这一步。
+  const open = (a: OpsChatAction) => a.state === 'pending' || (from === 'confirm' && a.state === 'failed');
+  const claimed = await patchAction(messageId, (a) => (open(a) && a.mode === from
+    ? { ...a, state: 'running', ...(from === 'confirm' ? { decidedAt: now().toISOString() } : {}) } : null));
   if (!claimed) return null;
   try {
     const result = await execute(user, row, sessionId, claimed, note);
@@ -476,9 +480,11 @@ export async function decideAction(user: Actor, grantId: string, messageId: stri
   });
   const a = (m?.contentJson as unknown as ChatReply | null)?.ops?.action;
   if (!m || !a) throw new OpsPlanError('这条消息没有要处理的事', 404, 'OPS_ACTION_NOT_FOUND');
-  if (a.mode !== 'confirm' || a.state !== 'pending') throw new OpsPlanError('这件事已经处理过了', 409, 'OPS_ACTION_SETTLED');
+  // 没做成的（failed）也能再处理：重试或暂不处理。
+  const open = (x: OpsChatAction) => x.state === 'pending' || x.state === 'failed';
+  if (a.mode !== 'confirm' || !open(a)) throw new OpsPlanError('这件事已经处理过了', 409, 'OPS_ACTION_SETTLED');
   if (parsed.data.decision === 'reject') {
-    const done = await patchAction(m.id, (x) => (x.state === 'pending' ? { ...x, state: 'rejected' } : null));
+    const done = await patchAction(m.id, (x) => (open(x) ? { ...x, state: 'rejected', result: null, decidedAt: now().toISOString() } : null));
     if (!done) throw new OpsPlanError('这件事已经处理过了', 409, 'OPS_ACTION_SETTLED');
   } else {
     if (row.status !== 'active') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
