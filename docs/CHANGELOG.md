@@ -6,6 +6,12 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时本机联调脚本
+
+- `advisor/scripts/devStack.ts`（`npm run dev:stack`）：一个前台进程起本机 Temporal 开发服务（127.0.0.1:7233 / default，控制台 :8233）和参谋 worker，收信号两个都收干净；只用于本机联调。
+- `server/scripts/advisorDevPrepare.ts`（`npm run advisor:dev-prepare -- <开通 id>`）：给联调库配 `advisor` 路由（指到 OPENAI_* 环境变量的端点）、开 `advisor-runtime` 并加名单、打印五位参谋权限；幂等，不动结构、不删业务数据、不打印 key。
+- 影响面：只加脚本和 npm script，运行时代码不变。用法见 `docs/agents/11-build-run-verify.md` 参谋运行时一节。
+
 ### 2026-12-11 · 参谋运行时第二步 B：鸣璋、青衍、墨言接上，诸葛自己做复盘和调整，回填叫醒诸葛，转手和同时干活有上限 · 影响面：`advisor_task.source` 多 `event`、`advisor` 收五位、多 `sourceSeq`；`advisor_message` 多 `rev`；`ADVISOR_DEFAULTS` 多 `taskConcurrency` / `maxConsults` / `queuePollSeconds`；名单里的开通不再跑 `ops-plan-topics` 和回填后的老自动复盘；`loadOpsPrompt` 多找 `../server/prompts`；新提示词 `server/prompts/advisor-{ip,grow,copy}.md`
 
 - 五位都接上：对话里 @ 谁由谁直接接，没 @ 由诸葛接、问到谁那一摊移交给谁（`transfer_to_<key>`）；诸葛 `assign_task` 派给任意一位（含自己），另外四位 `take_task` 自己接。去掉「还没接上」的说法。

@@ -282,6 +282,7 @@ WEAPP_APP_MODE=server WEAPP_APP_API=https://你的域名/api npm run build:weapp
 
 - 依赖：`cd advisor && npm ci`（另需 `server/` 已 `npm ci` + `prisma generate`，worker 直接引 `server/src`）。Node 24。
 - 起 worker：`TEMPORAL_ADDRESS=… DATABASE_URL=… npm start`（tsx 跑源码；启动时建每天 09:00 的定时）；立刻跑一次到点开工：`npm run trigger:daily`。API 进程要同样的 `TEMPORAL_ADDRESS` 才能发信号。
+- **本机联调**（只限本机库）：`cd advisor && DATABASE_URL=… node --import tsx scripts/devStack.ts`（或 `npm run dev:stack`）一个前台进程里起 Temporal 开发服务（固定 `127.0.0.1:7233`、namespace `default`，控制台 `:8233`，数据存 `advisor/.devstack/temporal.db`，`ADVISOR_DEV_TEMPORAL_DB=memory` 不落盘）再起 worker；SIGTERM/SIGINT 先停 worker 再关 Temporal。API 进程配 `TEMPORAL_ADDRESS=127.0.0.1:7233`（别写 localhost，可能先解析到 ::1）。联调库准备：`cd server && DATABASE_URL=… OPENAI_BASE_URL=… OPENAI_MODEL=… OPENAI_API_KEY=… npm run advisor:dev-prepare -- <开通 id>`——建 / 更新 `advisor` 路由（标签「联调-参谋」，已有别的主端点默认不动，`--replace-advisor-route` 才换；aux/chat 没路由时本来就走环境变量，不建）、开 `advisor-runtime` 并把这份开通加进名单（只加不删）、打印五位参谋的权限；不给 id 只列 active 开通、不写库；不动库结构、不打印 key。
 - 类型检查：`cd advisor && npx tsc -p tsconfig.json --noEmit`（会连带检查它引到的 `server/src`）。
 - 测试：`cd advisor && DATABASE_URL=…/junshi_test_advisor npm test`（吃 `server/.env.test` + hermetic；`@temporalio/testing` 首次会下载 Temporal 开发服务二进制；12 例约 30 秒）。用自己的库，别用共享的 `junshi_test`。
 - 真实模型走通：`advisor/scripts/realRun.ts`，只在本机测试库跑（库名不含 `junshi_test` 拒跑），key 从 `ADVISOR_REAL_KEY_FILE`（默认 `~/.onetoken/aistar-deepseek`）按路径读，只写进测试库路由、跑完删掉，不打印、不放到 Mini。

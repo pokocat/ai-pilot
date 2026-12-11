@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --env-file=../server/.env.test --import ../server/test/hermeticEnv.mjs --import tsx --test --test-concurrency=1 test/*.test.ts",
     "trigger:daily": "tsx src/triggerDaily.ts",
+    "dev:stack": "tsx scripts/devStack.ts",
     "realrun": "tsx scripts/realRun.ts"
   },
   "dependencies": {

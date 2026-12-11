@@ -16,6 +16,7 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx prisma/seed.ts",
     "db:grant-test-plan": "tsx scripts/grantTestPlan.ts",
+    "advisor:dev-prepare": "tsx scripts/advisorDevPrepare.ts",
     "db:backfill-plan-commercial": "tsx scripts/backfillPlanCommercial.ts",
     "db:prewarm-session-digests": "tsx scripts/prewarmSessionDigests.ts",
     "db:upgrade-poster-prompt": "tsx scripts/upgradePosterPrompt.ts",
