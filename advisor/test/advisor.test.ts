@@ -1023,7 +1023,10 @@ describe('参谋运行时', () => {
     assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
     await doneTask(grantId);
     assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1, '只递一本');
-    const c = cardOf((await messages(grantId)).find((x) => x.kind === 'card')!) as { confirmed: boolean; entries: unknown[] };
+    const cardMsg = (await messages(grantId)).find((x) => x.kind === 'card')!;
+    const c = cardOf(cardMsg) as { confirmed: boolean; entries: unknown[] };
+    // 回给模型的结果说清批过的已是已确认，收尾不要再让老板去确认。
+    assert.match(String((cardMsg.metaJson as { result?: { note?: string } }).result?.note), /不用老板再去企业资料确认/);
     assert.equal(c.confirmed, true);
     assert.equal(c.entries.length, 3);
     const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });

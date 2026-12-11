@@ -710,7 +710,12 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
           else await putChatValue(user, def, value, null);
         }
       } catch (e) { return fail(e); }
-      const result: Done = { ok: true, keys: a.entries.map((e) => e.key), confirmed: approved };
+      // 回给模型说清是哪种：批过的已经是已确认，不要再让老板去确认（2026-12-11 联调：批准后鸣璋还说「你在企业资料里点确认就正式生效」）。
+      const result: Done = {
+        ok: true, keys: a.entries.map((e) => e.key), confirmed: approved,
+        note: approved ? '老板已经批准，这几项已经记成已确认、已经生效，不用老板再去企业资料确认，收尾时不要提确认'
+          : '直接做的：这几项记成了待确认（已经生效），收尾时提醒老板在企业资料里确认',
+      };
       const names = defs.map((d) => `「${d.def.label}」`).join('');
       const text = defs.length === 1
         ? (approved ? `${names}已经改成：${defs[0].value}。` : `${names}记成：${defs[0].value}，等你在企业资料里确认。`)
