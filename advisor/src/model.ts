@@ -6,7 +6,7 @@ import { Context } from '@temporalio/activity';
 import type { Model, ModelProvider, ModelRequest, ModelResponse, StreamEvent } from '@openai/agents-core';
 import { OpenAIChatCompletionsModel } from '@openai/agents-openai';
 import OpenAI from 'openai';
-import { ADVISOR_PRESENCE_TTL_MS, advisorLimits, board, prisma, recordTokenUsage, resolveRoute } from './bridge.js';
+import { ADVISOR_CORE_KEYS, ADVISOR_PRESENCE_TTL_MS, advisorLimits, board, prisma, recordTokenUsage, resolveRoute, type AdvisorKey } from './bridge.js';
 
 export interface InnerModel { model: Model; provider: string; name: string }
 /** 测试 seam：换成假模型（按脚本返回工具调用）。真实路径不走它。 */
@@ -23,23 +23,25 @@ async function routeModel(): Promise<InnerModel> {
   return { model: new OpenAIChatCompletionsModel(client, ep.model), provider: ep.provider, name: ep.model };
 }
 
-interface Owner { grantId: string; taskId: string | null; orderId: string | null; userId: string | null; tenantId: string | null }
+interface Owner { grantId: string; taskId: string | null; orderId: string | null; taskAdvisor: string | null; userId: string | null; tenantId: string | null }
 
 /** 流程编号 → 开通、事。advisor-chat-<开通> / advisor-task-<事>。 */
 async function ownerOf(workflowId: string): Promise<Owner | null> {
   let grantId: string | null = null;
   let taskId: string | null = null;
   let orderId: string | null = null;
+  let taskAdvisor: string | null = null;
   if (workflowId.startsWith('advisor-chat-')) grantId = workflowId.slice('advisor-chat-'.length);
   else if (workflowId.startsWith('advisor-task-')) {
     taskId = workflowId.slice('advisor-task-'.length);
-    const t = await prisma.advisorTask.findUnique({ where: { id: taskId }, select: { grantId: true, orderId: true } });
+    const t = await prisma.advisorTask.findUnique({ where: { id: taskId }, select: { grantId: true, orderId: true, advisor: true } });
     grantId = t?.grantId ?? null;
     orderId = t?.orderId ?? null;
+    taskAdvisor = t?.advisor ?? null;
   }
   if (!grantId) return null;
   const g = await prisma.opsPlanGrant.findUnique({ where: { id: grantId }, select: { userId: true, tenantId: true } });
-  return { grantId, taskId, orderId, userId: g?.userId ?? null, tenantId: g?.tenantId ?? null };
+  return { grantId, taskId, orderId, taskAdvisor, userId: g?.userId ?? null, tenantId: g?.tenantId ?? null };
 }
 
 export class RequestCapError extends Error {
@@ -49,7 +51,7 @@ export class RequestCapError extends Error {
 export class JunshiAdvisorModelProvider implements ModelProvider {
   async getModel(modelName?: string): Promise<Model> {
     const workflowId = Context.current().info.workflowExecution?.workflowId ?? '';
-    const advisor = modelName === 'jun' ? 'jun' : 'bian';
+    const advisor: AdvisorKey = (ADVISOR_CORE_KEYS as readonly string[]).includes(modelName ?? '') ? modelName as AdvisorKey : 'bian';
     const owner = await ownerOf(workflowId);
     const inner = await (fakeFactory ?? routeModel)();
     return {
@@ -59,8 +61,9 @@ export class JunshiAdvisorModelProvider implements ModelProvider {
           if ((await board.countTaskRequest(owner.taskId, cap)) == null) throw new RequestCapError(cap);
         }
         if (owner) {
-          // 对话里是在回老板；一件事里写的是某一条的脚本就说写脚本，别的说整理。不出工具名。
-          const text = !owner.taskId ? '正在输入' : owner.orderId ? '正在写脚本' : '正在整理';
+          // 对话里是在回老板；一件事里：被请来看一眼的说帮忙看，写的是某一条的脚本就说写脚本，别的说整理。不出工具名。
+          const text = !owner.taskId ? '正在输入' : owner.taskAdvisor && owner.taskAdvisor !== advisor ? '正在帮忙看'
+            : owner.orderId && advisor === 'bian' ? '正在写脚本' : '正在整理';
           await board.setAdvisorPresence({ grantId: owner.grantId, workflowId, advisor, text, taskId: owner.taskId, ttlMs: ADVISOR_PRESENCE_TTL_MS });
         }
         const res = await inner.model.getResponse(request);

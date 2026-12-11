@@ -18,6 +18,7 @@ import { gatherEvidence, missingOf, verifyBasis, type Evidence } from './opsDiag
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, statusOf, userGrant, type OrderRow, type StoredTopic } from './opsPlanGrant.js';
 import { weekOf, weekRange } from './opsSchedule.js';
 import { isFeatureEnabled } from './featureFlag.js';
+import { advisorGrantList } from './advisorFlag.js';
 import { queueRegistrationsQuietly } from './opsRegister.js';
 
 type Actor = { id: string; tenantId: string };
@@ -59,7 +60,8 @@ const promptCache = new Map<string, string>();
 export function loadOpsPrompt(name: string): string {
   const hit = promptCache.get(name);
   if (hit) return hit;
-  for (const p of [resolve(process.cwd(), 'prompts', name), resolve(process.cwd(), 'server', 'prompts', name)]) {
+  // 第三个是参谋运行时的 worker：它在 advisor/ 目录下跑，周复盘、按复盘重出选题也走这里读提示词。
+  for (const p of [resolve(process.cwd(), 'prompts', name), resolve(process.cwd(), 'server', 'prompts', name), resolve(process.cwd(), '..', 'server', 'prompts', name)]) {
     try {
       const t = readFileSync(p, 'utf8').trim();
       if (t) { promptCache.set(name, t); return t; }
@@ -331,8 +333,11 @@ export async function scanOpsTopics(): Promise<number> {
   if (!(await isFeatureEnabled('ops-plan'))) return 0;
   const clock = shanghaiClock(now());
   const grants = await prisma.opsPlanGrant.findMany({ where: { status: 'active', userId: { not: null }, startAt: { not: null } }, take: 200, orderBy: { appliedAt: 'asc' } });
+  // 参谋运行时名单里的开通：选题和脚本由易谋按「到点开工」写（docs/agents/08-backend.md §8.5），这里不再各做一遍。
+  const runtime = new Set(await advisorGrantList());
   let done = 0;
   for (const g of grants) {
+    if (runtime.has(g.id)) continue;
     if (g.endAt && dateKey(g.endAt) < clock.date) continue;
     const tried = (g.topicAutoJson as { date?: string; weeks?: number[] } | null) ?? null;
     const triedWeeks = tried?.date === clock.date ? tried.weeks ?? [] : [];

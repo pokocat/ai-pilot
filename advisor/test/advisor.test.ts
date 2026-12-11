@@ -1,7 +1,8 @@
-// 参谋运行时（第一步）：假模型 + 本地 Temporal 开发服务 + 军师测试库。
+// 参谋运行时：假模型 + 本地 Temporal 开发服务 + 军师测试库。
 // 假模型不看「第几次被调」，只看请求里已经有哪些工具结果来决定下一步（无状态），所以重启 worker、几件事同时跑都不会乱。
 // 覆盖：对话移交、@ 参谋、易谋自己接活、派活、批准、驳回（不执行、不登记）、重复批复、过期、批复信号丢了、等批时重启、干到一半重启、
-// 写完没来得及返回就重试、到点开工（含暂停）、谁在干什么、模型失败显式失败、请求数上限、收费开关、名单外走老路、Temporal 连不上回明确错误码。
+// 写完没来得及返回就重试、到点开工（含暂停）、谁在干什么、模型失败显式失败、请求数上限、收费开关、名单外走老路、Temporal 连不上回明确错误码；
+// 第二步：鸣璋 / 青衍 / 墨言对话和接活出卡、涉及价格的回复先问老板、回填叫醒诸葛复盘并调整下一周、名单里不跑老的定时选题、请别人看的次数上限、同时干活的上限。
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
@@ -13,7 +14,9 @@ import { __resetPlanGate } from '../../server/src/services/planGate.js';
 import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
 import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
 import { dateKey } from '../../server/src/services/clock.js';
-import { addDays } from '../../server/src/services/opsSchedule.js';
+import { addDays, mondayOf } from '../../server/src/services/opsSchedule.js';
+import { __setOpsTopicsModelForTest, scanOpsTopics, type TopicsModel } from '../../server/src/services/opsTopics.js';
+import { __setOpsWeeklyModelForTest } from '../../server/src/services/opsWeekly.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
 import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
 import { __setAdvisorModelForTest } from '../src/model.js';
@@ -40,13 +43,15 @@ async function restartWorker(): Promise<void> {
 
 // —— 假模型 ——
 
-type Who = 'jun' | 'bian';
+type Who = 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+const WHO: [string, Who][] = [['你是诸葛', 'jun'], ['你是易谋', 'bian'], ['你是鸣璋', 'ip'], ['你是青衍', 'grow'], ['你是墨言', 'copy']];
 type Brain = (req: ModelRequest, who: Who) => unknown[] | Promise<unknown[]>;
 let brain: Brain = () => say('（没有设脚本）');
 const calls: { who: Who; at: number }[] = [];
 const fake: Model = {
   async getResponse(req: ModelRequest): Promise<ModelResponse> {
-    const who: Who = String(req.systemInstructions ?? '').startsWith('你是诸葛') ? 'jun' : 'bian';
+    const sys = String(req.systemInstructions ?? '');
+    const who: Who = WHO.find(([p]) => sys.startsWith(p))?.[1] ?? 'bian';
     calls.push({ who, at: Date.now() });
     const output = await brain(req, who);
     return { usage: new Usage({ requests: 1, inputTokens: 100, outputTokens: 20, totalTokens: 120 }), output: output as ModelResponse['output'], responseId: `r${calls.length}` };
@@ -99,11 +104,12 @@ const PLAN = {
   rules: [{ text: '开头三秒说清楚给谁看', scope: 'all', source: '官方' }],
 };
 let n = 0;
-async function openGrant(): Promise<{ token: string; grantId: string }> {
+/** startDate：方案从哪天开始（北京时间早上 9 点）；不给就是现在。 */
+async function openGrant(startDate?: string): Promise<{ token: string; grantId: string }> {
   const token = await login(uniquePhone(), '测试老板');
   const uid = `uid-adv-${Date.now()}-${++n}`;
   await prisma.user.update({ where: { id: token }, data: { identityUid: uid } });
-  const start = new Date();
+  const start = startDate ? new Date(`${startDate}T09:00:00+08:00`) : new Date();
   const body = {
     source: 'studio', orderNo: `ro-adv-${Date.now()}-${n}`, openingId: `opo_adv_${n}`, identityUid: uid,
     planId: 'official-90d', planKind: 'official', versionId: `opv_adv_${n}`, versionNumber: 1, planName: '官方 90 天增长方案',
@@ -119,9 +125,9 @@ async function allow(grantIds: string[], extra: Record<string, unknown> = {}): P
   await setFeatureFlagPayload('advisor-runtime', { grants: grantIds, idleMinutes: 1, ...extra });
   __clearFeatureCache();
 }
-async function perm(grantId: string, grants: Record<string, 'auto' | 'confirm'>, cadence = 'daily'): Promise<void> {
+async function perm(grantId: string, grants: Record<string, 'auto' | 'confirm'>, cadence = 'daily', advisorKey: Who = 'bian'): Promise<void> {
   await prisma.opsAdvisorSetting.upsert({
-    where: { grantId_advisorKey: { grantId, advisorKey: 'bian' } }, create: { grantId, advisorKey: 'bian', grantsJson: grants, cadence }, update: { grantsJson: grants, cadence },
+    where: { grantId_advisorKey: { grantId, advisorKey } }, create: { grantId, advisorKey, grantsJson: grants, cadence }, update: { grantsJson: grants, cadence },
   });
 }
 /** 明天起、还没有选题的一条（不用拍的）。 */
@@ -159,9 +165,9 @@ const registered = (grantId: string) => prisma.opsPlanOutbox.count({ where: { gr
 const junDispatch = (orderId: string): Brain => (req, who) => {
   if (who === 'bian') return bianBrain(req, who);
   if (all(req).includes('【系统通知')) return say('无');
-  if (!called(req, 'assign_to_bian')) {
-    return call('assign_to_bian', {
-      goal: '给冷萃那条写脚本', basis: '老板在对话里说要写', decided: '日期不改', deliver: `一条脚本（orderId=${orderId}）`, returnTo: '诸葛', orderId,
+  if (!called(req, 'assign_task')) {
+    return call('assign_task', {
+      to: 'bian', goal: '给冷萃那条写脚本', basis: '老板在对话里说要写', decided: '日期不改', deliver: `一条脚本（orderId=${orderId}）`, returnTo: '诸葛', orderId,
     }, 'c-assign');
   }
   return say('交给易谋了，他写好会自己来说。');
@@ -199,8 +205,27 @@ beforeEach(async () => {
   slowWriteMs = 0;
   __failAfterWriteForTest(0);
   __setAdvisorImageObserverForTest(null);
+  __setOpsWeeklyModelForTest(null);
+  __setOpsTopicsModelForTest(null);
   brain = bianBrain;
 });
+
+/** 选题模型的假实现：给提示词里「本周任务」的每一条出一个选题（同 server 的 opsPlanSegment4 测试）。 */
+let topicCalls = 0;
+const okTopics: TopicsModel = async ({ user }) => {
+  topicCalls += 1;
+  const section = user.split('【本周任务】')[1]?.split('【上周数据】')[0] ?? '';
+  const ids = [...section.matchAll(/^- (\S+?)｜/gm)].map((m) => m[1]);
+  return {
+    live: true, attempts: 1,
+    data: { tasks: ids.map((id, i) => ({
+      taskId: id, title: `调整后的选题${i}`, why: '按复盘换方向', points: ['开头报店名', '讲一件小事'], shootHint: null,
+      script: { shots: [{ visual: '店门口', line: '我是滨江的楠哥', seconds: 5, shoot: false }, { visual: '手部特写', line: '', seconds: 10, shoot: false }] },
+      items: [], files: [], sessions: [],
+    })) },
+  };
+};
+const cardOf = (m: { metaJson: unknown }) => (m.metaJson as { card?: { type?: string } } | null)?.card ?? null;
 
 describe('文案收口（纯函数）', () => {
   test('去掉 Markdown 记号、破折号和「您」', () => {
@@ -476,7 +501,7 @@ describe('参谋运行时', () => {
     await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-lost-1');
     const m = await pendingMemorial(grantId);
     const real = signalerFor(env.client as never, QUEUE);
-    __setAdvisorSignalerForTest({ signalChat: real.signalChat, signalDecision: async () => { throw new Error('连不上'); } });
+    __setAdvisorSignalerForTest({ signalChat: real.signalChat, startTask: real.startTask, signalDecision: async () => { throw new Error('连不上'); } });
     try {
       const r = await decide(token, grantId, m.id, { approve: true });
       assert.equal(r.status, 503);
@@ -489,11 +514,11 @@ describe('参谋运行时', () => {
     assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 1);
   });
 
-  test('@ 参谋：@ 易谋由易谋直接接；@ 还没接上的由诸葛接话照实说；to 只收五位核心参谋', async () => {
+  test('@ 参谋：@ 谁就由谁直接接，不经诸葛；to 只收五位核心参谋', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);
     const seen: { who: Who; text: string }[] = [];
-    brain = (req, who) => { seen.push({ who, text: all(req) }); return say(who === 'jun' ? '鸣璋还没接上，人设的事我先说一句。' : '开头直接问。'); };
+    brain = (req, who) => { seen.push({ who, text: all(req) }); return say(who === 'ip' ? '人设先不动，口头禅可以加一句。' : '开头直接问。'); };
     const bad = await send(token, grantId, '你好', 'crid-to-0', 'xyz');
     assert.equal(bad.status, 400);
     const r1 = await send(token, grantId, '开头怎么写', 'crid-to-1', 'bian');
@@ -502,10 +527,11 @@ describe('参谋运行时', () => {
     await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === 'reply:1'), '易谋回复');
     const r2 = await send(token, grantId, '我的人设要不要改', 'crid-to-2', 'ip');
     assert.equal(r2.status, 200);
-    const reply2 = await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${r2.body.message.seq}`), '诸葛回复');
-    assert.deepEqual(seen.map((x) => x.who), ['bian', 'jun'], '@ 易谋不经诸葛；@ 鸣璋由诸葛接');
-    assert.match(seen[1].text, /鸣璋这一步还没接上/);
-    assert.equal(reply2.from, 'jun');
+    const reply2 = await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${r2.body.message.seq}`), '鸣璋回复');
+    assert.deepEqual(seen.map((x) => x.who), ['bian', 'ip'], '@ 谁就是谁接，不经诸葛');
+    assert.match(seen[1].text, /点名问鸣璋/);
+    assert.doesNotMatch(seen[1].text, /还没接上/);
+    assert.equal(reply2.from, 'ip');
     assert.equal((await messages(grantId)).filter((x) => x.kind === 'handoff').length, 0);
   });
 
@@ -697,6 +723,205 @@ describe('参谋运行时', () => {
     assert.ok([...by.values()].every((n) => n <= 2));
   });
 
+  test('鸣璋、青衍、墨言：对话里各答一句；诸葛不带 @ 移交给鸣璋；各自接活出卡（口吻检查、活动建议、评论回复）', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const orderId = await openOrder(grantId);
+    brain = (req, who) => {
+      const text = all(req);
+      if (who === 'jun') return called(req, 'transfer_to_ip') ? say('不该走到这里') : call('transfer_to_ip', {}, 'c-h-ip');
+      if (text.includes('【交接单】')) {
+        if (who === 'ip') return called(req, 'check_tone') ? say('查完了，开头要改一句。')
+          : call('check_tone', { orderId, verdict: 'adjust', notes: ['开头太像广告'], lines: ['我是滨江的楠哥，今天说说冷萃'] }, 'c-tone');
+        if (who === 'grow') return called(req, 'suggest_campaign') ? say('活动建议交了。')
+          : call('suggest_campaign', { title: '周六冷萃第二杯半价', body: '周六下午客流低，用第二杯拉复购，成本按一杯原料算', steps: ['周五发预告', '周六到店出示'] }, 'c-camp');
+        if (who === 'copy') return called(req, 'write_replies') ? say('回复写好了。')
+          : call('write_replies', { replies: [{ comment: '店在哪？', reply: '滨江路 12 号，导航搜店名就到' }] }, 'c-rep');
+      }
+      if (called(req, 'take_task')) return say('接了，做完来说。');
+      if (text.includes('【老板刚发的，点名问') && text.split('【老板刚发的').pop()!.includes('帮我')) {
+        return call('take_task', { goal: '帮老板做一件事', basis: '老板在对话里说的', decided: '没有', deliver: '一张卡', returnTo: '诸葛', orderId }, `c-take-${who}`);
+      }
+      return say(`${who}：这事我来答。`);
+    };
+    // 各答一句
+    for (const [i, k] of (['ip', 'grow', 'copy'] as const).entries()) {
+      const r = await send(token, grantId, '这事你怎么看', `crid-three-${i}`, k);
+      const reply = await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${r.body.message.seq}`), `${k} 回复`);
+      assert.equal(reply.from, k);
+      assert.equal(reply.kind, 'text');
+    }
+    // 没 @：诸葛移交给鸣璋
+    const h = await send(token, grantId, '我说话像不像老板', 'crid-three-h');
+    const hr = await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${h.body.message.seq}`), '移交后回复');
+    assert.equal(hr.from, 'ip');
+    const ho = (await messages(grantId)).find((x) => x.kind === 'handoff')!;
+    assert.equal(ho.from, 'jun');
+    assert.equal((ho.metaJson as { to?: string }).to, 'ip');
+    assert.equal(ho.text, '诸葛请鸣璋来答');
+    // 各自接活 → 出卡
+    for (const [i, k] of (['ip', 'grow', 'copy'] as const).entries()) {
+      assert.equal((await send(token, grantId, '帮我做一下', `crid-three-t${i}`, k)).status, 200);
+    }
+    const tasks = await doneTask(grantId, 3);
+    assert.deepEqual(tasks.map((t) => [t.advisor, t.source, t.status]).sort(), [['copy', 'chat', 'done'], ['grow', 'chat', 'done'], ['ip', 'chat', 'done']]);
+    const ms = await messages(grantId);
+    assert.deepEqual(ms.filter((x) => x.kind === 'card').map((x) => [x.from, cardOf(x)?.type]).sort(), [['copy', 'reply'], ['grow', 'campaign'], ['ip', 'tone']]);
+    assert.ok(ms.some((x) => x.kind === 'dispatch' && x.text.startsWith('鸣璋接下这件事')));
+    const view = await stream(token, grantId);
+    const tone = view.messages.find((x: any) => x.card?.type === 'tone');
+    assert.equal(tone.card.suggestion, true);
+    assert.match(tone.card.items.join('\n'), /可以改成：我是滨江的楠哥/);
+    assert.equal(await registered(grantId), 0, '只出卡的不动计划、不登记制作');
+  });
+
+  test('墨言写的回复说到价格：走「写涉及价格的回复」先问老板，批了才出回复卡', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    brain = (req, who) => {
+      if (who !== 'copy') return say('无');
+      if (all(req).includes('【交接单】')) {
+        return called(req, 'write_replies') ? say(resultOf(req, 'write_replies').includes('"ok":true') ? '回复写好了。' : '没写成。')
+          : call('write_replies', { replies: [{ comment: '多少钱一杯？', reply: '冷萃 19 元，周六第二杯半价' }] }, 'c-price');
+      }
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '回评论', basis: '老板贴的评论：多少钱一杯？', decided: '没有', deliver: '回复', returnTo: '老板' }, 'c-take');
+    };
+    await send(token, grantId, '帮我回这条评论：多少钱一杯？', 'crid-price-1', 'copy');
+    const m = await pendingMemorial(grantId);
+    assert.equal(m.tool, 'write_replies');
+    assert.equal(m.advisor, 'copy');
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    const mv = board.body.tasks[0].memorials[0];
+    assert.equal(mv.card.type, 'reply');
+    assert.deepEqual(mv.seconds, []);
+    assert.equal((await messages(grantId)).filter((x) => x.kind === 'card').length, 0, '没批之前不出卡');
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    const card = (await messages(grantId)).find((x) => x.kind === 'card')!;
+    assert.equal(card.from, 'copy');
+    assert.equal(cardOf(card)?.type, 'reply');
+  });
+
+  test('回填叫醒诸葛：出第 1 周复盘 → 按复盘调整第 2 周递奏折 → 批准后下一周的选题改了；再回填不重复做', async () => {
+    const startDate = addDays(mondayOf(dateKey(new Date())), -7);
+    const { token, grantId } = await openGrant(startDate);
+    await allow([grantId]);
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    const next = (await grantTasks(g)).tasks.filter((t) => t.week === 2 && (t.status === 'scheduled' || t.status === 'returned'));
+    assert.ok(next.length, '第 2 周要有还没制作的内容');
+    const type = next[0].contentType;
+    let reviews = 0;
+    __setOpsWeeklyModelForTest(async () => {
+      reviews += 1;
+      return { live: true, attempts: 1, data: { judgments: [{ kind: 'improve', text: '播放没到 500' }], adjustments: [{ contentType: type, title: '换成评论区问得最多的', desc: '咨询都来自评论区' }] } };
+    });
+    __setOpsTopicsModelForTest(okTopics);
+    brain = (req, who) => {
+      if (who !== 'jun' || !all(req).includes('【交接单】')) return say('无');
+      if (!called(req, 'make_week_review')) return call('make_week_review', { week: 1 }, 'c-rev');
+      if (!called(req, 'apply_adjustments')) return call('apply_adjustments', { week: 1 }, 'c-adj');
+      return say(resultOf(req, 'apply_adjustments').includes('"ok":true') ? '第 1 周复盘做完，第 2 周按建议改了。' : '调整没做成。');
+    };
+    const url = `/api/ops-plan/grants/${grantId}/weeks/1/fill`;
+    const f = await api('PUT', url, { token, body: { followers: 386 } });
+    assert.equal(f.status, 200, JSON.stringify(f.body));
+    const m = await pendingMemorial(grantId);
+    assert.equal(m.tool, 'apply_adjustments');
+    assert.equal(m.advisor, 'jun');
+    const task = await prisma.advisorTask.findFirstOrThrow({ where: { grantId } });
+    assert.deepEqual([task.advisor, task.source, task.dedupeKey, task.status], ['jun', 'event', 'review:1', 'waiting']);
+    let ms = await messages(grantId);
+    assert.ok(ms.some((x) => x.kind === 'dispatch' && x.from === 'jun' && /回填了第 1 周/.test(x.text)));
+    const review = ms.find((x) => x.kind === 'card')!;
+    assert.equal(cardOf(review)?.type, 'review', '复盘是直接做的：先出复盘卡');
+    assert.equal(reviews, 1);
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    assert.equal(board.body.tasks[0].memorials[0].card.type, 'plan_change');
+    const before = await prisma.casefileOrder.findMany({ where: { opsGrantId: grantId }, select: { id: true, opsAdjustJson: true } });
+    assert.equal(before.filter((o) => o.opsAdjustJson).length, 0, '没批之前不改计划');
+
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    await doneTask(grantId);
+    const after = await prisma.casefileOrder.findMany({ where: { opsGrantId: grantId }, select: { id: true, opsAdjustJson: true } });
+    const changed = after.filter((o) => o.opsAdjustJson);
+    assert.ok(changed.length >= 1, '批了之后第 2 周的内容按复盘改了');
+    assert.ok(changed.every((o) => (o.opsAdjustJson as { reviewWeek: number }).reviewWeek === 1));
+    ms = await messages(grantId);
+    const pc = ms.filter((x) => x.kind === 'card').map(cardOf).find((c) => c?.type === 'plan_change') as { changes: unknown[] } | undefined;
+    assert.ok(pc && pc.changes.length === changed.length, '调整卡列出改了哪几条');
+    const rv = await api('GET', `/api/ops-plan/grants/${grantId}/weeks/1/review`, { token });
+    assert.ok(rv.body.generatedAt);
+    assert.equal(rv.body.applied.length, changed.length);
+
+    // 再回填一次：已经复盘过，不再建事，也不再调复盘模型
+    await api('PUT', url, { token, body: { followers: 390 } });
+    await new Promise((res) => setTimeout(res, 1500));
+    assert.equal(await prisma.advisorTask.count({ where: { grantId } }), 1);
+    assert.equal(reviews, 1);
+  });
+
+  test('名单里的开通不跑老的定时选题（ops-plan-topics），名单外照旧', async () => {
+    const inList = await openGrant();
+    const outList = await openGrant();
+    await allow([inList.grantId]);
+    __setOpsTopicsModelForTest(okTopics);
+    topicCalls = 0;
+    await scanOpsTopics();
+    const withTopic = async (grantId: string) => (await prisma.casefileOrder.findMany({ where: { opsGrantId: grantId }, select: { opsTopicJson: true } })).filter((o) => o.opsTopicJson).length;
+    assert.equal(await withTopic(inList.grantId), 0, '名单里的：选题由易谋按到点开工写');
+    assert.ok(await withTopic(outList.grantId) > 0, '名单外的照旧自动出选题');
+    assert.ok(topicCalls >= 1);
+  });
+
+  test('一件事里请别人看一眼：记谁请谁看和回话，最多 3 次，用量算进这件事', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'auto' });
+    const orderId = await openOrder(grantId);
+    const dispatch = junDispatch(orderId);
+    brain = (req, who) => {
+      if (who === 'ip') return say('口吻对得上，开头再口语一点。');
+      if (who === 'jun') return dispatch(req, who);
+      if (!all(req).includes('【交接单】')) return say('无');
+      const asks = items(req).filter((i) => i.type === 'function_call' && i.name === 'ask_colleague').length;
+      if (asks < 4) return call('ask_colleague', { advisor: 'ip', question: `第 ${asks + 1} 次：开头这句像不像老板说的？` }, `c-ask-${asks + 1}`);
+      if (!called(req, 'write_script')) return call('write_script', SCRIPT(orderIdIn(req)), 'c-write');
+      return say('写好了。');
+    };
+    await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-consult-1');
+    const [t] = await doneTask(grantId);
+    assert.equal(t.status, 'done');
+    const ms = await messages(grantId);
+    const asked = ms.filter((x) => x.kind === 'dispatch' && x.from === 'bian' && x.taskId === t.id);
+    assert.equal(asked.length, 3, '请了 3 次，第 4 次被拦');
+    assert.ok(asked.every((x) => (x.metaJson as { to?: string }).to === 'ip' && x.text.startsWith('易谋请鸣璋看一眼')));
+    assert.equal(ms.filter((x) => x.from === 'ip' && x.kind === 'text' && x.taskId === t.id).length, 3);
+    assert.equal(calls.filter((c) => c.who === 'ip').length, 3);
+    // 易谋 6 次（4 次请人看 + 写 + 交回），鸣璋 3 次，每次假模型记 100 输入
+    assert.equal(t.inputTokens, 900);
+    assert.equal(ms.filter((x) => x.kind === 'card').length, 1);
+  });
+
+  test('同时干活的事有上限：上限 1 时排队，一件做完下一件才开工', async () => {
+    const { grantId } = await openGrant();
+    await allow([grantId], { taskConcurrency: 1, queuePollSeconds: 1, lookaheadDays: 4 });
+    await perm(grantId, { produce_scripts: 'auto' });
+    slowWriteMs = 800;
+    await ensureDailySchedule(env.client, QUEUE);
+    await triggerDailyStart(env.client);
+    let sawQueued = false;
+    const tasks = await until(async () => {
+      const ts = await prisma.advisorTask.findMany({ where: { grantId } });
+      if (ts.filter((x) => x.status === 'running').length > 1) throw new Error('同时在干活的超过 1 件');
+      if (ts.some((x) => x.status === 'queued') && ts.some((x) => x.status === 'running')) sawQueued = true;
+      return ts.length >= 2 && ts.every((x) => x.status === 'done') ? ts : null;
+    }, '都做完', 120_000);
+    assert.ok(sawQueued, '有一件在干时其余在排队');
+    const spans = tasks.map((x) => [x.startedAt!.getTime(), x.finishedAt!.getTime()]).sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < spans.length; i++) assert.ok(spans[i][0] >= spans[i - 1][1], '前一件做完后一件才开工');
+  });
+
   test('名单外的开通走老路：新接口 409，老的参谋团对话照常', async () => {
     const { token, grantId } = await openGrant();
     await allow(['someone-else']);
@@ -714,7 +939,7 @@ describe('参谋运行时', () => {
   test('开关开着但 Temporal 连不上：回 503 ADVISOR_RUNTIME_UNAVAILABLE，不回落；恢复后同一条重发接着处理', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);
-    __setAdvisorSignalerForTest({ signalChat: async () => { throw new Error('连不上'); }, signalDecision: async () => { throw new Error('连不上'); } });
+    __setAdvisorSignalerForTest({ signalChat: async () => { throw new Error('连不上'); }, signalDecision: async () => { throw new Error('连不上'); }, startTask: async () => { throw new Error('连不上'); } });
     try {
       const r = await send(token, grantId, '你好', 'crid-down-1');
       assert.equal(r.status, 503);

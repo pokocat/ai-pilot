@@ -24,8 +24,9 @@ import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.
 import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
 import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
 import {
-  advisorMessagesView, advisorQuickAsksView, advisorTasksView, decideAdvisor, feedbackAdvisorMessage, readAdvisorMessages, sendAdvisorMessage,
+  advisorMessagesView, advisorQuickAsksView, advisorTasksView, advisorWeekFilled, decideAdvisor, feedbackAdvisorMessage, readAdvisorMessages, sendAdvisorMessage,
 } from '../services/advisorRuntime.js';
+import { advisorEnabledFor } from '../services/advisorFlag.js';
 import { applyOpsSettings, opsTeamView, requestSpecialist, setUpcomingPause, updateAdvisorSetting, weeklyReviewAfterFill } from '../services/opsTeam.js';
 import { enqueueDurableGeneration, type OpsTurn } from '../services/generationRequest.js';
 import { lobbySendSchema, lobbySession, lobbyView, prepareLobbyTurn } from '../services/opsLobby.js';
@@ -52,6 +53,11 @@ async function autoReviewAfterFill(user: { id: string; tenantId: string }, grant
   try {
     const row = await userGrant(user, grantId);
     if (row.status !== 'active') return;
+    // 参谋运行时名单里的开通：交给诸葛做一件事（复盘 + 按复盘调整），这里不再各做一遍。没叫醒不影响回填（到点开工时会补起）。
+    if (await advisorEnabledFor(row.id)) {
+      try { await advisorWeekFilled(user, row.id, Number(rawWeek)); } catch (e) { console.warn('[advisor] 回填后叫醒诸葛没成', row.id, rawWeek, (e as Error)?.message); }
+      return;
+    }
     const mode = await weeklyReviewAfterFill(row);
     if (mode === 'none') return;
     const week = Number(rawWeek);

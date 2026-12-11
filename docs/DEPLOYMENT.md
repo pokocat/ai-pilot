@@ -499,6 +499,7 @@ fc-list :lang=zh | wc -l && fc-match "Noto Sans CJK SC" && fc-match "Noto Serif 
 - **worker 是单独进程，有自己的一份 Prisma 连接池**：生产库连接数紧（API 进程只有 5 条），`advisor/src/main.ts` 在 `DATABASE_URL` 没写 `connection_limit` 时补成 `ADVISOR_DB_CONNECTIONS`（默认 3）；上线前按 RDS 的总连接数核一遍。
 - **并发显式设小**：`ADVISOR_MAX_ACTIVITIES`（默认 4，模型调用也是活动，同时在调模型的最多这么多）、`ADVISOR_MAX_WORKFLOW_TASKS`（默认 10）。到点开工一次可能起很多件事，只是排队；模型接入点的限流也按这个数核。
 - worker 用 tsx 跑源码（`npm start`），要 `server/` 已 `npm ci` + `prisma generate`；还是先打包，没定。
+- **worker 的工作目录必须是 `advisor/`、和 `server/` 平级**：诸葛的周复盘、青衍按活动换方向调的是 server 的规则函数，它们按 `../server/prompts` 读提示词（`opsTopics.loadOpsPrompt`）；换目录结构要一起改。周复盘和重出选题用的是对话那条模型路由（不是「参谋运行时」路由），worker 进程也要能读到同一份 AI 配置。
 
 ## 6. （可选）启用 pgvector 语义检索加速
 默认走"内存余弦"，数据量大时再开 pgvector（HNSW ANN）：

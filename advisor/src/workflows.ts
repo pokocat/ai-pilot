@@ -3,20 +3,22 @@
 // 这些事都在活动里做（activities.ts），提示词在流程开始时由活动读好传进来。
 //
 // - 对话 advisorChat：每份开通一条（编号 advisor-chat-<开通>，signalWithStart）。老板的消息进收件箱，一条一条处理，
-//   处理完一段时间没有新的就结束，下次来消息再起。诸葛接话，问易谋那一摊的事移交给易谋（老板 @ 易谋就直接由易谋接）；
-//   要动手的事建一件、另起一条任务流程，对话不等它（诸葛派给易谋，或易谋自己接下）。
-// - 任务 advisorTask：一件事一条（advisor-task-<事>）。易谋照交接单干活，需要老板批的工具递奏折、停下等批（按小段醒来读库，
+//   处理完一段时间没有新的就结束，下次来消息再起。诸葛接话，问到哪位参谋那一摊的事就移交给他（老板 @ 谁就直接由谁接）；
+//   要动手的事建一件、另起一条任务流程，对话不等它（诸葛派给谁，或参谋自己接下）。
+// - 任务 advisorTask：一件事一条（advisor-task-<事>）。先占一个位置（每份开通同时干活的事有上限，满了排队），
+//   接活的参谋照交接单干活，可以请别的参谋看一眼（每件事有次数上限），需要老板批的工具递奏折、停下等批（按小段醒来读库，
 //   信号只是让它早点醒；等多久都行，重启不丢），干完自己把结果发到消息流。诸葛不再被通知：下次说话时从消息流里读到。
 // - 到点开工 advisorDailyStart：Temporal Schedule 每天起一次，给名单里的开通接下来几天还没脚本的内容各建一件事。
 import { Agent, type FunctionTool } from '@openai/agents-core';
 import { TemporalOpenAIRunner } from '@temporalio/openai-agents/workflow';
 import {
   CancellationScope, ParentClosePolicy, allHandlersFinished, condition, continueAsNew, defineSignal, isCancellation, log, proxyActivities,
-  setHandler, startChild, workflowInfo,
+  setHandler, sleep, startChild, workflowInfo,
 } from '@temporalio/workflow';
 import type * as acts from './activities';
 import {
-  ADVISOR_SIGNALS, type AdvisorDecideSignal, type AdvisorInboxItem, type AdvisorLimits,
+  ADVISOR_CORE_KEYS, ADVISOR_NAMES as NAME, ADVISOR_SIGNALS, advisorTaskTimeoutMs, type AdvisorDecideSignal, type AdvisorInboxItem, type AdvisorKey,
+  type AdvisorLimits,
 } from '../../server/src/data/advisorRuntime';
 
 export const inboxSignal = defineSignal<[AdvisorInboxItem]>(ADVISOR_SIGNALS.inbox);
@@ -29,10 +31,24 @@ const L = proxyActivities<typeof acts>({ startToCloseTimeout: '300s', retry: { m
 // 定时起的流程拿不到客户端插件带的模型参数：超时和重试在这里给默认值。
 const runner = () => new TemporalOpenAIRunner({ defaultModelParams: { startToCloseTimeout: '240s', retry: { maximumAttempts: 3 } } });
 
-const NAME: Record<string, string> = { jun: '诸葛', bian: '易谋' };
-
 // 每个参谋的 model 写自己的 key：模型活动据此记「谁在干什么」和用量（advisor/src/model.ts）。真正用哪个模型看运营后台的路由。
-const MODEL = { jun: 'jun', bian: 'bian' } as const;
+const isKey = (k: unknown): k is AdvisorKey => typeof k === 'string' && (ADVISOR_CORE_KEYS as readonly string[]).includes(k);
+/** 移交时诸葛看到的「这位管什么」。 */
+const DESC: Record<AdvisorKey, string> = {
+  jun: '诸葛，总参谋：方案进度、每周复盘、按复盘调整计划、派活',
+  bian: '易谋，短视频编导：选题、开头钩子、脚本和镜头',
+  ip: '鸣璋，人设与口吻：人设、口头禅、出镜方式、内容说话像不像老板',
+  grow: '青衍，增长：定价 / 团购、复购和老带新、活动节奏',
+  copy: '墨言，文案：标题和封面文案、评论回复、活动和朋友圈文案',
+};
+/** 接活时这位能动手做的事（take_task 的说明里用）。 */
+const DO: Record<AdvisorKey, string> = {
+  jun: '出某一周的复盘、按复盘调整下一周的计划',
+  bian: '写脚本、换选题',
+  ip: '检查一条内容的口吻、改企业资料里的人设 / 口头禅 / 出镜方式',
+  grow: '出活动建议、按活动把某一条换个方向',
+  copy: '写评论回复、写标题 / 朋友圈 / 活动文案',
+};
 
 // —— 工具 ——
 
@@ -64,7 +80,7 @@ const SCRIPT_PROPS = {
  * strict:false（工具参数不开严格模式，试验里这样最稳）；needsApproval 设在工具对象上（activityAsTool 没有这个参数）。
  */
 function actTool(name: string, description: string, parameters: object, call: (args: Args, callId: string) => Promise<unknown>,
-  needsApproval: () => Promise<boolean> = async () => false): FunctionTool {
+  needsApproval: (args: Args) => Promise<boolean> = async () => false): FunctionTool {
   return {
     type: 'function', name, description, parameters, strict: false,
     invoke: async (_ctx: unknown, input: string, details?: { toolCall?: { callId?: string } }) => {
@@ -73,30 +89,120 @@ function actTool(name: string, description: string, parameters: object, call: (a
       const out = await call(args ?? {}, details?.toolCall?.callId ?? '');
       return typeof out === 'string' ? out : JSON.stringify(out);
     },
-    needsApproval: async () => needsApproval(),
+    needsApproval: async (_ctx: unknown, args: unknown) => needsApproval(parseArgs(args)),
     isEnabled: async () => true,
   } as unknown as FunctionTool;
 }
 
-function readTools(grantId: string): FunctionTool[] {
-  return [
-    actTool('read_profile', '读企业资料：店是做什么的、老板的说话方式、所在阶段、还缺什么资料', NONE, () => A.readProfile({ grantId })),
-    actTool('read_plan', '读本周和下周的计划：每条内容的 orderId、日期、类型、素材方式、选题、状态、还能不能改', NONE, () => A.readPlan({ grantId })),
-    actTool('read_item', '读单条内容：选题、原因、要点、话题、脚本镜头', obj({ orderId: ORDER_ID }, ['orderId']), (a) => A.readItem({ grantId, orderId: String(a.orderId ?? '') })),
-  ];
+type ReadTool = 'read_profile' | 'read_plan' | 'read_item' | 'read_progress' | 'read_week' | 'read_biz';
+/** 各位参谋能读什么：按 OPS_ADVISORS 里各自的看管范围（server/src/data/opsAdvisors.ts）。 */
+const READS: Record<AdvisorKey, ReadTool[]> = {
+  jun: ['read_profile', 'read_plan', 'read_progress', 'read_week'],
+  bian: ['read_profile', 'read_plan', 'read_item'],
+  ip: ['read_profile', 'read_plan', 'read_item'],
+  grow: ['read_profile', 'read_plan', 'read_progress', 'read_biz'],
+  copy: ['read_profile', 'read_plan', 'read_item', 'read_biz'],
+};
+const WEEK = { type: 'integer', description: '第几周（从 1 起）' };
+
+function readTool(grantId: string, name: ReadTool): FunctionTool {
+  switch (name) {
+    case 'read_profile': return actTool(name, '读企业资料：店是做什么的、老板的说话方式和人设、所在阶段、还缺什么资料', NONE, () => A.readProfile({ grantId }));
+    case 'read_plan': return actTool(name, '读本周和下周的计划：每条内容的 orderId、日期、类型、素材方式、选题、状态、还能不能改', NONE, () => A.readPlan({ grantId }));
+    case 'read_item': return actTool(name, '读单条内容：选题、原因、要点、话题、脚本镜头', obj({ orderId: ORDER_ID }, ['orderId']), (a) => A.readItem({ grantId, orderId: String(a.orderId ?? '') }));
+    case 'read_progress': return actTool(name, '读方案进度：现在第几天、第几周、哪个阶段，每个阶段的日期、广告占比上限、内容配比、做了多少', NONE, () => A.readProgress({ grantId }));
+    case 'read_week': return actTool(name, '读某一周回填的数据和复盘：汇总、各项指标达没达标、判断、调整建议（含 id）、缺哪几条回填', obj({ week: WEEK }, ['week']), (a) => A.readWeek({ grantId, week: Number(a.week) }));
+    case 'read_biz': return actTool(name, '读经营数据：客单价、复购、线索这些老板填的或导入的数字（pending 是还没确认的）', NONE, () => A.readBiz({ grantId }));
+  }
+}
+function readTools(grantId: string, who: AdvisorKey): FunctionTool[] {
+  return READS[who].map((n) => readTool(grantId, n));
 }
 
-function writeTools(grantId: string, taskId: string): FunctionTool[] {
+const ASK_NOTE = '权限是先问老板时系统会自动递奏折，你直接调用，不要自己先问。返回 ok=false 时按 problems 改了再调';
+const STRS = (description: string) => ({ type: 'array', items: { type: 'string' }, description });
+/** 每个写工具的说明和参数。属于哪位参谋、对应哪项权限、调哪个规则函数，见 activities.ts 的 TOOL_RULES。 */
+const WRITE_SPECS: Record<acts.WriteTool, { description: string; parameters: object }> = {
+  write_script: { description: `给一条还没有选题的内容写选题和脚本，写好就交给制作。${ASK_NOTE}`, parameters: obj(SCRIPT_PROPS, ['orderId', 'title', 'why', 'points', 'shots']) },
+  swap_topic: {
+    description: `把一条已经排好、还没开始制作的内容换成新的选题和脚本，写好就交给制作。${ASK_NOTE}`,
+    parameters: obj({ ...SCRIPT_PROPS, reason: { type: 'string', description: '为什么换，40 字以内' } }, ['orderId', 'title', 'why', 'points', 'shots', 'reason']),
+  },
+  make_week_review: {
+    description: '出某一周的复盘：按回填的数据和达标线出判断和下一周的调整建议，交一张复盘卡。已经出过的直接用出过的。周六以后才能复盘',
+    parameters: obj({ week: WEEK }, ['week']),
+  },
+  apply_adjustments: {
+    description: `按某一周复盘里的调整建议改下一周的选题（不传 adjustmentIds 就采纳还没采纳的全部，最多 3 条）。先 make_week_review。${ASK_NOTE}`,
+    parameters: obj({ week: WEEK, adjustmentIds: STRS('要采纳的调整建议 id（read_week 里的），不传就全采纳') }, ['week']),
+  },
+  check_tone: {
+    description: '检查一条内容（或老板给的一段话）说话像不像老板、对不对得上人设，交一张口吻检查卡（不改计划）',
+    parameters: obj({
+      orderId: { type: 'string', description: '查计划里哪一条（read_plan 的 orderId）；查的是老板给的一段话就不填' },
+      verdict: { type: 'string', enum: ['ok', 'adjust'], description: 'ok = 对得上；adjust = 要调' },
+      notes: STRS('哪里对、哪里不对，1 到 5 条，每条 80 字以内'),
+      lines: STRS('建议改成的说法，最多 3 条，每条 80 字以内'),
+    }, ['verdict', 'notes']),
+  },
+  adjust_persona: {
+    description: `改企业资料里老板的人设、口头禅或出镜方式（一次改一项）。直接做时记成待确认，老板在企业资料里确认；老板批过的记成已确认。${ASK_NOTE}`,
+    parameters: obj({
+      key: { type: 'string', enum: ['persona', 'catchphrase', 'on_camera_style'], description: 'persona 人设；catchphrase 口头禅；on_camera_style 出镜方式' },
+      value: { type: 'string', description: '新的说法，200 字以内' },
+      why: { type: 'string', description: '为什么这么改，120 字以内' },
+    }, ['key', 'value', 'why']),
+  },
+  suggest_campaign: {
+    description: '提一个活动建议（团购、复购、老带新、节日活动这类），交一张活动建议卡（不改计划；要按活动改哪一条内容，用 campaign_retopic）',
+    parameters: obj({
+      title: { type: 'string', description: '活动叫什么，30 字以内' },
+      body: { type: 'string', description: '为什么做、怎么做、预计效果，300 字以内' },
+      steps: STRS('具体步骤 1 到 6 步，每步 80 字以内'),
+    }, ['title', 'body', 'steps']),
+  },
+  campaign_retopic: {
+    description: `按活动把计划里一条还没开始制作的内容换个方向（系统按方向重出选题，写进计划交给制作）。${ASK_NOTE}`,
+    parameters: obj({ orderId: ORDER_ID, direction: { type: 'string', description: '换成什么方向，120 字以内' } }, ['orderId', 'direction']),
+  },
+  write_replies: {
+    description: `给老板贴来的评论写回复，交一张回复卡（老板复制去回）。回复里说到价格、优惠、团购的，aboutPrice 填 true（要不要先问老板看权限）。${ASK_NOTE}`,
+    parameters: obj({
+      replies: { type: 'array', description: '1 到 10 条', items: obj({ comment: { type: 'string', description: '原评论' }, reply: { type: 'string', description: '回复，200 字以内' } }, ['comment', 'reply']) },
+      aboutPrice: { type: 'boolean', description: '回复里有没有说到价格、优惠、团购' },
+    }, ['replies']),
+  },
+  write_copy: {
+    description: '写标题、封面文案、朋友圈文案、活动文案，交一张文案卡（1 到 3 版，老板复制去用）',
+    parameters: obj({
+      title: { type: 'string', description: '写的是什么，比如「周六团购朋友圈」，30 字以内' },
+      versions: STRS('1 到 3 版，每版 300 字以内'),
+      note: { type: 'string', description: '怎么用，120 字以内，可以不填' },
+    }, ['title', 'versions']),
+  },
+};
+const WRITES: Record<AdvisorKey, acts.WriteTool[]> = {
+  jun: ['make_week_review', 'apply_adjustments'],
+  bian: ['write_script', 'swap_topic'],
+  ip: ['check_tone', 'adjust_persona'],
+  grow: ['suggest_campaign', 'campaign_retopic'],
+  copy: ['write_replies', 'write_copy'],
+};
+/** 只出卡的工具（帮别人看一眼时能用的）：和 activities.ts 的 TOOL_RULES.cardOnly 一致。 */
+const CARD_ONLY = new Set<acts.WriteTool>(['check_tone', 'suggest_campaign', 'write_replies', 'write_copy']);
+
+const parseArgs = (v: unknown): Args => {
+  if (v && typeof v === 'object') return v as Args;
+  try { return typeof v === 'string' && v ? JSON.parse(v) as Args : {}; } catch { return {}; }
+};
+
+/** consult=true：别的参谋请他看一眼时用，只给出卡的工具，不递奏折（要批的那项只给文字意见）。 */
+function writeTools(grantId: string, taskId: string, who: AdvisorKey, consult = false): FunctionTool[] {
   const workflowId = workflowInfo().workflowId;
-  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args });
-  // 需不需要先问老板，看这份开通现在的权限（每次调用前现读）。
-  const ask = (tool: acts.WriteTool) => async () => (await A.permNow({ grantId, tool })) === 'confirm';
-  return [
-    actTool('write_script', '给一条还没有选题的内容写选题和脚本，写好就交给制作。权限是先问老板时系统会自动递奏折，你直接调用，不要自己先问。返回 ok=false 时按 problems 改了再调',
-      obj(SCRIPT_PROPS, ['orderId', 'title', 'why', 'points', 'shots']), run('write_script'), ask('write_script')),
-    actTool('swap_topic', '把一条已经排好、还没开始制作的内容换成新的选题和脚本，写好就交给制作。权限是先问老板时系统会自动递奏折。返回 ok=false 时按 problems 改了再调',
-      obj({ ...SCRIPT_PROPS, reason: { type: 'string', description: '为什么换，40 字以内' } }, ['orderId', 'title', 'why', 'points', 'shots', 'reason']), run('swap_topic'), ask('swap_topic')),
-  ];
+  const run = (tool: acts.WriteTool) => (args: Args, callId: string) => A.runWriteTool({ grantId, taskId, workflowId, callId, tool, args, consult });
+  // 需不需要先问老板，看这份开通现在的权限（每次调用前现读；墨言的回复按有没有说到价格分两项权限）。
+  const ask = (tool: acts.WriteTool) => async (args: Args) => !consult && (await A.permNow({ grantId, tool, args })) === 'confirm';
+  return WRITES[who].filter((t) => !consult || CARD_ONLY.has(t)).map((t) => actTool(t, WRITE_SPECS[t].description, WRITE_SPECS[t].parameters, run(t), ask(t)));
 }
 
 // —— 出错怎么说 ——
@@ -125,8 +231,7 @@ function explain(e: unknown, limits: AdvisorLimits): string {
 
 const withBudget = <T>(limits: AdvisorLimits, fn: () => Promise<T>) => CancellationScope.withTimeout(limits.workMinutes * 60_000, fn);
 
-/** 任务流程总时长的兜底（等批的时间也算在内）。到点 Temporal 直接终止，正常情况下用不到。 */
-const taskTimeoutMs = (limits: AdvisorLimits) => Math.round((limits.approvalHours * 3 + 2) * 3_600_000);
+const taskTimeoutMs = advisorTaskTimeoutMs;
 
 async function startTask(taskId: string, workflowId: string, timeoutMs: number): Promise<void> {
   try {
@@ -142,7 +247,7 @@ async function startTask(taskId: string, workflowId: string, timeoutMs: number):
 
 export interface ChatInput { grantId: string; carry?: AdvisorInboxItem[] }
 
-const BRIEF_PARAMS = obj({
+const BRIEF_PARAMS: { properties: Record<string, unknown>; required: string[] } = obj({
   goal: { type: 'string', description: '要做什么，一句话' },
   basis: { type: 'string', description: '依据：老板的原话、计划里的哪一条、数据' },
   decided: { type: 'string', description: '已经定了、不要再改的事；没有写「没有」' },
@@ -159,29 +264,32 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
   const { limits, prompts } = setup;
   const workflowId = workflowInfo().workflowId;
 
-  /** 对话里开一件事交给任务流程（诸葛派、或易谋自己接），对话不等它。 */
-  const openTask = (by: 'jun' | 'bian') => async (args: Args, callId: string) => {
-    const r = await A.dispatchTask({ grantId, workflowId, callId, by, args });
+  /** 对话里开一件事交给任务流程（诸葛派给谁、或参谋自己接），对话不等它。 */
+  const openTask = async (by: AdvisorKey, to: AdvisorKey, args: Args, callId: string) => {
+    const r = await A.dispatchTask({ grantId, workflowId, callId, by, to, args });
     if (!r.ok) return { ok: false, problems: [r.message] };
     await startTask(r.taskId, r.workflowId, taskTimeoutMs(limits));
     return {
       ok: true, taskId: r.taskId,
-      note: by === 'jun' ? '已经交给易谋。他做完会自己把结果发给老板，你不用等，也不要转述'
+      note: by !== to ? `已经交给${NAME[to]}。他做完会自己把结果发给老板，你不用等，也不要转述`
         : '这件事已经开工。做完或者要老板批的时候系统会把结果发给老板；现在用一句话告诉老板你接下了，不要说已经做完',
     };
   };
-  const take = actTool('take_task',
-    '老板要你动手改计划里的内容（写脚本、换选题）时，自己接下这件事：建一件事交给后台去做，你不用等。交接单五样都要写；权限是先问老板时会自动递奏折',
-    BRIEF_PARAMS, openTask('bian'));
-  const bianChat = new Agent({
-    name: 'bian', model: MODEL.bian, instructions: prompts.bian,
-    handoffDescription: '易谋，短视频编导：选题、开头钩子、脚本和镜头',
-    tools: [...readTools(grantId), take],
+  const take = (who: AdvisorKey) => actTool('take_task',
+    `老板要你动手（${DO[who]}）时，自己接下这件事：建一件事交给后台去做，你不用等。交接单五样都要写；权限是先问老板时会自动递奏折`,
+    BRIEF_PARAMS, (a, callId) => openTask(who, who, a, callId));
+  const helpers = (['bian', 'ip', 'grow', 'copy'] as const).map((k) => new Agent({
+    name: k, model: k, instructions: prompts[k], handoffDescription: DESC[k], tools: [...readTools(grantId, k), take(k)],
+  }));
+  const assign = actTool('assign_task',
+    '把一件要动手的事派给一位参谋（to 填谁，派给自己就填 jun）。建一件事、另起一条流程，你不用等；做完他会自己把结果发给老板。交接单五样都要写',
+    obj({ to: { type: 'string', enum: [...ADVISOR_CORE_KEYS], description: `派给谁：${ADVISOR_CORE_KEYS.map((k) => `${k} ${NAME[k]}（${DO[k]}）`).join('；')}` }, ...BRIEF_PARAMS.properties }, ['to', ...BRIEF_PARAMS.required]),
+    (a, callId) => isKey(a.to) ? openTask('jun', a.to, a, callId) : Promise.resolve({ ok: false, problems: ['to 要是 jun / bian / ip / grow / copy 之一'] }));
+  const jun = new Agent({
+    name: 'jun', model: 'jun', instructions: prompts.jun,
+    tools: [readTool(grantId, 'read_plan'), readTool(grantId, 'read_progress'), readTool(grantId, 'read_week'), assign], handoffs: helpers,
   });
-  const assign = actTool('assign_to_bian',
-    '把一件要动手的事派给易谋（写脚本、换选题等）。建一件事、另起一条流程，你不用等它；易谋做完会自己把结果发给老板。交接单五样都要写',
-    BRIEF_PARAMS, openTask('jun'));
-  const jun = new Agent({ name: 'jun', model: MODEL.jun, instructions: prompts.jun, tools: [readTools(grantId)[1], assign], handoffs: [bianChat] });
+  const byKey = new Map<string, Agent>([['jun', jun], ...helpers.map((h) => [h.name, h] as [string, Agent])]);
 
   async function handleBoss(seq: number): Promise<void> {
     if (!setup.enabled) {
@@ -190,16 +298,16 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     }
     const t = await A.chatTurn({ grantId, seq, history: limits.historyMessages });
     if (t.skip) return;
-    // @ 了易谋：直接由易谋接，不经诸葛。@ 了还没接上的：诸葛接话，照实说他还没接上。
-    const start = t.to === 'bian' ? bianChat : jun;
-    const note = !t.to || t.to === 'jun' ? '' : t.connected ? `，点名问${t.toName}` : `，点名找${t.toName}（${t.toName}这一步还没接上，由你照实告诉老板，能答的你先答）`;
+    // @ 了谁就直接由谁接，不经诸葛；没 @ 由诸葛接话，问到谁那一摊就移交给谁。
+    const start = (t.to && byKey.get(t.to)) || jun;
+    const note = !t.to || t.to === 'jun' ? '' : `，点名问${t.toName}`;
     try {
       const material = await L.attachmentMaterial({ grantId, seq, workflowId, advisor: start.name });
       const text = `${t.context}\n\n【老板刚发的${note}】\n${t.text}${material ? `\n\n${material}` : ''}`;
       const res = await withBudget(limits, () => runner().run(start, text, { maxTurns: limits.maxTurns }));
-      const last = res.lastAgent?.name === 'bian' ? 'bian' : 'jun';
-      if (start === jun && last === 'bian') {
-        await A.postMessage({ grantId, dedupeKey: `handoff:${seq}`, from: 'jun', kind: 'handoff', to: 'bian', text: '诸葛请易谋来答' });
+      const last: AdvisorKey = isKey(res.lastAgent?.name) ? res.lastAgent!.name as AdvisorKey : start.name as AdvisorKey;
+      if (last !== start.name) {
+        await A.postMessage({ grantId, dedupeKey: `handoff:${seq}`, from: start.name as AdvisorKey, kind: 'handoff', to: last, text: `${NAME[start.name as AdvisorKey]}请${NAME[last]}来答` });
       }
       const out = String(res.finalOutput ?? '').trim();
       await A.postMessage({
@@ -209,7 +317,7 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
       await A.chargeReply({ grantId, seq, totalTokens: res.state.usage.totalTokens });
     } catch (e) {
       log.warn('advisor chat reply failed', { grantId, seq, error: chainText(e) });
-      await A.postMessage({ grantId, dedupeKey: `reply:${seq}`, from: start.name as 'jun' | 'bian', kind: 'error', text: `${NAME[start.name]}这次没答上来：${explain(e, limits)}。再发一次试试。` });
+      await A.postMessage({ grantId, dedupeKey: `reply:${seq}`, from: start.name as AdvisorKey, kind: 'error', text: `${NAME[start.name as AdvisorKey]}这次没答上来：${explain(e, limits)}。再发一次试试。` });
     } finally {
       await A.clearPresence({ workflowId });
     }
@@ -245,15 +353,43 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
   const setup = await A.loadTask({ taskId });
   if (setup.status === 'done' || setup.status === 'failed') return { status: setup.status };
   const { grantId, limits, prompts } = setup;
+  const who = setup.advisor;
   const workflowId = workflowInfo().workflowId;
-  await A.taskStarted({ taskId });
+  // 先占位置：同一份开通同时干活的事有上限，满了排队（任务板上是「排队」），隔一会儿再看。
+  while (!(await A.claimSlot({ taskId }))) await sleep(limits.queuePollSeconds * 1000);
 
-  const bian = new Agent({ name: 'bian', model: MODEL.bian, instructions: prompts.bian, tools: [...readTools(grantId), ...writeTools(grantId, taskId)] });
+  // 请别的参谋看一眼：在这件事里跑一遍那位参谋（只读和只出卡的工具，不递奏折），记一条「谁请谁看」和他的回话。每件事有次数上限。
+  let consults = 0;
+  const extra = { requests: 0, inputTokens: 0, outputTokens: 0 };
+  const others = ADVISOR_CORE_KEYS.filter((k) => k !== who);
+  const ask = actTool('ask_colleague',
+    `拿不准的地方请别的参谋看一眼（${others.map((k) => `${k} ${NAME[k]}：${DESC[k].split('：')[1]}`).join('；')}）。一件事最多请 ${limits.maxConsults} 次；他只给意见，定还是你定`,
+    obj({ advisor: { type: 'string', enum: others }, question: { type: 'string', description: '请他看什么，把要看的内容写进来，300 字以内' } }, ['advisor', 'question']),
+    async (a, callId) => {
+      const to = a.advisor;
+      const q = typeof a.question === 'string' ? a.question.trim().slice(0, 600) : '';
+      if (!isKey(to) || to === who || !q) return { ok: false, problems: [`advisor 要是 ${others.join(' / ')} 之一，question 要写`] };
+      if (consults >= limits.maxConsults) return { ok: false, problems: [`这件事已经请别人看了 ${consults} 次，到了上限，自己定`] };
+      consults += 1;
+      await A.postMessage({ grantId, dedupeKey: `consult:${taskId}:${callId}`, from: who, kind: 'dispatch', taskId, to, text: `${NAME[who]}请${NAME[to]}看一眼：${q.slice(0, 80)}` });
+      const helper = new Agent({
+        name: to, model: to, tools: [...readTools(grantId, to), ...writeTools(grantId, taskId, to, true)],
+        instructions: `${prompts[to]}\n\n【这一次】${NAME[who]}在做一件事，请你帮忙看一眼。只回答他问的，给明确的意见，150 字以内；你那一摊要老板批的事这里不做，只说建议。`,
+      });
+      const res = await r.run(helper, `${briefText(setup.brief)}\n\n【${NAME[who]}请你看】\n${q}`, { maxTurns: limits.maxTurns });
+      const u = res.state.usage;
+      extra.requests += u.requests; extra.inputTokens += u.inputTokens; extra.outputTokens += u.outputTokens;
+      const out = String(res.finalOutput ?? '').trim();
+      await A.postMessage({ grantId, dedupeKey: `consultreply:${taskId}:${callId}`, from: to, kind: 'text', taskId, tidy: true, text: out || `${NAME[to]}没看出什么。` });
+      return { ok: true, advisor: to, answer: out || '没看出什么' };
+    });
+
+  const agent = new Agent({ name: who, model: who, instructions: prompts[who], tools: [...readTools(grantId, who), ...writeTools(grantId, taskId, who), ask] });
   const r = runner();
   let status = 'done';
   try {
     if (!setup.enabled) throw new Error('这份方案已经不在名单里');
-    let result = await withBudget(limits, () => r.run(bian, briefText(setup.brief), { maxTurns: limits.maxTurns }));
+    let result = await withBudget(limits, () => r.run(agent, briefText(setup.brief), { maxTurns: limits.maxTurns }));
     while (result.interruptions?.length) {
       for (const it of result.interruptions) {
         const callId = (it.rawItem as { callId?: string }).callId ?? '';
@@ -276,10 +412,13 @@ export async function advisorTask(input: { taskId: string }): Promise<{ status: 
         else result.state.reject(it, { message: '老板在有效期内没有批，奏折过期了，这条没有执行。不要再次提交，交回时照实说。' });
       }
       const state = result.state;
-      result = await withBudget(limits, () => r.run(bian, state, { maxTurns: limits.maxTurns }));
+      result = await withBudget(limits, () => r.run(agent, state, { maxTurns: limits.maxTurns }));
     }
     const u = result.state.usage;
-    await A.finishTask({ taskId, grantId, workflowId, ok: true, text: String(result.finalOutput ?? ''), usage: { requests: u.requests, inputTokens: u.inputTokens, outputTokens: u.outputTokens } });
+    await A.finishTask({
+      taskId, grantId, workflowId, ok: true, text: String(result.finalOutput ?? ''),
+      usage: { requests: u.requests + extra.requests, inputTokens: u.inputTokens + extra.inputTokens, outputTokens: u.outputTokens + extra.outputTokens },
+    });
   } catch (e) {
     status = 'failed';
     log.warn('advisor task failed', { taskId, error: chainText(e) });

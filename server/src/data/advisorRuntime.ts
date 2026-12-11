@@ -12,12 +12,13 @@ export const ADVISOR_SCHEDULE_ID = 'advisor-daily-start';
 export const chatWorkflowId = (grantId: string) => `advisor-chat-${grantId}`;
 export const taskWorkflowId = (taskId: string) => `advisor-task-${taskId}`;
 
-/** 对话收件箱里的一条：老板的消息（按序号）。一件事做完不再通知诸葛：易谋自己在消息流里交结果，诸葛下次从消息流里读到。 */
+/** 对话收件箱里的一条：老板的消息（按序号）。一件事做完不再通知诸葛：参谋自己在消息流里交结果，诸葛下次从消息流里读到。 */
 export type AdvisorInboxItem = { kind: 'boss'; seq: number };
 
-/** 五位核心参谋。老板 @ 谁就把 key 放在 to 里；这一步只接上了诸葛和易谋。 */
+/** 五位核心参谋（第二步起都接上了）。老板 @ 谁就把 key 放在 to 里。 */
 export const ADVISOR_CORE_KEYS = ['jun', 'bian', 'ip', 'grow', 'copy'] as const;
-export const ADVISOR_CONNECTED_KEYS = ['jun', 'bian'] as const;
+export type AdvisorKey = (typeof ADVISOR_CORE_KEYS)[number];
+export const ADVISOR_NAMES: Record<AdvisorKey, string> = { jun: '诸葛', bian: '易谋', ip: '鸣璋', grow: '青衍', copy: '墨言' };
 /** 「谁在干什么」一次写下后的有效期：模型活动超时 240 秒再留点余量；每次调模型前续一次。 */
 export const ADVISOR_PRESENCE_TTL_MS = 5 * 60_000;
 /** 老板消息的长文字附件：每条最多 3 份、每份最多 30000 字（存原文）；给参谋看每份前 8000 字、合计 16000 字，超了在材料里写明截断。 */
@@ -49,5 +50,13 @@ export const ADVISOR_DEFAULTS = {
   lookaheadDays: 2,
   /** 对话带进去的历史条数。 */
   historyMessages: 20,
+  /** 每份开通同时在干活的事最多几件，超了排队（等批的不算）。 */
+  taskConcurrency: 3,
+  /** 一件事里最多请别的参谋看几次（转手）。 */
+  maxConsults: 3,
+  /** 排队的事隔多久再看一次有没有空位（秒）。 */
+  queuePollSeconds: 30,
 } as const;
 export type AdvisorLimits = { -readonly [K in keyof typeof ADVISOR_DEFAULTS]: number };
+/** 任务流程总时长的兜底（等批的时间也算在内）。到点 Temporal 直接终止，正常情况下用不到。 */
+export const advisorTaskTimeoutMs = (limits: AdvisorLimits) => Math.round((limits.approvalHours * 3 + 2) * 3_600_000);

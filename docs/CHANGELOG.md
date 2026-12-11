@@ -6,6 +6,16 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时第二步 B：鸣璋、青衍、墨言接上，诸葛自己做复盘和调整，回填叫醒诸葛，转手和同时干活有上限 · 影响面：`advisor_task.source` 多 `event`、`advisor` 收五位；`ADVISOR_DEFAULTS` 多 `taskConcurrency` / `maxConsults` / `queuePollSeconds`；名单里的开通不再跑 `ops-plan-topics` 和回填后的老自动复盘；`loadOpsPrompt` 多找 `../server/prompts`；新提示词 `server/prompts/advisor-{ip,grow,copy}.md`
+
+- 五位都接上：对话里 @ 谁由谁直接接，没 @ 由诸葛接、问到谁那一摊移交给谁（`transfer_to_<key>`）；诸葛 `assign_task` 派给任意一位（含自己），另外四位 `take_task` 自己接。去掉「还没接上」的说法。
+- 写工具按参谋分（`TOOL_RULES`）：诸葛 `make_week_review`（`weekly_review` → `generateWeekReview`）、`apply_adjustments`（`adjust_plan` → `applyWeekAdjustments`）；鸣璋 `check_tone`（只出卡）、`adjust_persona`（直接做记待确认 `putChatValue`，批过记已确认 `putUserValue`）；青衍 `suggest_campaign`（只出卡）、`campaign_retopic`（`campaign_adjust` → `draftTopics` + `writeTopics`，同老对话 retopic）；墨言 `write_replies`（说到价格走 `price_replies`，否则 `reply_comments`，只出卡）、`write_copy`（只出卡）。只出卡的不改计划、不登记制作。`putChatValue` 的会话 id 放宽为可空。
+- 回填叫醒：`PUT …/weeks/:week/fill` 写成功后，名单里的开通建一件诸葛的事（`source=event`，去重 `review:<周>`，周六以前 / 暂停 / 已生成不建），失败只记日志不影响回填，起流程失败留在排队、第二天到点开工补起；名单外照旧。老板贴评论让墨言回没有现成入口，只走对话。
+- 名单里不重复做：`scanOpsTopics` 跳过名单里的开通（选题只由易谋按到点开工写），回填后的老自动复盘改走诸葛；`ops-plan-swap` 等固定规则照旧。
+- 一件事里可以 `ask_colleague` 请别人看一眼：最多 3 次，记「谁请谁看」和回话，用量算进这件事。每份开通同时干活的事最多 3 件，超了排队。
+- 缺陷：`loadOpsPrompt` 只按当前目录找提示词，worker 在 `advisor/` 下跑，诸葛复盘、青衍换方向都会报「提示词缺失」。多找一处 `../server/prompts`。守卫「回填叫醒诸葛」。
+- 守卫：`advisor/test/advisor.test.ts`「鸣璋、青衍、墨言」「墨言写的回复说到价格」「回填叫醒诸葛」「名单里的开通不跑老的定时选题」「请别人看一眼」「同时干活的事有上限」；「@ 参谋」改成 @ 谁就由谁接。
+
 ### 2026-12-11 · 参谋运行时第二步 A：给页面用的接口——附件、往前翻、未读、有用 / 没用、快捷问题、结果卡种类 · 影响面：新表 `advisor_reader` / `advisor_feedback`（注销和重置都清）；`shared/contracts.d.ts` 参谋运行时一段；新接口 `POST …/advisor/read`、`PUT …/advisor/messages/:seq/feedback`、`GET …/advisor/quick-asks`；`GET …/advisor/messages` 多 `before` / `limit`
 
 - 附件：老板发消息可以带 `refs`（同老对话：图片、知识、报告、项目、记忆；最多 9 个，图片只认自己的，不存在回 422 `REFERENCE_NOT_FOUND` + `missing`）和 `texts`（长文字附件，最多 3 份、每份 30000 字；正文仍限 2000 字，长的粘贴由页面转成文字附件）。参谋回话前先读材料：图片走老对话的看图规则（`chatImage` + `gateway.observeImageBatch`，结果存在那条消息上，重试不重读），文字附件每份给前 8000 字、合计 16000 字，截了就在材料里写明给了多少、还有多少没看到。读消息流原样带回 `refs` / `texts`。

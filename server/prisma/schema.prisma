@@ -1257,13 +1257,13 @@ model AdvisorMessage {
 model AdvisorTask {
   id           String    @id @default(cuid())
   grantId      String
-  dedupeKey    String // 到点开工 make:<内容 id>:<日期>；对话派活 chat:<流程>:<工具调用>
-  source       String // schedule | chat
-  advisor      String // 交给谁（这一步只有 bian）
+  dedupeKey    String // 到点开工 make:<内容 id>:<日期>；对话派活 chat:<流程>:<工具调用>；回填叫醒诸葛 review:<周>
+  source       String // schedule | chat | event
+  advisor      String // 交给谁：jun | bian | ip | grow | copy
   orderId      String? // 关联哪条内容（CasefileOrder.id）
   title        String
   briefJson    Json // 交接单五行：goal / basis / decided / deliver / returnTo
-  status       String    @default("queued") // queued | running | waiting | done | failed
+  status       String    @default("queued") // queued（含排队等位置）| running | waiting | done | failed
   workflowId   String    @unique
   resultText   String?
   error        String?

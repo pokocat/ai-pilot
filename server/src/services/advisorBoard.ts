@@ -302,7 +302,7 @@ export function memorialView(m: AdvisorMemorial): AdvisorMemorialView {
 
 export interface FileMemorialInput {
   grantId: string; taskId: string; workflowId: string; callId: string; advisor: AdvisorCoreKey;
-  tool: 'write_script' | 'swap_topic'; orderId: string | null; args: Record<string, unknown>; summary: string; itemHash: string | null; hours: number;
+  tool: string; orderId: string | null; args: Record<string, unknown>; summary: string; itemHash: string | null; hours: number;
 }
 
 /** 递一本奏折；同一流程的同一次工具调用只递一本（重试拿到的是同一本）。 */

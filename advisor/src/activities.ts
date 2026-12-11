@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { ApplicationFailure } from '@temporalio/common';
-import type { AdvisorBrief, AdvisorScriptCard, AdvisorTaskStatus } from '../../shared/contracts';
+import type { AdvisorBrief, AdvisorCard, AdvisorScriptCard, AdvisorTaskStatus } from '../../shared/contracts';
 import {
-  ADVISOR_CONNECTED_KEYS, ADVISOR_PRESENCE_TTL_MS, ORDER_SELECT, addDays, advisorAttachmentMaterial, advisorGrantList, advisorLimits, advisorSettings, board,
-  checkTopic, dateKey, gatherEvidence, grantTasks, isOpen, missingOf, now, permOf, prisma, profileSnapshot,
-  queueRegistrationsQuietly, readOnboardingState, weekOf, writeTopics, type AdvisorLimits, type OrderRow, type StoredTopic,
+  ADVISOR_CORE_KEYS, ADVISOR_NAMES, ADVISOR_PRESENCE_TTL_MS, ORDER_SELECT, addDays, advisorAttachmentMaterial, advisorGrantList, advisorLimits, advisorSettings,
+  advisorTaskTimeoutMs, applyWeekAdjustments, bizItemDef, bizRows, board, checkTopic, dateKey, draftTopics, gatherEvidence, generateWeekReview, grantTasks, isOpen,
+  missingOf, now, permOf, prisma, profileSnapshot, putChatValue, putUserValue, queueRegistrationsQuietly, readOnboardingState, weekOf, weekReviewView,
+  writeTopics, type AdvisorKey, type AdvisorLimits, type OrderRow, type StoredTopic,
 } from './bridge.js';
 
 // —— 测试 seam：在写进计划并提交之后、活动返回之前抛一次错（验证重试不会把写成的说成没写）。真实路径不走。 ——
@@ -26,7 +27,9 @@ function prompt(name: string): string {
   if (!t) throw ApplicationFailure.nonRetryable(`提示词 ${name} 缺失`, 'AdvisorPromptMissing');
   return t;
 }
-const prompts = () => ({ jun: prompt('advisor-jun.md'), bian: prompt('advisor-bian.md') });
+export type Prompts = Record<AdvisorKey, string>;
+const prompts = (): Prompts => Object.fromEntries(ADVISOR_CORE_KEYS.map((k) => [k, prompt(`advisor-${k}.md`)])) as Prompts;
+const isAdvisorKey = (k: unknown): k is AdvisorKey => typeof k === 'string' && (ADVISOR_CORE_KEYS as readonly string[]).includes(k);
 
 // —— 小工具 ——
 
@@ -54,7 +57,7 @@ async function grantRow(grantId: string) {
 
 // —— 对话 ——
 
-export interface Setup { prompts: { jun: string; bian: string }; limits: AdvisorLimits; enabled: boolean }
+export interface Setup { prompts: Prompts; limits: AdvisorLimits; enabled: boolean }
 
 /** 对话流程开始时读一次：提示词、上限、还在不在名单里。一条流程从头到尾用同一版提示词。 */
 export async function loadChatSetup(input: { grantId: string }): Promise<Setup> {
@@ -62,22 +65,22 @@ export async function loadChatSetup(input: { grantId: string }): Promise<Setup> 
   return { prompts: prompts(), limits: await advisorLimits(), enabled };
 }
 
-export type ChatTurn = { skip: true } | { skip: false; text: string; to: string | null; toName: string | null; connected: boolean; context: string };
+export type ChatTurn = { skip: true } | { skip: false; text: string; to: AdvisorKey | null; toName: string | null; context: string };
 
-/**
- * 处理老板的第 seq 条：已经回复过的跳过（信号重发、流程重启）；否则给出老板的话、点名给谁、最近的对话。
- * 点名的人这一步还没接上（鸣璋、青衍、墨言）：connected=false，由诸葛接话照实说。
- */
+/** 处理老板的第 seq 条：已经回复过的跳过（信号重发、流程重启）；否则给出老板的话、点名给谁、最近的对话。 */
 export async function chatTurn(input: { grantId: string; seq: number; history: number }): Promise<ChatTurn> {
   const msg = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.seq } } });
   if (!msg || msg.from !== 'boss') return { skip: true };
   if (await board.findAdvisorMessage(input.grantId, `reply:${input.seq}`)) return { skip: true };
   const rows = await board.recentAdvisorMessages(input.grantId, input.history, input.seq - 1);
-  const to = (msg.metaJson as { to?: string | null } | null)?.to ?? null;
-  const connected = !to || (ADVISOR_CONNECTED_KEYS as readonly string[]).includes(to);
-  return { skip: false, text: msg.text, to, toName: to ? NAME[to] ?? to : null, connected, context: await contextText(input.grantId, rows) };
+  const raw = (msg.metaJson as { to?: string | null } | null)?.to ?? null;
+  const to = isAdvisorKey(raw) ? raw : null;
+  return { skip: false, text: msg.text, to, toName: to ? NAME[to] : null, context: await contextText(input.grantId, rows) };
 }
 
+const CARD_NAME: Record<string, string> = {
+  topics: '选题', review: '周复盘', plan_change: '计划调整', copy: '文案', reply: '评论回复', campaign: '活动建议', persona: '人设建议', tone: '口吻检查', note: '一份整理',
+};
 const MEMORIAL_STATE: Record<string, string> = { pending: '老板还没批', approved: '老板批准了', rejected: '老板驳回了', expired: '过期没批' };
 
 async function contextText(grantId: string, rows: Awaited<ReturnType<typeof board.recentAdvisorMessages>>): Promise<string> {
@@ -85,9 +88,13 @@ async function contextText(grantId: string, rows: Awaited<ReturnType<typeof boar
   const ms = new Map((ids.length ? await prisma.advisorMemorial.findMany({ where: { id: { in: ids } } }) : []).map((m) => [m.id, m]));
   const lines = rows.map((r) => {
     const who = NAME[r.from] ?? r.from;
-    const meta = (r.metaJson ?? {}) as { card?: AdvisorScriptCard; brief?: AdvisorBrief; memorialId?: string; to?: string | null };
+    const meta = (r.metaJson ?? {}) as { card?: unknown; brief?: AdvisorBrief; memorialId?: string; to?: string | null };
     switch (r.kind) {
-      case 'card': return `${who}交了一条：${meta.card ? `${meta.card.date}《${meta.card.title}》` : r.text}`;
+      case 'card': {
+        const c = board.cardOf(meta.card);
+        if (c?.type === 'script') return `${who}交了一条脚本：${c.date}《${c.title}》`;
+        return `${who}交了${c ? CARD_NAME[c.type] ?? '一张卡' : '一张卡'}：${r.text}`;
+      }
       case 'dispatch': return `${who}：${r.text}`;
       case 'memorial': {
         const m = meta.memorialId ? ms.get(meta.memorialId) : undefined;
@@ -146,10 +153,10 @@ export async function chargeReply(input: { grantId: string; seq: number; totalTo
 const str = (v: unknown, max: number) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
 /**
- * 对话里开一件事交给任务流程：诸葛派给易谋（by=jun），或易谋自己接下（by=bian）。同一次工具调用只建一件、写一条派活记录。
+ * 对话里开一件事交给任务流程：诸葛派给某位参谋（by=jun，to 是谁），或参谋自己接下（by=to）。同一次工具调用只建一件、写一条派活记录。
  * 流程编号由任务 id 推出。权限和奏折照旧（任务流程里的写工具管）。
  */
-export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; by: 'jun' | 'bian'; args: Record<string, unknown> }):
+export async function dispatchTask(input: { grantId: string; workflowId: string; callId: string; by: AdvisorKey; to: AdvisorKey; args: Record<string, unknown> }):
   Promise<{ ok: true; taskId: string; workflowId: string; created: boolean } | { ok: false; message: string }> {
   const a = input.args ?? {};
   const brief: AdvisorBrief = {
@@ -166,13 +173,13 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
   if (problems.length) return { ok: false, message: `交接单不完整：${problems.join('；')}` };
   const limits = await advisorLimits();
   const r = await board.createAdvisorTask({
-    grantId: input.grantId, dedupeKey: `chat:${input.workflowId}:${input.callId}`, source: 'chat', advisor: 'bian', orderId,
+    grantId: input.grantId, dedupeKey: `chat:${input.workflowId}:${input.callId}`, source: 'chat', advisor: input.to, orderId,
     title: brief.goal, brief, dailyCap: limits.dailyTasks,
   });
   if (!r.ok) return { ok: false, message: `今天派给参谋的事已经有 ${r.cap} 件了，到了上限，明天再派` };
   await board.appendAdvisorMessage({
     grantId: input.grantId, dedupeKey: `dispatch:${r.task.id}`, from: input.by, kind: 'dispatch', taskId: r.task.id,
-    text: input.by === 'jun' ? `诸葛把这件事交给易谋：${brief.goal}` : `易谋接下这件事：${brief.goal}`, meta: { brief, to: 'bian' },
+    text: input.by === input.to ? `${NAME[input.to]}接下这件事：${brief.goal}` : `${NAME[input.by]}把这件事交给${NAME[input.to]}：${brief.goal}`, meta: { brief, to: input.to },
   });
   return { ok: true, taskId: r.task.id, workflowId: r.task.workflowId, created: r.created };
 }
@@ -180,19 +187,34 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
 // —— 任务 ——
 
 export interface TaskSetup extends Setup {
-  grantId: string; title: string; brief: AdvisorBrief; orderId: string | null; source: string; status: AdvisorTaskStatus;
+  grantId: string; advisor: AdvisorKey; title: string; brief: AdvisorBrief; orderId: string | null; source: string; status: AdvisorTaskStatus;
 }
 
 export async function loadTask(input: { taskId: string }): Promise<TaskSetup> {
   const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId } });
   return {
-    grantId: t.grantId, title: t.title, brief: t.briefJson as unknown as AdvisorBrief, orderId: t.orderId, source: t.source, status: t.status as AdvisorTaskStatus,
+    grantId: t.grantId, advisor: isAdvisorKey(t.advisor) ? t.advisor : 'bian', title: t.title, brief: t.briefJson as unknown as AdvisorBrief, orderId: t.orderId, source: t.source, status: t.status as AdvisorTaskStatus,
     prompts: prompts(), limits: await advisorLimits(), enabled: (await advisorGrantList()).includes(t.grantId),
   };
 }
 
-export async function taskStarted(input: { taskId: string }): Promise<void> {
-  await board.updateAdvisorTask(input.taskId, { status: 'running' });
+/**
+ * 一件事开工前占一个位置：同一份开通同时在干活的事（running）不超过 taskConcurrency 件，超了返回 false，流程隔一会儿再来（任务板上是排队）。
+ * 已经占过位置的（重启后、批完接着做的）直接返回 true。等批的事不占位置。
+ */
+export async function claimSlot(input: { taskId: string }): Promise<boolean> {
+  const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId } });
+  if (t.status !== 'queued') return true;
+  const cap = (await advisorLimits()).taskConcurrency;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`advisortask:${t.grantId}`}))`;
+    const cur = await tx.advisorTask.findUniqueOrThrow({ where: { id: input.taskId }, select: { status: true } });
+    if (cur.status !== 'queued') return true;
+    const running = await tx.advisorTask.count({ where: { grantId: t.grantId, status: 'running' } });
+    if (running >= cap) return false;
+    await tx.advisorTask.update({ where: { id: input.taskId }, data: { status: 'running', startedAt: now() } });
+    return true;
+  });
 }
 
 export async function setTaskStatus(input: { taskId: string; status: AdvisorTaskStatus }): Promise<void> {
@@ -205,8 +227,9 @@ export interface UsageSnap { requests: number; inputTokens: number; outputTokens
 export async function finishTask(input: { taskId: string; grantId: string; workflowId: string; ok: boolean; text: string; usage: UsageSnap | null }): Promise<void> {
   await board.clearAdvisorPresence(input.workflowId);
   const text = input.ok ? tidy(input.text) : input.text;
+  const t = await prisma.advisorTask.findUniqueOrThrow({ where: { id: input.taskId }, select: { advisor: true } });
   await board.appendAdvisorMessage({
-    grantId: input.grantId, dedupeKey: `result:${input.taskId}`, from: 'bian', kind: input.ok ? 'text' : 'error', taskId: input.taskId, text: text || '这件事做完了。',
+    grantId: input.grantId, dedupeKey: `result:${input.taskId}`, from: isAdvisorKey(t.advisor) ? t.advisor : 'bian', kind: input.ok ? 'text' : 'error', taskId: input.taskId, text: text || '这件事做完了。',
   });
   await board.updateAdvisorTask(input.taskId, {
     status: input.ok ? 'done' : 'failed', resultText: input.ok ? text : null, error: input.ok ? null : input.text, usage: input.usage ?? undefined,
@@ -264,22 +287,111 @@ export async function readItem(input: { grantId: string; orderId: string }): Pro
   };
 }
 
-// —— 易谋的写工具：写脚本（produce_scripts）、换选题（swap_topics） ——
+// —— 诸葛和青衍的读工具：方案进度、回填的数据、经营数据 ——
 
-export type WriteTool = 'write_script' | 'swap_topic';
-const PERM_KEY: Record<WriteTool, string> = { write_script: 'produce_scripts', swap_topic: 'swap_topics' };
-
-/** 这份开通现在的权限：auto 直接做，confirm 先递奏折。 */
-export async function permNow(input: { grantId: string; tool: WriteTool }): Promise<'auto' | 'confirm'> {
+/** 方案进度：现在第几天、哪个阶段，每个阶段的日期、广告占比上限、内容配比和完成情况。 */
+export async function readProgress(input: { grantId: string }): Promise<unknown> {
   const row = await grantRow(input.grantId);
-  return permOf(await advisorSettings(row), 'bian', PERM_KEY[input.tool]);
+  const { stages, tasks } = await grantTasks(row);
+  const today = dateKey(now());
+  const startDate = dateKey(row.startAt!);
+  const day = today < startDate ? 0 : Math.round((Date.parse(today) - Date.parse(startDate)) / 86_400_000) + 1;
+  const stage = stages.find((x) => x.startDate <= today && today <= x.endDate) ?? null;
+  const made = new Set(['review', 'approved', 'published']);
+  return {
+    today, day, week: Math.max(1, weekOf(startDate, today)), stage: stage?.name ?? null,
+    stages: stages.map((x) => {
+      const mine = tasks.filter((t) => t.stageIndex === x.index);
+      const mix: Record<string, number> = {};
+      mine.forEach((t) => { mix[t.contentLabel] = (mix[t.contentLabel] ?? 0) + 1; });
+      return {
+        name: x.name, startDate: x.startDate, endDate: x.endDate, adCapPercent: x.adCapPercent ?? null, mix,
+        planned: mine.length, withScript: mine.filter((t) => t.topicState === 'ready').length,
+        made: mine.filter((t) => made.has(t.status)).length, published: mine.filter((t) => t.status === 'published').length,
+      };
+    }),
+  };
+}
+
+/** 第几周回填的数据和复盘：汇总、达标情况、判断、调整建议（含 id，采纳时用）、采纳过哪些、缺哪几条回填。 */
+export async function readWeek(input: { grantId: string; week: number }): Promise<unknown> {
+  const row = await grantRow(input.grantId);
+  const user = { id: row.userId!, tenantId: row.tenantId! };
+  const week = Number(input.week);
+  if (!Number.isInteger(week) || week < 1) return { ok: false, problems: ['week 要是从 1 起的整数'] };
+  try {
+    const v = await weekReviewView(user, row.id, String(week));
+    return {
+      ok: true, week, startDate: v.startDate, endDate: v.endDate, stage: v.stageName, summary: v.summary,
+      targets: v.targets.map((t) => ({ label: t.label, value: t.value, threshold: t.threshold, state: t.state })),
+      reviewed: !!v.generatedAt, canGenerate: v.canGenerate, judgments: v.judgments,
+      adjustments: v.adjustments?.map((x) => ({ id: x.id, title: x.title, desc: x.desc, applied: x.applied })) ?? null,
+      missing: v.missing.map((m) => `${m.date}《${m.title ?? '未命名'}》`), missingFollowers: v.missingFollowers,
+    };
+  } catch (e) {
+    return { ok: false, problems: [(e as Error).message] };
+  }
+}
+
+/** 经营数据（客单价、复购这些，老板填的或导入的；pending 是还没确认的）。 */
+export async function readBiz(input: { grantId: string }): Promise<unknown> {
+  const row = await grantRow(input.grantId);
+  const rows = await bizRows({ id: row.userId!, tenantId: row.tenantId! });
+  return { items: rows.map((r) => ({ label: r.label, value: r.value, unit: r.unit, period: r.periodLabel, status: r.status })) };
+}
+
+// —— 写工具：每个工具属于一位参谋、对应一项权限（OPS_ADVISORS 的 grants），改数据的都调 server 里现有的规则函数 ——
+//
+//   工具               参谋   权限项             调的规则函数                                   改不改数据
+//   write_script       易谋   produce_scripts    opsTopics.checkTopic + writeTopics             改计划
+//   swap_topic         易谋   swap_topics        opsTopics.checkTopic + writeTopics             改计划
+//   make_week_review   诸葛   weekly_review      opsWeekly.generateWeekReview                   出复盘
+//   apply_adjustments  诸葛   adjust_plan        opsWeekly.applyWeekAdjustments                 改下一周计划
+//   check_tone         鸣璋   check_tone         —                                              只出卡（口吻检查）
+//   adjust_persona     鸣璋   adjust_persona     businessProfile.putChatValue / putUserValue    记进企业资料
+//   suggest_campaign   青衍   suggest_campaigns  —                                              只出卡（活动建议）
+//   campaign_retopic   青衍   campaign_adjust    opsTopics.draftTopics + writeTopics（同老对话的 retopic）  改计划
+//   write_replies      墨言   reply_comments / 涉及价格时 price_replies  —                       只出卡（回复，复制就能用）
+//   write_copy         墨言   （没有对应权限项，直接出）  —                                       只出卡（标题、朋友圈文案）
+// 权限是「先问你」的，系统递奏折，批了才做；「直接做」的直接做。只出卡的工具批了才算定稿。
+
+export type WriteTool = 'write_script' | 'swap_topic' | 'make_week_review' | 'apply_adjustments' | 'check_tone' | 'adjust_persona'
+  | 'suggest_campaign' | 'campaign_retopic' | 'write_replies' | 'write_copy';
+type Args = Record<string, unknown>;
+
+const PRICE_WORDS = /\d+\s*(元|块|折)|价格|价钱|多少钱|优惠|打折|团购|便宜|贵/;
+/** 回复里说到价格（模型自己标了，或者回复正文里有价格词）就走「涉及价格」那一项权限。 */
+const aboutPrice = (a: Args) => a.aboutPrice === true || (Array.isArray(a.replies) && (a.replies as Args[]).some((r) => PRICE_WORDS.test(String(r?.reply ?? ''))));
+
+export const TOOL_RULES: Record<WriteTool, { advisor: AdvisorKey; perm: (a: Args) => string | null; cardOnly: boolean }> = {
+  write_script: { advisor: 'bian', perm: () => 'produce_scripts', cardOnly: false },
+  swap_topic: { advisor: 'bian', perm: () => 'swap_topics', cardOnly: false },
+  make_week_review: { advisor: 'jun', perm: () => 'weekly_review', cardOnly: false },
+  apply_adjustments: { advisor: 'jun', perm: () => 'adjust_plan', cardOnly: false },
+  check_tone: { advisor: 'ip', perm: () => 'check_tone', cardOnly: true },
+  adjust_persona: { advisor: 'ip', perm: () => 'adjust_persona', cardOnly: false },
+  suggest_campaign: { advisor: 'grow', perm: () => 'suggest_campaigns', cardOnly: true },
+  campaign_retopic: { advisor: 'grow', perm: () => 'campaign_adjust', cardOnly: false },
+  write_replies: { advisor: 'copy', perm: (a) => (aboutPrice(a) ? 'price_replies' : 'reply_comments'), cardOnly: true },
+  write_copy: { advisor: 'copy', perm: () => null, cardOnly: true },
+};
+export const isWriteTool = (t: unknown): t is WriteTool => typeof t === 'string' && t in TOOL_RULES;
+
+/** 这份开通现在的权限：auto 直接做，confirm 先递奏折。没有对应权限项的工具（write_copy）直接做。 */
+export async function permNow(input: { grantId: string; tool: WriteTool; args?: Args }): Promise<'auto' | 'confirm'> {
+  const rule = TOOL_RULES[input.tool];
+  const key = rule.perm(input.args ?? {});
+  if (!key) return 'auto';
+  const row = await grantRow(input.grantId);
+  return permOf(await advisorSettings(row), rule.advisor, key);
 }
 
 const itemHash = (o: Pick<OrderRow, 'opsTopicJson' | 'opsStatus' | 'opsStartedAt' | 'date'>) =>
   createHash('sha256').update(JSON.stringify({ t: o.opsTopicJson ?? null, s: o.opsStatus ?? null, st: o.opsStartedAt?.toISOString() ?? null, d: o.date })).digest('hex').slice(0, 32);
+const hashOf = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex').slice(0, 32);
 
 /** 参数不合格时给模型的提示（判定仍以 checkTopic 为准，这里只是把哪里不对说清楚）。 */
-function hints(a: Record<string, unknown>): string[] {
+function hints(a: Args): string[] {
   const out: string[] = [];
   const title = str(a.title, 200);
   if (title.length < 1 || title.length > 30) out.push('title 要 1–30 字');
@@ -287,33 +399,52 @@ function hints(a: Record<string, unknown>): string[] {
   if (!why || why.length > 80) out.push('why 要 1–80 字');
   const points = Array.isArray(a.points) ? a.points : [];
   if (points.length < 2 || points.length > 4 || points.some((p) => typeof p !== 'string' || !p.trim() || p.length > 40)) out.push('points 要 2–4 条，每条 1–40 字');
-  const shots = Array.isArray(a.shots) ? a.shots as Record<string, unknown>[] : [];
+  const shots = Array.isArray(a.shots) ? a.shots as Args[] : [];
   if (shots.length < 2 || shots.length > 8) out.push('shots 要 2–8 镜');
-  if (shots.some((s) => !str(s?.visual, 200) || str(s?.visual, 200).length > 60)) out.push('每镜 visual 要 1–60 字');
-  if (shots.some((s) => typeof s?.line === 'string' && s.line.length > 80)) out.push('每镜 line 最多 80 字');
-  if (shots.some((s) => !Number.isInteger(s?.seconds) || (s.seconds as number) < 1 || (s.seconds as number) > 30)) out.push('每镜 seconds 要是 1–30 的整数');
+  if (shots.some((x) => !str(x?.visual, 200) || str(x?.visual, 200).length > 60)) out.push('每镜 visual 要 1–60 字');
+  if (shots.some((x) => typeof x?.line === 'string' && x.line.length > 80)) out.push('每镜 line 最多 80 字');
+  if (shots.some((x) => !Number.isInteger(x?.seconds) || (x.seconds as number) < 1 || (x.seconds as number) > 30)) out.push('每镜 seconds 要是 1–30 的整数');
   return out.length ? out : ['参数不合格，按工具说明检查每个字段'];
 }
 
+/** 一串字符串：去空、截长、限条数。 */
+function lines(v: unknown, max: number, len: number): string[] {
+  return (Array.isArray(v) ? v : []).map((x) => str(x, len)).filter(Boolean).slice(0, max);
+}
+
+type Apply =
+  | { kind: 'topic'; order: OrderRow; topic: StoredTopic; overwrite: boolean }
+  | { kind: 'card' }
+  | { kind: 'persona'; key: string; value: string }
+  | { kind: 'review'; week: number }
+  | { kind: 'adjust'; week: number; ids: string[] }
+  | { kind: 'retopic'; order: OrderRow; direction: string };
+
 type Prepared =
-  | { ok: true; order: OrderRow; topic: StoredTopic; card: AdvisorScriptCard; hash: string; summary: string }
+  | { ok: true; card: AdvisorCard | null; summary: string; text: string; hash: string | null; orderId: string | null; apply: Apply }
   | { ok: false; problems: string[]; fixable: boolean };
 
-async function prepareWrite(grantId: string, tool: WriteTool, a: Record<string, unknown>): Promise<Prepared> {
-  const orderId = str(a.orderId, 64);
-  const order = orderId ? await prisma.casefileOrder.findFirst({
-    where: { id: orderId, opsGrantId: grantId },
-    select: ORDER_SELECT,
-  }) : null;
-  if (!order) return { ok: false, problems: ['计划里没有这条内容，先用 read_plan 查 orderId'], fixable: true };
-  if (!isOpen(order)) return { ok: false, problems: ['这条已经开始制作了，不能再改'], fixable: false };
+async function openOrder(grantId: string, orderId: string): Promise<{ order: OrderRow } | { problems: string[]; fixable: boolean }> {
+  const order = orderId ? await prisma.casefileOrder.findFirst({ where: { id: orderId, opsGrantId: grantId }, select: ORDER_SELECT }) : null;
+  if (!order) return { problems: ['计划里没有这条内容，先用 read_plan 查 orderId'], fixable: true };
+  if (!isOpen(order)) return { problems: ['这条已经开始制作了，不能再改'], fixable: false };
+  return { order };
+}
+
+async function labelOf(grantId: string, orderId: string): Promise<string> {
+  return (await grantTasks(await grantRow(grantId))).tasks.find((x) => x.id === orderId)?.contentLabel ?? '';
+}
+
+async function prepareTopic(grantId: string, tool: 'write_script' | 'swap_topic', a: Args): Promise<Prepared> {
+  const got = await openOrder(grantId, str(a.orderId, 64));
+  if (!('order' in got)) return { ok: false, ...got };
+  const { order } = got;
   const old = order.opsTopicJson as StoredTopic | null;
   if (tool === 'write_script' && old) return { ok: false, problems: ['这条已经有选题和脚本了；要换掉用 swap_topic'], fixable: false };
   if (tool === 'swap_topic' && !old) return { ok: false, problems: ['这条还没有选题；用 write_script 写'], fixable: true };
-  const shots = Array.isArray(a.shots) ? a.shots : [];
   const raw = {
     taskId: order.id, title: a.title, why: a.why, points: a.points, shootHint: a.shootHint ?? null,
-    topics: Array.isArray(a.topics) ? a.topics : [], script: { shots },
+    topics: Array.isArray(a.topics) ? a.topics : [], script: { shots: Array.isArray(a.shots) ? a.shots : [] },
   };
   const t = checkTopic(raw, new Set([order.id]));
   if (!t) return { ok: false, problems: hints(a), fixable: true };
@@ -326,73 +457,257 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Record<string, 
     script: { shots: t.script!.shots.map((x) => ({ ...x, shoot: shoot && x.shoot })) },
     basis: null, missing: missingOf(snap).map((m) => m.label),
   };
-  const contentLabel = (await grantTasks(await grantRow(grantId))).tasks.find((x) => x.id === order.id)?.contentLabel ?? '';
   const card: AdvisorScriptCard = {
-    type: 'script', action: tool === 'write_script' ? 'write' : 'swap', orderId: order.id, date: order.date, contentLabel,
+    type: 'script', action: tool === 'write_script' ? 'write' : 'swap', orderId: order.id, date: order.date, contentLabel: await labelOf(grantId, order.id),
     title: topic.title, why: topic.why, points: topic.points, topics: topic.topics ?? [], shots: topic.script!.shots, replaced: old?.title ?? null,
   };
-  const summary = tool === 'write_script'
-    ? `写 ${mmdd(order.date)}《${topic.title}》的脚本并交给制作`
-    : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成《${topic.title}》`;
-  return { ok: true, order, topic, card, hash: itemHash(order), summary };
+  return {
+    ok: true, card, hash: itemHash(order), orderId: order.id, apply: { kind: 'topic', order, topic, overwrite: tool === 'swap_topic' },
+    summary: tool === 'write_script' ? `写 ${mmdd(order.date)}《${topic.title}》的脚本并交给制作` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成《${topic.title}》`,
+    text: tool === 'write_script' ? `写好了 ${mmdd(order.date)}《${topic.title}》，已交给制作。` : `把 ${mmdd(order.date)}《${old?.title ?? ''}》换成了《${topic.title}》，已交给制作。`,
+  };
 }
 
-export interface WriteInput { grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Record<string, unknown> }
+const PERSONA_KEYS = ['persona', 'catchphrase', 'on_camera_style'] as const;
+
+async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<Prepared> {
+  switch (tool) {
+    case 'write_script':
+    case 'swap_topic':
+      return prepareTopic(grantId, tool, a);
+    case 'check_tone': {
+      const notes = lines(a.notes, 5, 80);
+      const verdict = a.verdict === 'ok' ? 'ok' : a.verdict === 'adjust' ? 'adjust' : null;
+      if (!verdict || !notes.length) return { ok: false, problems: ['verdict 要是 ok 或 adjust；notes 写 1 到 5 条，每条 80 字以内'], fixable: true };
+      const orderId = str(a.orderId, 64) || null;
+      const order = orderId ? await prisma.casefileOrder.findFirst({ where: { id: orderId, opsGrantId: grantId }, select: ORDER_SELECT }) : null;
+      if (orderId && !order) return { ok: false, problems: ['计划里没有这条内容，先用 read_plan 查 orderId'], fixable: true };
+      const title = (order?.opsTopicJson as StoredTopic | null)?.title ?? null;
+      const head = title ? `《${title}》` : '这条';
+      const body = verdict === 'ok' ? `${head}的口吻对得上人设` : `${head}的口吻要调一调`;
+      return {
+        ok: true, card: { type: 'tone', title: `口吻检查：${head}`, body, items: [...notes, ...lines(a.lines, 3, 80).map((l) => `可以改成：${l}`)], suggestion: true },
+        hash: null, orderId, apply: { kind: 'card' }, summary: `交一份${head}的口吻检查`, text: `${body}。`,
+      };
+    }
+    case 'suggest_campaign': {
+      const title = str(a.title, 30);
+      const body = str(a.body, 300);
+      const steps = lines(a.steps, 6, 80);
+      if (!title || !body || !steps.length) return { ok: false, problems: ['title（30 字内）、body（300 字内）、steps（1 到 6 步）都要写'], fixable: true };
+      return {
+        ok: true, card: { type: 'campaign', title, body, items: steps, suggestion: true }, hash: null, orderId: null, apply: { kind: 'card' },
+        summary: `提一个活动建议：${title}`, text: `提了一个活动建议：${title}。要不要按它调整计划，你定。`,
+      };
+    }
+    case 'write_replies': {
+      const replies = (Array.isArray(a.replies) ? a.replies as Args[] : []).map((r) => ({ comment: str(r?.comment, 200), reply: str(r?.reply, 200) }))
+        .filter((r) => r.comment && r.reply).slice(0, 10);
+      if (!replies.length) return { ok: false, problems: ['replies 写 1 到 10 条，每条有 comment（原评论）和 reply（回复）'], fixable: true };
+      return {
+        ok: true, card: { type: 'reply', title: `${replies.length} 条评论回复`, body: '', items: replies.map((r) => `评论：${r.comment}\n回复：${r.reply}`), suggestion: false },
+        hash: null, orderId: null, apply: { kind: 'card' }, summary: `交 ${replies.length} 条评论回复${aboutPrice(a) ? '（涉及价格）' : ''}`,
+        text: `写好了 ${replies.length} 条评论回复，复制就能用。`,
+      };
+    }
+    case 'write_copy': {
+      const title = str(a.title, 30);
+      const versions = lines(a.versions, 3, 300);
+      if (!title || !versions.length) return { ok: false, problems: ['title（写的是什么，30 字内）和 versions（1 到 3 版，每版 300 字内）都要写'], fixable: true };
+      return {
+        ok: true, card: { type: 'copy', title, body: str(a.note, 120), items: versions, suggestion: false }, hash: null, orderId: null, apply: { kind: 'card' },
+        summary: `交${title}`, text: `${title}写好了，${versions.length} 版，复制就能用。`,
+      };
+    }
+    case 'adjust_persona': {
+      const key = str(a.key, 40);
+      const value = str(a.value, 200);
+      const def = (PERSONA_KEYS as readonly string[]).includes(key) ? bizItemDef(key) : null;
+      if (!def || !value) return { ok: false, problems: [`key 要是 ${PERSONA_KEYS.join(' / ')} 之一，value 写新的说法（200 字内）`], fixable: true };
+      return {
+        ok: true, card: { type: 'persona', title: `${def.label}：${value.slice(0, 20)}`, body: value, items: lines([a.why], 1, 120), suggestion: false },
+        hash: null, orderId: null, apply: { kind: 'persona', key, value }, summary: `把企业资料里的「${def.label}」改成：${value}`,
+        text: `「${def.label}」记成：${value}。`,
+      };
+    }
+    case 'make_week_review': {
+      const week = Number(a.week);
+      if (!Number.isInteger(week) || week < 1) return { ok: false, problems: ['week 要是从 1 起的整数'], fixable: true };
+      return { ok: true, card: null, hash: null, orderId: null, apply: { kind: 'review', week }, summary: `生成第 ${week} 周的复盘`, text: `第 ${week} 周的复盘出来了。` };
+    }
+    case 'apply_adjustments': {
+      const week = Number(a.week);
+      if (!Number.isInteger(week) || week < 1) return { ok: false, problems: ['week 要是从 1 起的整数（复盘的那一周）'], fixable: true };
+      const row = await grantRow(grantId);
+      const user = { id: row.userId!, tenantId: row.tenantId! };
+      let v;
+      try { v = await weekReviewView(user, row.id, String(week)); } catch (e) { return { ok: false, problems: [(e as Error).message], fixable: false }; }
+      if (!v.adjustments?.length) return { ok: false, problems: ['这一周还没有复盘或者没有调整建议，先 make_week_review'], fixable: false };
+      const want = lines(a.adjustmentIds, 3, 64);
+      const open = v.adjustments.filter((x) => !x.applied);
+      const picked = (want.length ? open.filter((x) => want.includes(x.id)) : open).slice(0, 3);
+      if (!picked.length) return { ok: false, problems: [want.length ? '这几条建议没有，或者已经采纳过了；用 read_week 看 id' : '这一周的调整都采纳过了'], fixable: false };
+      const { tasks } = await grantTasks(row);
+      const next = tasks.filter((t) => t.week === week + 1 && (t.status === 'scheduled' || t.status === 'returned'));
+      const changes = picked.flatMap((x) => next.filter((t) => t.contentType === x.contentType)
+        .map((t) => ({ adjustmentId: x.id, taskId: t.id, date: t.date, before: t.title, after: null as string | null })));
+      return {
+        ok: true, card: { type: 'plan_change', title: `按第 ${week} 周复盘调整第 ${week + 1} 周`, week, changes },
+        hash: hashOf({ g: v.generatedAt, a: v.adjustments.map((x) => [x.id, x.applied]) }), orderId: null, apply: { kind: 'adjust', week, ids: picked.map((x) => x.id) },
+        summary: `按第 ${week} 周复盘调整第 ${week + 1} 周：${picked.map((x) => x.title).join('；')}`, text: `按第 ${week} 周的复盘调整了第 ${week + 1} 周的计划。`,
+      };
+    }
+    case 'campaign_retopic': {
+      const got = await openOrder(grantId, str(a.orderId, 64));
+      if (!('order' in got)) return { ok: false, ...got };
+      const direction = str(a.direction, 120);
+      if (!direction) return { ok: false, problems: ['direction 写这条按活动要换成什么方向（120 字内）'], fixable: true };
+      const { order } = got;
+      const label = await labelOf(grantId, order.id);
+      return {
+        ok: true, card: null, hash: itemHash(order), orderId: order.id, apply: { kind: 'retopic', order, direction },
+        summary: `按活动把 ${mmdd(order.date)} 这条${label}换个方向：${direction}`, text: `按活动把 ${mmdd(order.date)} 这条${label}换了方向。`,
+      };
+    }
+  }
+}
+
+export interface WriteInput { grantId: string; taskId: string; workflowId: string; callId: string; tool: WriteTool; args: Args; consult?: boolean }
+
+type Done = { ok: boolean; problems?: string[]; [k: string]: unknown };
+
+/** 真正去做（批过了，或者权限是直接做）。改数据的调 server 的规则函数；结果卡和写入尽量放在同一个事务里。 */
+async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, approved: boolean, effectKey: string): Promise<Done> {
+  const from = TOOL_RULES[input.tool].advisor;
+  const card = (c: AdvisorCard | null, text: string, result: Done) => ({ grantId: input.grantId, dedupeKey: effectKey, from, kind: 'card' as const, taskId: input.taskId, text, meta: { card: c, result } });
+  const row = await grantRow(input.grantId);
+  const user = { id: row.userId!, tenantId: row.tenantId! };
+  const fail = (e: unknown): Done => ({ ok: false, problems: [(e as Error)?.message || '没做成'] });
+  const a = p.apply;
+  switch (a.kind) {
+    case 'topic':
+    case 'card': {
+      const result: Done = a.kind === 'topic'
+        ? { ok: true, orderId: a.order.id, date: a.order.date, title: a.topic.title, registered: true }
+        : { ok: true, delivered: true };
+      // 写进计划和结果卡放进同一个事务：要么都有要么都没有，重试时看到结果卡就是写成了。
+      const out = await prisma.$transaction(async (tx) => {
+        await board.lockAdvisorMessages(tx, input.grantId);
+        const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: effectKey } } });
+        if (hit) return ((hit.metaJson as { result?: Done } | null)?.result ?? { ok: true }) as Done;
+        if (a.kind === 'topic') {
+          const written = await writeTopics(tx, new Map([[a.order.id, a.topic]]), a.overwrite);
+          if (!written.length) return { ok: false, problems: ['没写进去：这条刚刚开始制作，或者被别处改了。先 read_item 看现在的样子'] };
+        }
+        await board.appendAdvisorMessageTx(tx, card(p.card, p.text, result));
+        return result;
+      });
+      if (out.ok && a.kind === 'topic') await queueRegistrationsQuietly(input.grantId);
+      return out;
+    }
+    case 'persona': {
+      // 批过的（老板点了批准）记成已确认；直接做的记成待确认，老板在企业资料里确认（同老对话的 record_profile）。两个函数同值重写都是幂等的。
+      const def = bizItemDef(a.key)!;
+      try {
+        if (approved) await putUserValue(user, def, a.value);
+        else await putChatValue(user, def, a.value, null);
+      } catch (e) { return fail(e); }
+      const result: Done = { ok: true, key: a.key, confirmed: approved };
+      const text = approved ? `「${def.label}」已经改成：${a.value}。` : `「${def.label}」记成：${a.value}，等你在企业资料里确认。`;
+      await board.appendAdvisorMessage(card(p.card, text, result));
+      return result;
+    }
+    case 'review': {
+      // 已经生成过就不再调复盘模型（重试、重复叫醒都一样），卡片照库里的复盘出。
+      let v;
+      try {
+        v = await weekReviewView(user, row.id, String(a.week));
+        if (!v.generatedAt) v = await generateWeekReview(user, row.id, String(a.week));
+      } catch (e) { return fail(e); }
+      const c: AdvisorCard = {
+        type: 'review', title: `第 ${v.week} 周复盘`, week: v.week, startDate: v.startDate, endDate: v.endDate, metCount: v.metCount, targetCount: v.targets.length,
+        judgments: v.judgments ?? [], adjustments: (v.adjustments ?? []).map((x) => ({ id: x.id, title: x.title, desc: x.desc })),
+      };
+      const result: Done = { ok: true, week: v.week, metCount: v.metCount, targetCount: v.targets.length, adjustments: c.adjustments };
+      await board.appendAdvisorMessage(card(c, `第 ${v.week} 周复盘出来了：${v.targets.length} 项指标达标 ${v.metCount} 项。`, result));
+      return result;
+    }
+    case 'adjust': {
+      let v;
+      try { v = await applyWeekAdjustments(user, row.id, String(a.week), { adjustmentIds: a.ids }); } catch (e) { return fail(e); }
+      await queueRegistrationsQuietly(input.grantId);
+      const { tasks } = await grantTasks(row);
+      const dateOf = new Map(tasks.map((t) => [t.id, t.date]));
+      const changes = v.applied.filter((x) => a.ids.includes(x.adjustmentId))
+        .map((x) => ({ adjustmentId: x.adjustmentId, taskId: x.taskId, date: dateOf.get(x.taskId) ?? null, before: x.before.title, after: x.after.title }));
+      const c: AdvisorCard = { type: 'plan_change', title: `按第 ${a.week} 周复盘调整第 ${a.week + 1} 周`, week: a.week, changes };
+      const result: Done = { ok: true, week: a.week, changed: changes.length };
+      await board.appendAdvisorMessage(card(c, `按第 ${a.week} 周的复盘改了第 ${a.week + 1} 周的 ${changes.length} 条内容。`, result));
+      return result;
+    }
+    case 'retopic': {
+      // 同老对话的 retopic：按方向重出这一条的选题（draftTopics，会调选题模型），写进计划（writeTopics），登记给制作。
+      const week = weekOf(dateKey(row.startAt!), a.order.date);
+      let topics: Map<string, StoredTopic>;
+      try {
+        ({ topics } = await draftTopics(row, week, {
+          taskIds: [a.order.id], overwrite: true, directions: [{ contentType: (a.order.contentType ?? 'persona') as never, title: a.direction, desc: '' }],
+        }));
+      } catch (e) { return fail(e); }
+      const topic = topics.get(a.order.id);
+      if (!topic) return { ok: false, problems: ['这次选题没写好，再试一次或者照实交回'] };
+      const old = a.order.opsTopicJson as StoredTopic | null;
+      const c: AdvisorScriptCard = {
+        type: 'script', action: 'swap', orderId: a.order.id, date: a.order.date, contentLabel: await labelOf(input.grantId, a.order.id),
+        title: topic.title, why: topic.why, points: topic.points, topics: topic.topics ?? [], shots: topic.script?.shots ?? [], replaced: old?.title ?? null,
+      };
+      const result: Done = { ok: true, orderId: a.order.id, title: topic.title, registered: true };
+      const out = await prisma.$transaction(async (tx) => {
+        await board.lockAdvisorMessages(tx, input.grantId);
+        const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: effectKey } } });
+        if (hit) return ((hit.metaJson as { result?: Done } | null)?.result ?? { ok: true }) as Done;
+        const written = await writeTopics(tx, topics, true);
+        if (!written.length) return { ok: false, problems: ['这条已经开始制作，不能再换选题'] };
+        await board.appendAdvisorMessageTx(tx, card(c, `按活动把 ${mmdd(a.order.date)}《${old?.title ?? ''}》换成了《${topic.title}》，已交给制作。`, result));
+        return result;
+      });
+      if (out.ok) await queueRegistrationsQuietly(input.grantId);
+      return out;
+    }
+  }
+}
 
 /**
  * 执行写工具。同一流程的同一次调用只做一次（结果卡的去重键 effect:<流程>:<调用>，重试直接拿上次的结果）。
- * 递过奏折的：只有批准了才做，而且递折时那条内容的指纹变了（计划在批之前变了）就不做、在消息流里说明原因。
- * 没递奏折的：现在的权限必须是「直接做」。已经开始制作的内容不能改。
+ * 递过奏折的：只有批准了才做，而且递折时的指纹变了（计划在批之前变了）就不做、在消息流里说明原因。
+ * 没递奏折的：现在的权限必须是「直接做」。consult=true（别的参谋请他看一眼）时只做「直接做」的出卡工具，要批的只给意见。
  */
 export async function runWriteTool(input: WriteInput): Promise<unknown> {
   const effectKey = `effect:${input.workflowId}:${input.callId}`;
   const done = await board.findAdvisorMessage(input.grantId, effectKey);
   if (done) {
-    // 上次已经写成（写进计划和结果卡是同一个事务）：直接拿上次的结果；登记给制作可能还没排上，再排一次（幂等）。
+    // 上次已经做成（写入和结果卡同一个事务，或者规则函数本身幂等）：直接拿上次的结果；登记给制作再排一次（幂等）。
     const prev = (done.metaJson as { result?: { ok?: boolean } } | null)?.result ?? { ok: true };
-    if (prev.ok) await queueRegistrationsQuietly(input.grantId);
+    if (prev.ok && !TOOL_RULES[input.tool].cardOnly) await queueRegistrationsQuietly(input.grantId);
     return prev;
   }
   const memorial = await board.findAdvisorMemorial(input.workflowId, input.callId);
   if (memorial && memorial.status !== 'approved') return { ok: false, problems: ['老板没有批准这件事，没做。不要再次提交'] };
-  if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool })) === 'confirm') {
+  if (!memorial && (await permNow({ grantId: input.grantId, tool: input.tool, args: input.args })) === 'confirm') {
+    if (input.consult) return { ok: false, problems: ['这一项要老板批，帮忙看的时候不做，只用文字给意见'] };
     return { ok: false, problems: ['这件事要先问老板；权限刚改成了先问你，请重新调用一次，系统会递奏折'] };
   }
   const p = await prepareWrite(input.grantId, input.tool, input.args);
-  if (memorial) {
-    const now0 = p.ok ? p.hash : (await currentHash(input.grantId, memorial.orderId));
-    if (!p.ok || now0 !== memorial.itemHash) {
-      const why = p.ok ? '这条内容在你批之前已经变了' : p.problems[0];
-      const result = { ok: false, problems: [`计划在老板批准之前变了，没执行：${why}。交回时照实说，不要再提交`] };
-      await board.appendAdvisorMessage({ grantId: input.grantId, dedupeKey: effectKey, from: 'bian', kind: 'error', taskId: input.taskId, text: `你批的「${memorial.summary}」没有执行：${why}。`, meta: { result } });
-      return result;
-    }
+  if (memorial && (!p.ok || (memorial.itemHash && p.hash !== memorial.itemHash))) {
+    const why = p.ok ? '这件事涉及的内容在你批之前已经变了' : p.problems[0];
+    const result = { ok: false, problems: [`计划在老板批准之前变了，没执行：${why}。交回时照实说，不要再提交`] };
+    await board.appendAdvisorMessage({ grantId: input.grantId, dedupeKey: effectKey, from: TOOL_RULES[input.tool].advisor, kind: 'error', taskId: input.taskId, text: `你批的「${memorial.summary}」没有执行：${why}。`, meta: { result } });
+    return result;
   }
   if (!p.ok) return { ok: false, problems: p.problems };
-  const overwrite = input.tool === 'swap_topic';
-  const result = { ok: true, orderId: p.order.id, date: p.order.date, title: p.topic.title, registered: true };
-  const text = input.tool === 'write_script'
-    ? `写好了 ${mmdd(p.order.date)}《${p.topic.title}》，已交给制作。`
-    : `把 ${mmdd(p.order.date)}《${p.card.replaced ?? ''}》换成了《${p.topic.title}》，已交给制作。`;
-  // 写进计划和结果卡放进同一个事务：要么都有要么都没有，重试时看到结果卡就是写成了（上面直接返回）。
-  const out = await prisma.$transaction(async (tx) => {
-    await board.lockAdvisorMessages(tx, input.grantId);
-    const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: effectKey } } });
-    if (hit) return (hit.metaJson as { result?: unknown } | null)?.result ?? { ok: true };
-    const written = await writeTopics(tx, new Map([[p.order.id, p.topic]]), overwrite);
-    if (!written.length) return { ok: false, problems: ['没写进去：这条刚刚开始制作，或者被别处改了。先 read_item 看现在的样子'] };
-    await board.appendAdvisorMessageTx(tx, { grantId: input.grantId, dedupeKey: effectKey, from: 'bian', kind: 'card', taskId: input.taskId, text, meta: { card: p.card, result } });
-    return result;
-  });
-  if ((out as { ok?: boolean }).ok) await queueRegistrationsQuietly(input.grantId);
+  const out = await commit(input, p, !!memorial, effectKey);
   if (faultAfterWrite > 0) { faultAfterWrite -= 1; throw new Error('测试：写完之后、返回之前出错'); }
   return out;
-}
-
-async function currentHash(grantId: string, orderId: string | null): Promise<string | null> {
-  if (!orderId) return null;
-  const o = await prisma.casefileOrder.findFirst({ where: { id: orderId, opsGrantId: grantId }, select: { opsTopicJson: true, opsStatus: true, opsStartedAt: true, date: true } });
-  return o ? itemHash(o) : null;
 }
 
 // —— 奏折 ——
@@ -403,17 +718,18 @@ export type FileResult = { ok: true; memorialId: string; waitMs: number } | { ok
 export async function fileMemorial(input: WriteInput): Promise<FileResult> {
   const hit = await board.findAdvisorMemorial(input.workflowId, input.callId);
   const limits = await advisorLimits();
+  const advisor = TOOL_RULES[input.tool].advisor;
   let m = hit;
   if (!m) {
     const p = await prepareWrite(input.grantId, input.tool, input.args);
     if (!p.ok) return { ok: false, problems: p.problems };
     m = (await board.fileAdvisorMemorial({
-      grantId: input.grantId, taskId: input.taskId, workflowId: input.workflowId, callId: input.callId, advisor: 'bian', tool: input.tool,
-      orderId: p.order.id, args: { card: p.card, input: input.args }, summary: p.summary, itemHash: p.hash, hours: limits.approvalHours,
+      grantId: input.grantId, taskId: input.taskId, workflowId: input.workflowId, callId: input.callId, advisor, tool: input.tool,
+      orderId: p.orderId, args: { card: p.card, input: input.args }, summary: p.summary, itemHash: p.hash, hours: limits.approvalHours,
     })).row;
   }
   await board.appendAdvisorMessage({
-    grantId: input.grantId, dedupeKey: `memorial:${m.id}`, from: 'bian', kind: 'memorial', taskId: input.taskId, text: `需要你确认：${m.summary}`, meta: { memorialId: m.id },
+    grantId: input.grantId, dedupeKey: `memorial:${m.id}`, from: advisor, kind: 'memorial', taskId: input.taskId, text: `需要你确认：${m.summary}`, meta: { memorialId: m.id },
   });
   await board.updateAdvisorTask(input.taskId, { status: 'waiting' });
   await board.clearAdvisorPresence(input.workflowId);
@@ -423,7 +739,7 @@ export async function fileMemorial(input: WriteInput): Promise<FileResult> {
 
 /**
  * 流程醒来（收到批复信号，或这一小段到了）看奏折：以库里为准。还在待批、没到期：返回下一段等多久；到期了标过期。
- * 过期不另写消息：状态在奏折上，读消息流时带出来；易谋交回时照实说没执行。
+ * 过期不另写消息：状态在奏折上，读消息流时带出来；参谋交回时照实说没执行。
  */
 export async function memorialOutcome(input: { memorialId: string }): Promise<{ status: string; reason: string | null; waitMs: number }> {
   const limits = await advisorLimits();
@@ -474,6 +790,11 @@ export async function createScheduledTasks(): Promise<{ tasks: { taskId: string;
       }
       if (r.task.status === 'queued') out.push({ taskId: r.task.id, workflowId: r.task.workflowId });
     }
+    // 事件叫醒的事（回填后诸葛复盘）起流程时 Temporal 连不上的：这里补起（流程已经在跑的，起的时候会被认出来，不会起两条）。
+    const stuck = await prisma.advisorTask.findMany({
+      where: { grantId, source: 'event', status: 'queued', createdAt: { gte: new Date(now().getTime() - 3 * 86_400_000) } }, select: { id: true, workflowId: true },
+    });
+    for (const t of stuck) if (!out.some((o) => o.taskId === t.id)) out.push({ taskId: t.id, workflowId: t.workflowId });
   }
-  return { tasks: out, timeoutMs: Math.round((limits.approvalHours * 3 + 2) * 3_600_000) };
+  return { tasks: out, timeoutMs: advisorTaskTimeoutMs(limits) };
 }

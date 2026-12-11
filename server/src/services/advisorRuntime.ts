@@ -14,13 +14,16 @@ import { MAX_ATTACHMENTS_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, validateImageRefer
 import { planGateState, PlanRequiredError } from './planGate.js';
 import { assertPlanActive, ensureQuota } from './tokenQuota.js';
 import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
-import { advisorEnabledFor } from './advisorFlag.js';
+import { advisorEnabledFor, advisorLimits } from './advisorFlag.js';
+import { canReviewWeek } from './opsWeekly.js';
+import { advisorSettings } from './opsTeam.js';
+import { shanghaiClock } from './opsTopics.js';
 import {
-  REJECT_REASON_MAX, appendAdvisorMessage, decideAdvisorMemorial, findAdvisorMessage, listAdvisorMessages, listAdvisorTasks, markAdvisorRead, memorialView,
+  REJECT_REASON_MAX, appendAdvisorMessage, createAdvisorTask, decideAdvisorMemorial, findAdvisorMessage, listAdvisorMessages, listAdvisorTasks, markAdvisorRead, memorialView,
   messageViews, setAdvisorFeedback,
 } from './advisorBoard.js';
 import {
-  ADVISOR_CORE_KEYS, ADVISOR_TEXT_ATTACHMENT_MAX, ADVISOR_TEXT_ATTACHMENTS_MAX, ADVISOR_SIGNALS, ADVISOR_TASK_QUEUE_DEFAULT, ADVISOR_WORKFLOWS, chatWorkflowId, type AdvisorDecideSignal, type AdvisorInboxItem,
+  ADVISOR_CORE_KEYS, ADVISOR_TEXT_ATTACHMENT_MAX, advisorTaskTimeoutMs, ADVISOR_TEXT_ATTACHMENTS_MAX, ADVISOR_SIGNALS, ADVISOR_TASK_QUEUE_DEFAULT, ADVISOR_WORKFLOWS, chatWorkflowId, type AdvisorDecideSignal, type AdvisorInboxItem,
 } from '../data/advisorRuntime.js';
 
 type Actor = { id: string; tenantId: string };
@@ -31,6 +34,8 @@ type Actor = { id: string; tenantId: string };
 export interface AdvisorSignaler {
   signalChat(grantId: string, item: AdvisorInboxItem): Promise<void>;
   signalDecision(workflowId: string, signal: AdvisorDecideSignal): Promise<void>;
+  /** 起一件事的流程（事件叫醒用）。已经在跑不算错。 */
+  startTask(taskId: string, workflowId: string, timeoutMs: number): Promise<void>;
 }
 
 let override: AdvisorSignaler | null = null;
@@ -58,6 +63,13 @@ export function signalerFor(client: Client, queue = taskQueue()): AdvisorSignale
     },
     async signalDecision(workflowId, signal) {
       await client.workflow.getHandle(workflowId).signal(ADVISOR_SIGNALS.decide, signal);
+    },
+    async startTask(taskId, workflowId, timeoutMs) {
+      try {
+        await client.workflow.start(ADVISOR_WORKFLOWS.task, { workflowId, taskQueue: queue, args: [{ taskId }], workflowExecutionTimeout: timeoutMs });
+      } catch (e) {
+        if ((e as Error)?.name !== 'WorkflowExecutionAlreadyStartedError') throw e;
+      }
     },
   };
 }
@@ -242,4 +254,41 @@ export async function advisorQuickAsksView(user: Actor, grantId: string): Promis
 export async function advisorTasksView(user: Actor, grantId: string): Promise<AdvisorTasksView> {
   const row = await advisorGrant(user, grantId, { active: false });
   return { tasks: await listAdvisorTasks(row.id) };
+}
+
+/**
+ * 事件叫醒：老板回填了第 week 周的数据（PUT …/weeks/:week/fill 写成功之后调，失败不影响回填）。名单里的开通交给诸葛做一件事：
+ * 出这一周的复盘，按复盘调整下一周（权限照旧：weekly_review / adjust_plan）。同一周只建一件（去重键 review:<周>）；
+ * 还没到能复盘的时候（周六以前）、这一周的复盘在参谋团里被暂停（review:<周>）、已经生成过的，都不建，和老的回填后自动复盘同一套判断。
+ * 名单外的开通照旧走老的自动复盘（routes/opsPlan.ts 的 autoReviewAfterFill），两边不会都做。
+ */
+export async function advisorWeekFilled(user: Actor, grantId: string, week: number): Promise<'started' | 'skipped'> {
+  const row = await userGrant(user, grantId);
+  if (row.status !== 'active' || !row.startAt || !Number.isInteger(week) || week < 1) return 'skipped';
+  if (!canReviewWeek(dateKey(row.startAt), week, shanghaiClock(now()))) return 'skipped';
+  if ((await advisorSettings(row)).get('jun')?.cadence === 'paused') return 'skipped';
+  if (await prisma.opsUpcomingPause.findUnique({ where: { grantId_itemKey: { grantId: row.id, itemKey: `review:${week}` } }, select: { id: true } })) return 'skipped';
+  const done = await prisma.opsPlanWeekReview.findUnique({ where: { grantId_week: { grantId: row.id, week } }, select: { generatedAt: true } });
+  if (done?.generatedAt) return 'skipped';
+  const limits = await advisorLimits();
+  const brief = {
+    goal: `做第 ${week} 周的复盘，再按复盘调整第 ${week + 1} 周的计划`,
+    basis: `老板回填了第 ${week} 周的数据`,
+    decided: '复盘按回填的数据和达标线来，没回填的照实写缺哪几条',
+    deliver: `第 ${week} 周的复盘（make_week_review），有调整建议就按复盘调整下一周（apply_adjustments）`,
+    returnTo: '老板',
+  };
+  const r = await createAdvisorTask({
+    grantId: row.id, dedupeKey: `review:${week}`, source: 'event', advisor: 'jun', title: `第 ${week} 周复盘`, brief, dailyCap: limits.dailyTasks,
+  });
+  if (!r.ok) return 'skipped';
+  if (r.created) {
+    await appendAdvisorMessage({
+      grantId: row.id, dedupeKey: `dispatch:${r.task.id}`, from: 'jun', kind: 'dispatch', taskId: r.task.id,
+      text: `你回填了第 ${week} 周的数据，诸葛接下这件事：做这一周的复盘`, meta: { brief, to: 'jun' },
+    });
+  }
+  if (r.task.status !== 'queued') return 'skipped';
+  await (await signaler()).startTask(r.task.id, r.task.workflowId, advisorTaskTimeoutMs(limits));
+  return 'started';
 }
