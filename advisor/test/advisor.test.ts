@@ -13,7 +13,7 @@ import { __clearFeatureCache, setFeatureFlag, setFeatureFlagPayload } from '../.
 import { __resetPlanGate } from '../../server/src/services/planGate.js';
 import { createOrReplayOpsGrant, grantTasks, opsGrantRequestSchema } from '../../server/src/services/opsPlanGrant.js';
 import { __setAdvisorSignalerForTest, signalerFor } from '../../server/src/services/advisorRuntime.js';
-import { dateKey } from '../../server/src/services/clock.js';
+import { dateKey, runWithNow } from '../../server/src/services/clock.js';
 import { profileSnapshot, putChatValue } from '../../server/src/services/businessProfile.js';
 import { readOnboardingState } from '../../server/src/services/bizOnboarding.js';
 import { bizItemDef } from '../../server/src/data/businessProfile.js';
@@ -1143,12 +1143,14 @@ describe('参谋运行时', () => {
   });
 
   test('名单里的开通不跑老的定时选题（ops-plan-topics），名单外照旧', async () => {
-    const inList = await openGrant();
-    const outList = await openGrant();
+    // 时间钉死在某个周三上午：方案周一开始（前 2 天准备，周三起有内容），老的定时选题只出本周。
+    // 不钉的话，周六、周日 18:00 前开的方案本周没有内容（第一条落到下周一），这条会随跑的日子变红（2026-12-12 周六零点复现）。
+    const inList = await openGrant('2026-12-07');
+    const outList = await openGrant('2026-12-07');
     await allow([inList.grantId]);
     __setOpsTopicsModelForTest(okTopics);
     topicCalls = 0;
-    await scanOpsTopics();
+    await runWithNow(new Date('2026-12-09T10:00:00+08:00'), () => scanOpsTopics());
     const withTopic = async (grantId: string) => (await prisma.casefileOrder.findMany({ where: { opsGrantId: grantId }, select: { opsTopicJson: true } })).filter((o) => o.opsTopicJson).length;
     assert.equal(await withTopic(inList.grantId), 0, '名单里的：选题由易谋按到点开工写');
     assert.ok(await withTopic(outList.grantId) > 0, '名单外的照旧自动出选题');
