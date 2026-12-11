@@ -24,7 +24,8 @@ async function anyAgentKey(): Promise<string> {
   return (await prisma.agent.findFirstOrThrow({ select: { key: true } })).key;
 }
 
-before(async () => { await getApp(); await cleanBusiness(); await seedBaseline(); });
+// 这组接口挂在运营方案开关后面（2026-12-12）；关着时的 404 见 test/featureFlagDefaults.test.ts。
+before(async () => { await getApp(); await cleanBusiness(); await seedBaseline(); await setFeatureFlag('ops-plan', true); });
 after(async () => { __setBizParseModelForTest(null); await closeApp(); });
 
 describe('企业资料汇总', () => {

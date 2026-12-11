@@ -6,7 +6,10 @@ import type { FastifyReply } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
 
-const cache = new Map<string, { v: boolean; t: number }>();
+// 缓存存「行的状态」：enabled 为行上的值，null = 没有这一行。默认值在读出来之后由调用方各自套，
+// 不进缓存——否则同一个 key 的不同调用方会互相串（2026-12-12：定时任务以默认 true 读 'ops-plan'，
+// 把 true 写进缓存，60 秒内运营方案接口以默认 false 读也拿到 true）。守卫 test/featureFlagDefaults.test.ts。
+const cache = new Map<string, { enabled: boolean | null; t: number }>();
 const payloadCache = new Map<string, { v: unknown; t: number }>();
 const TTL_MS = 60_000;
 
@@ -19,21 +22,20 @@ export function isComplianceFlag(key: string): boolean {
 }
 
 /**
- * 读功能开关（默认开）。
- * - 普通开关：60s 内存缓存。
+ * 读功能开关。没有这一行时返回 def（默认 true）；有行时以行为准，和 def 无关。
+ * - 普通开关：60s 内存缓存（缓存的是行的状态，不是套过 def 的结果）。
  * - 合规开关或显式 opts.fresh：绕过缓存，直读 DB（多实例即时一致）。
  */
 export async function isFeatureEnabled(key: string, def = true, opts: { fresh?: boolean } = {}): Promise<boolean> {
   const fresh = opts.fresh || COMPLIANCE_FLAGS.has(key);
   if (!fresh) {
     const c = cache.get(key);
-    const nowMs = Date.now();
-    if (c && nowMs - c.t < TTL_MS) return c.v;
+    if (c && Date.now() - c.t < TTL_MS) return c.enabled ?? def;
   }
   const row = await prisma.featureFlag.findUnique({ where: { id: key }, select: { enabled: true } });
-  const v = row ? row.enabled : def;
-  if (!fresh) cache.set(key, { v, t: Date.now() });
-  return v;
+  const enabled = row ? row.enabled : null;
+  if (!fresh) cache.set(key, { enabled, t: Date.now() });
+  return enabled ?? def;
 }
 
 /**

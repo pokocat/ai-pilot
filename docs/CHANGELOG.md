@@ -6,6 +6,13 @@
 
 ## 变更日志
 
+### 2026-12-12 · 开关缓存不再把默认值串给别的调用方；企业资料接口挂上运营方案开关 · 影响面：`services/featureFlag.ts`（所有功能开关）、`/api/business-profile/*`、定时任务 `ops-plan-topics/swap`、`deploy/sql/2026-12-12-ops-plan-advisor.sql`
+
+- **开关缓存（所有开关）**：`isFeatureEnabled` 的 60 秒缓存原来存的是「套过默认值的布尔」。开关行不存在时，定时任务 `ops-plan-topics`、`ops-plan-swap`（以默认 `true` 读）一跑，就把 `ops-plan` → true 写进缓存，之后 60 秒内运营方案的 46 个接口（以默认 `false` 读）也是开的，等于时开时关。新测试在修之前的代码上复现出来了：定时任务读过之后 `opsPlanEnabled()` 返回 true。现在缓存只存行的状态（有行时的 enabled，或「没有行」），默认值由调用方读出来后自己套；两个定时任务也补上了 `false`。全仓核对过：修之前同一个 key 用不同默认值读的只有 `ops-plan`，其余 key 行为不变。守卫 `test/featureFlagDefaults.test.ts`（无行时先以默认 true 读、再以默认 false 读，结果必须是 false）。
+- **企业资料接口**：`/api/business-profile/*` 的 14 个接口原来按第一段契约 §22 没挂开关。统筹改了这个决定，现在都先过 `ops-plan`，关着回 404 `OPS_PLAN_DISABLED`。挂在插件级 `onRequest`，先于鉴权、套餐闸和读 body。无套餐放行名单保留。parse-text / parse-file 的单独限流这次不做，记 13-todo。
+- **建表 SQL**：第 1 段末尾显式建开关行 `ops-plan`、`advisor-runtime`，`enabled=false`，已有的行不动；第 0 段遇到这两行已存在且开着就停。理由：运营后台功能开关页不管这两个 key，建不了行。上线手册 §6 改成用命令开关，不走后台。
+- 验证（Mini，Node 24.12.0，独立 PG18）：`tsc --noEmit` 0；涉及开关、企业资料和运营方案的 29 个测试文件 606/606；`test:profile` 12/12；SQL 演练重跑，`migrate diff` 无差异、`schema_check` 通过、两行开关都是关，已开着的开关行会被第 0 段拦下。没有重跑全量。
+
 ### 2026-12-12 · 运营方案首次上线的建表 SQL 与上线手册 · 影响面：`deploy/sql/`、`docs/OPS_PLAN_LAUNCH.md`、`docs/DEPLOYMENT.md` §5.4a、`docs/agents/13-todo.md`
 
 - 新增 `deploy/sql/2026-12-12-ops-plan-advisor.sql`，正式库从 `02e0f208` 升到 main `d1e86217`。DDL 由 `prisma migrate diff --from-schema-datamodel <02e0f208 的 schema> --to-schema-datamodel prisma/schema.prisma --script` 生成后原样照抄，内容是 16 张新表加 28 个索引、4 张老表加可空列（共 19 列）、老表上 2 个索引；没有 DROP、没有改类型。照 2026-11-24 的做法，由临时迁移账号 `SET ROLE aibuzz` 执行，再给 `junshi_app` 授读写。全文分五段：第 0 段只读检查，不过就停；第 2 段改老表，单独一个事务，`lock_timeout 5s`，挑低峰执行；第 3 段的老表索引用 `CONCURRENTLY`；第 4 段是执行后核对。这次没有执行，也没有连线上。

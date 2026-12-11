@@ -8,6 +8,9 @@
 -- 只做了三处机械调整：① 按对线上的影响分成下面三段，各自一个事务；② 段首切到属主 aibuzz、段尾给 junshi_app 授权（照 2026-11-24 那次的做法）；
 --   ③ 老表上的两个索引改成 CREATE INDEX CONCURRENTLY IF NOT EXISTS（不挡写入；索引名、列与生成的一致，结构比对认的是同一个索引）。
 -- 内容：16 张新表 + 28 个新表索引；4 张老表加可空列（不设默认值，只改表定义，不重写数据）；2 个老表索引。没有 DROP、没有改类型、没有改约束。
+-- 另外（不是 migrate diff 生成的，手写的两行数据）：第 1 段末尾显式建开关行 ops-plan、advisor-runtime，enabled=false。
+--   不靠「没有行就按默认值」：运营后台的功能开关页不管这两个 key，行只能在这里建；已有的行不动（ON CONFLICT DO NOTHING）。
+--   打开时：advisor-runtime 用 server/scripts/advisorEnable.ts；ops-plan 见 docs/OPS_PLAN_LAUNCH.md §6。
 -- pgvector.sql 不变；向量列不归 Prisma 管，这份 SQL 不碰。
 --
 -- 执行账号：临时迁移账号（执行完删除），要能 SET ROLE aibuzz（aibuzz 是现有表的属主；改老表、建索引都要属主身份）。
@@ -32,6 +35,9 @@ BEGIN
   IF (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'public.casefile_order'::regclass) <> 'aibuzz' THEN
     RAISE EXCEPTION '老表属主不是 aibuzz，和预期不符，先查清再跑';
   END IF;
+  IF EXISTS (SELECT 1 FROM feature_flag WHERE id IN ('ops-plan', 'advisor-runtime') AND enabled) THEN
+    RAISE EXCEPTION '开关行 ops-plan / advisor-runtime 已存在且是开着的（02e0f208 的代码里没有这两个开关），先查清是谁建的';
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('ops_plan_grant', 'ops_advisor_setting', 'ops_upcoming_pause', 'ops_plan_outbox', 'advisor_message', 'advisor_task', 'advisor_memorial', 'advisor_presence', 'advisor_reader', 'advisor_feedback', 'ops_plan_receipt', 'ops_post_metric', 'ops_biz_metric', 'ops_biz_import', 'ops_metric_recognition', 'ops_plan_week_review')) THEN
     RAISE EXCEPTION '已有同名新表（第 1 段跑过？），按文件头「中途失败」处理';
   END IF;
@@ -40,7 +46,7 @@ END $$;
 SELECT relname, n_live_tup, pg_size_pretty(pg_total_relation_size(relid)) AS total
   FROM pg_stat_user_tables WHERE relname IN ('user_journey', 'session', 'memory', 'casefile_order') ORDER BY relname;
 
--- ========== 第 1 段：16 张新表和它们的索引（线上代码不读，零影响） ==========
+-- ========== 第 1 段：16 张新表和它们的索引、两个关着的开关行（线上代码不读，零影响） ==========
 BEGIN;
 SET LOCAL ROLE aibuzz;
 SET LOCAL lock_timeout = '5s';
@@ -415,6 +421,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   "ops_metric_recognition",
   "ops_plan_week_review"
   TO junshi_app;
+
+-- 开关行：显式关着（已有的行不动）
+INSERT INTO feature_flag (id, enabled, "updatedAt") VALUES
+  ('ops-plan', false, now() AT TIME ZONE 'UTC'),
+  ('advisor-runtime', false, now() AT TIME ZONE 'UTC')
+ON CONFLICT (id) DO NOTHING;
 COMMIT;
 
 -- ========== 第 2 段：四张老表加可空列（拿一下排他锁，挑低峰；拿不到锁 5 秒后回滚，可重跑） ==========
@@ -461,6 +473,8 @@ RESET lock_timeout;
 RESET ROLE;
 
 -- ========== 第 4 段：执行后只读核对 ==========
+-- 两个开关行都在、都是关的（应 2 行，enabled 都是 f）
+SELECT id, enabled FROM feature_flag WHERE id IN ('ops-plan', 'advisor-runtime') ORDER BY id;
 -- 16 张新表都在、属主 aibuzz，junshi_app 有读写（四列应全是 t）
 SELECT c.relname, pg_get_userbyid(c.relowner) AS owner,
        has_table_privilege('junshi_app', c.oid, 'SELECT') AS sel, has_table_privilege('junshi_app', c.oid, 'INSERT') AS ins,

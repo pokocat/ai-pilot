@@ -11,6 +11,7 @@ import type {
   BizProfileItemWriteRequest,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
+import { opsPlanEnabled } from '../services/opsPlanGrant.js';
 import { resolveUser } from '../services/context.js';
 import { recordAudit } from '../services/audit.js';
 import { bizItemDef } from '../data/businessProfile.js';
@@ -61,6 +62,13 @@ function audit(user: User, action: string, payload: Prisma.InputJsonObject = {})
 }
 
 export async function businessProfileRoutes(app: FastifyInstance) {
+  // 运营方案开关（2026-12-12 统筹拍板，改掉第一段契约 §22「不加开关」）：这组接口唯一的调用方是声量AI 的运营方案页面，
+  // 关着时和运营方案的用户接口同样回 404 OPS_PLAN_DISABLED。挂在 onRequest：先于鉴权、套餐闸和读 body（parse-file 不收上传）。
+  // 只管本插件里的路由（没有 fastify-plugin 包装，钩子不外溢）。守卫 test/featureFlagDefaults.test.ts。
+  app.addHook('onRequest', async (_req, reply) => {
+    if (!(await opsPlanEnabled())) return reply.code(404).send({ error: '运营方案还没开放', code: 'OPS_PLAN_DISABLED' });
+  });
+
   app.get('/business-profile', async (req) => {
     const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
     return profileView(user);

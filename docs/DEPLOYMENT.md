@@ -493,7 +493,7 @@ fc-list :lang=zh | wc -l && fc-match "Noto Sans CJK SC" && fc-match "Noto Serif 
 
 ### 5.4a 运营方案首次上线
 
-顺序、账号、执行前后核对、开关和回退全在 **`docs/OPS_PLAN_LAUNCH.md`**。要点：先由临时迁移账号在正式库执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql`（属主 `aibuzz`，`junshi_app` 读写；第 2 段给四张老表加可空列，挑低峰）；再给发布机测试库 `junshi_migration_test` 同步表结构；然后 `deploy-prod.sh --schema-reviewed`。开关 `ops-plan` 关着时用户接口 404、服务间接口 503；要关就设 `enabled=false`，不要删行。参谋运行时（下一节）在运营方案跑通之后再上。
+顺序、账号、执行前后核对、开关和回退全在 **`docs/OPS_PLAN_LAUNCH.md`**。要点：先由临时迁移账号在正式库执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql`（属主 `aibuzz`，`junshi_app` 读写；第 2 段给四张老表加可空列，挑低峰）；再给发布机测试库 `junshi_migration_test` 同步表结构；然后 `deploy-prod.sh --schema-reviewed`。建表 SQL 同时显式建关着的开关行 `ops-plan`、`advisor-runtime`（后台功能开关页不管这两个 key，开关用命令）。`ops-plan` 关着时运营方案和企业资料的用户接口 404、服务间接口 503。参谋运行时（下一节）在运营方案跑通之后再上。
 
 ### 5.4 参谋运行时（Temporal + advisor worker）
 
