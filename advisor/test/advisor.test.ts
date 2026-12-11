@@ -852,6 +852,41 @@ describe('参谋运行时', () => {
     assert.match(second, /已经递过/);
   });
 
+  test('鸣璋改人设：人设卡带改的是哪一项（itemKey）和记成已确认还是待确认（confirmed）', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    let n = 0;
+    brain = (req, who) => {
+      if (who !== 'ip') return say('无');
+      if (all(req).includes('【交接单】')) {
+        return called(req, 'adjust_persona') ? say('改好了。')
+          : call('adjust_persona', n === 1 ? { key: 'catchphrase', value: '说干就干', why: '老板常这么说' } : { key: 'on_camera_style', value: '直着说，语速慢一点', why: '老板说不装温柔' }, 'c-persona');
+      }
+      return called(req, 'take_task') ? say('接了。') : call('take_task', { goal: '改资料', basis: '老板说的', decided: '没有', deliver: '改好', returnTo: '老板' }, `c-take-${n}`);
+    };
+    const personaCards = async () => (await stream(token, grantId)).messages.filter((m: { kind: string; card?: { type: string } }) => m.kind === 'card' && m.card?.type === 'persona').map((m: { card: unknown }) => m.card);
+    // 直接做：记成待确认，confirmed=false
+    await perm(grantId, { adjust_persona: 'auto' }, 'daily', 'ip');
+    await send(token, grantId, '把我的出镜方式改一下', 'crid-persona-1', 'ip');
+    await doneTask(grantId);
+    let cards = await personaCards();
+    assert.equal(cards.length, 1);
+    assert.deepEqual([cards[0].itemKey, cards[0].confirmed], ['on_camera_style', false]);
+    // 先问老板：奏折上预览的卡 confirmed=false，批了之后结果卡 confirmed=true
+    n = 1;
+    await perm(grantId, { adjust_persona: 'confirm' }, 'daily', 'ip');
+    await send(token, grantId, '把我的口头禅改一下', 'crid-persona-2', 'ip');
+    const m = await pendingMemorial(grantId);
+    const board = await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks`, { token });
+    const preview = board.body.tasks.flatMap((t: { memorials: { id: string; card: { itemKey: string; confirmed: boolean } }[] }) => t.memorials).find((x: { id: string }) => x.id === m.id).card;
+    assert.deepEqual([preview.itemKey, preview.confirmed], ['catchphrase', false]);
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    await doneTask(grantId, 2);
+    cards = await personaCards();
+    assert.equal(cards.length, 2);
+    assert.deepEqual([cards[1].itemKey, cards[1].confirmed], ['catchphrase', true]);
+  });
+
   test('青衍按活动换方向：批过的那条换个说法再递也不递第二本', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);

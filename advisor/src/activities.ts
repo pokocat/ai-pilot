@@ -525,8 +525,9 @@ async function prepareWrite(grantId: string, tool: WriteTool, a: Args): Promise<
       const value = str(a.value, 200);
       const def = (PERSONA_KEYS as readonly string[]).includes(key) ? bizItemDef(key) : null;
       if (!def || !value) return { ok: false, problems: [`key 要是 ${PERSONA_KEYS.join(' / ')} 之一，value 写新的说法（200 字内）`], fixable: true };
+      // confirmed 先按「还没写」给 false（奏折上预览的就是这张），写进去时按批没批过改（commit 的 persona 分支）。
       return {
-        ok: true, card: { type: 'persona', title: `改「${def.label}」`, body: value, items: lines([a.why], 1, 120), suggestion: false },
+        ok: true, card: { type: 'persona', title: `改「${def.label}」`, body: value, items: lines([a.why], 1, 120), suggestion: false, itemKey: key as typeof PERSONA_KEYS[number], confirmed: false },
         hash: null, orderId: null, apply: { kind: 'persona', key, value }, summary: `把企业资料里的「${def.label}」改成：${value}`,
         text: `「${def.label}」记成：${value}。`,
       };
@@ -615,7 +616,8 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
       } catch (e) { return fail(e); }
       const result: Done = { ok: true, key: a.key, confirmed: approved };
       const text = approved ? `「${def.label}」已经改成：${a.value}。` : `「${def.label}」记成：${a.value}，等你在企业资料里确认。`;
-      await board.appendAdvisorMessage(card(p.card, text, result));
+      // 卡上带改的哪一项、记成了已确认还是待确认，页面据此放「去确认」入口。
+      await board.appendAdvisorMessage(card(p.card ? { ...p.card, confirmed: approved } as AdvisorCard : null, text, result));
       return result;
     }
     case 'review': {

@@ -4828,13 +4828,28 @@ export interface AdvisorPlanChangeCard {
  * （要老板自己去改，或者这一项还没有对应的写入）。
  */
 export interface AdvisorTextCard {
-  type: 'copy' | 'reply' | 'campaign' | 'persona' | 'tone' | 'note';
+  type: 'copy' | 'reply' | 'campaign' | 'tone' | 'note';
   title: string;
   body: string;
   items: string[];
   suggestion: boolean;
 }
-export type AdvisorCard = AdvisorScriptCard | AdvisorTopicsCard | AdvisorReviewCard | AdvisorPlanChangeCard | AdvisorTextCard;
+/**
+ * 鸣璋改企业资料里老板的人设 / 口头禅 / 出镜方式（adjust_persona）。body 是新的说法，items 是为什么改。
+ * itemKey：改的是企业资料哪一项（「去确认」跳到这一项，确认接口 POST /business-profile/items/:key/confirm）。
+ * confirmed：true = 老板批过奏折，已记成已确认；false = 直接做的，记成待确认（已经生效，企业资料里挂着待确认，等老板确认或删除）。
+ * 奏折上预览的卡（还没批）confirmed 为 false：那时还没写进去。
+ */
+export interface AdvisorPersonaCard {
+  type: 'persona';
+  title: string;
+  body: string;
+  items: string[];
+  suggestion: false;
+  itemKey: Extract<BizProfileItemKey, 'persona' | 'catchphrase' | 'on_camera_style'>;
+  confirmed: boolean;
+}
+export type AdvisorCard = AdvisorScriptCard | AdvisorTopicsCard | AdvisorReviewCard | AdvisorPlanChangeCard | AdvisorTextCard | AdvisorPersonaCard;
 
 export type AdvisorMemorialStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 /** 奏折上别的参谋补的一句意见（附议）。这一步不做，恒为空数组；页面可以先按这个结构留位置。 */
