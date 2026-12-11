@@ -289,6 +289,14 @@ export async function advisorWeekFilled(user: Actor, grantId: string, week: numb
     });
   }
   if (r.task.status !== 'queued') return 'skipped';
-  await (await signaler()).startTask(r.task.id, r.task.workflowId, advisorTaskTimeoutMs(limits));
+  // 起流程失败重试一次（隔 1 秒）；还不行就留在排队，等下一次到点开工（每天 9:00）补起，最长晚一天。
+  const start = async () => (await signaler()).startTask(r.task.id, r.task.workflowId, advisorTaskTimeoutMs(limits));
+  try {
+    await start();
+  } catch (e) {
+    console.warn('[advisor] 回填后起诸葛复盘的流程没成，1 秒后再试一次', row.id, week, (e as Error)?.message);
+    await new Promise((res) => setTimeout(res, 1000));
+    await start();
+  }
   return 'started';
 }

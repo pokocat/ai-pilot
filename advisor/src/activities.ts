@@ -623,7 +623,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
       let v;
       try {
         v = await weekReviewView(user, row.id, String(a.week));
-        if (!v.generatedAt) v = await generateWeekReview(user, row.id, String(a.week));
+        if (!v.generatedAt) v = await generateWeekReview(user, row.id, String(a.week), { usageMeta: stepUsage(user, 'jun', 'week_review') });
       } catch (e) { return fail(e); }
       const c: AdvisorCard = {
         type: 'review', title: `第 ${v.week} 周复盘`, week: v.week, startDate: v.startDate, endDate: v.endDate, metCount: v.metCount, targetCount: v.targets.length,
@@ -635,7 +635,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
     }
     case 'adjust': {
       let v;
-      try { v = await applyWeekAdjustments(user, row.id, String(a.week), { adjustmentIds: a.ids }); } catch (e) { return fail(e); }
+      try { v = await applyWeekAdjustments(user, row.id, String(a.week), { adjustmentIds: a.ids }, { usageMeta: stepUsage(user, 'jun', 'adjust_plan') }); } catch (e) { return fail(e); }
       await queueRegistrationsQuietly(input.grantId);
       const { tasks } = await grantTasks(row);
       const dateOf = new Map(tasks.map((t) => [t.id, t.date]));
@@ -653,6 +653,7 @@ async function commit(input: WriteInput, p: Extract<Prepared, { ok: true }>, app
       try {
         ({ topics } = await draftTopics(row, week, {
           taskIds: [a.order.id], overwrite: true, directions: [{ contentType: (a.order.contentType ?? 'persona') as never, title: a.direction, desc: '' }],
+          usageMeta: stepUsage(user, 'grow', 'campaign_retopic'),
         }));
       } catch (e) { return fail(e); }
       const topic = topics.get(a.order.id);
@@ -711,6 +712,14 @@ export async function runWriteTool(input: WriteInput): Promise<unknown> {
 }
 
 // —— 奏折 ——
+
+/**
+ * 写工具里调的 server 模型（诸葛出复盘、按复盘调整重出选题、青衍按活动重出选题）：记成 kind=advisor，
+ * agentKey = advisor:<参谋>:<哪一步>，和参谋自己的调用一起算成本（老网页路径不给，照旧记 aux）。
+ */
+function stepUsage(user: { id: string; tenantId: string }, advisor: AdvisorKey, step: string) {
+  return { auxKind: 'advisor', productCode: 'junshi', agentKey: `advisor:${advisor}:${step}`, userId: user.id, tenantId: user.tenantId };
+}
 
 /** 键排好序的 JSON：比较两次调用的参数是不是一样。 */
 function stableJson(v: unknown): string {
@@ -771,15 +780,18 @@ export async function memorialOutcome(input: { memorialId: string }): Promise<{ 
 // —— 到点开工 ——
 
 /**
- * 每天看名单里的开通：明天起往后 lookaheadDays 天，还没开始制作、还没有选题和脚本的内容，各建一件事交给易谋。
+ * 每天看名单里的开通：今天起到往后 lookaheadDays 天，还没开始制作、还没有选题和脚本的内容，各建一件事交给易谋。
+ * 从今天起：名单里的开通不再跑老的 ops-plan-topics，今天还空着的只有这里补（已开始制作的本来就不是 pending）。
  * 要老板拍的内容也一样（老板得先有脚本才知道拍什么），镜头按素材方式标「要你拍」（prepareWrite 管）。
- * 易谋那一档设成「暂停」、或这一项在「接下来 7 天」里被暂停（make:<内容 id>）的不建。返回还没起流程的那些（重跑时补起）。
+ * 易谋那一档设成「暂停」、或这一项在「接下来 7 天」里被暂停（make:<内容 id>）的不建。
+ * 返回还没起流程的那些：今天新建的，加上最近 3 天还在排队的（不管哪来的：对话派的、回填叫醒的，起流程时 Temporal 连不上留下的）。
+ * 已经在跑、只是在等位置的那些也是排队状态，再起一次会被认出来，不会起两条。
  */
 export async function createScheduledTasks(): Promise<{ tasks: { taskId: string; workflowId: string }[]; timeoutMs: number }> {
   const out: { taskId: string; workflowId: string }[] = [];
   const limits = await advisorLimits();
   const today = dateKey(now());
-  const first = addDays(today, 1);
+  const first = today;
   const last = addDays(today, limits.lookaheadDays);
   for (const grantId of await advisorGrantList()) {
     const row = await prisma.opsPlanGrant.findUnique({ where: { id: grantId } });
@@ -810,9 +822,9 @@ export async function createScheduledTasks(): Promise<{ tasks: { taskId: string;
       }
       if (r.task.status === 'queued') out.push({ taskId: r.task.id, workflowId: r.task.workflowId });
     }
-    // 事件叫醒的事（回填后诸葛复盘）起流程时 Temporal 连不上的：这里补起（流程已经在跑的，起的时候会被认出来，不会起两条）。
+    // 还在排队的事（回填叫醒、对话派的，起流程时 Temporal 连不上留下的）：这里补起（流程已经在跑的，起的时候会被认出来，不会起两条）。
     const stuck = await prisma.advisorTask.findMany({
-      where: { grantId, source: 'event', status: 'queued', createdAt: { gte: new Date(now().getTime() - 3 * 86_400_000) } }, select: { id: true, workflowId: true },
+      where: { grantId, status: 'queued', createdAt: { gte: new Date(now().getTime() - 3 * 86_400_000) } }, select: { id: true, workflowId: true },
     });
     for (const t of stuck) if (!out.some((o) => o.taskId === t.id)) out.push({ taskId: t.id, workflowId: t.workflowId });
   }

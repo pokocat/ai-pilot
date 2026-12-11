@@ -11,6 +11,11 @@ import type { AdminDateRange, AdminTokenUsageView } from '../../../shared/contra
 
 // 网关把会话上下文带进来，便于按用户/租户/会话归集。
 export interface UsageMeta {
+  /**
+   * 辅助调用（rawText / structuredMetered）记成哪种 kind，缺省 'aux'。参谋运行时里诸葛出复盘、按复盘 / 活动重出选题
+   * 走的是这条辅助出口，记成 'advisor'（agentKey 写 advisor:<参谋>:<哪一步>），成本跟着参谋算。
+   */
+  auxKind?: string;
   tenantId?: string | null;
   userId?: string | null;
   sessionId?: string | null;
@@ -115,7 +120,7 @@ export function recordAuxUsage(
 ): void {
   const usage = auxUsageOf(inputText, outputText, reported);
   if (usage.inputTokens + usage.outputTokens <= 0) return;
-  void recordTokenUsage({ ...meta, kind: 'aux', provider, model, usage });
+  void recordTokenUsage({ ...meta, kind: meta?.auxKind ?? 'aux', provider, model, usage });
 }
 
 /**

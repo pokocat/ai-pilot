@@ -17,6 +17,7 @@ import { dateKey } from '../../server/src/services/clock.js';
 import { addDays, mondayOf } from '../../server/src/services/opsSchedule.js';
 import { __setOpsTopicsModelForTest, scanOpsTopics, type TopicsModel } from '../../server/src/services/opsTopics.js';
 import { __setOpsWeeklyModelForTest } from '../../server/src/services/opsWeekly.js';
+import { recordAuxUsage, type UsageMeta } from '../../server/src/services/usage.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
 import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
 import { __setAdvisorModelForTest } from '../src/model.js';
@@ -424,8 +425,9 @@ describe('参谋运行时', () => {
     const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: a.grantId } });
     const today = dateKey(new Date());
     // 要拍的内容也一样出选题和脚本（这一期素材方式全是 Agent 制作，代码里不再按素材方式跳过）。
-    const due = (await grantTasks(g)).tasks.filter((t) => t.date >= addDays(today, 1) && t.date <= addDays(today, 2) && t.topicState === 'pending');
-    assert.ok(due.length >= 1, '计划里明后两天要有内容');
+    // 从今天起看：名单里的开通不跑老的定时选题了，今天还空着的也由这里补。
+    const due = (await grantTasks(g)).tasks.filter((t) => t.date >= today && t.date <= addDays(today, 2) && t.topicState === 'pending');
+    assert.ok(due.length >= 1, '计划里今天到后天要有内容');
     const pausedOne = due.length > 1 ? due[0] : null;
     if (pausedOne) await prisma.opsUpcomingPause.create({ data: { grantId: a.grantId, itemKey: `make:${pausedOne.id}` } });
     const want = due.filter((t) => t !== pausedOne).map((t) => t.id).sort();
@@ -878,6 +880,14 @@ describe('参谋运行时', () => {
     assert.match(second, /已经按你递的改过了/);
   });
 
+  test('辅助出口的用量按调用方给的 kind 记（参谋运行时记 advisor，缺省 aux）', async () => {
+    const { token } = await openGrant();
+    recordAuxUsage('fake-model', 'openai', 'x', 'y', { auxKind: 'advisor', agentKey: 'advisor:jun:week_review', userId: token }, { inputTokens: 120, outputTokens: 30, cachedInput: 0 });
+    recordAuxUsage('fake-model', 'openai', 'x', 'y', { userId: token }, { inputTokens: 10, outputTokens: 5, cachedInput: 0 });
+    const rows = await until(async () => { const r = await prisma.tokenUsage.findMany({ where: { userId: token } }); return r.length >= 2 ? r : null; }, '用量');
+    assert.deepEqual(rows.map((r) => [r.kind, r.agentKey, r.inputTokens]).sort(), [['advisor', 'advisor:jun:week_review', 120], ['aux', null, 10]]);
+  });
+
   test('回填叫醒诸葛：出第 1 周复盘 → 按复盘调整第 2 周递奏折 → 批准后下一周的选题改了；再回填不重复做', async () => {
     const startDate = addDays(mondayOf(dateKey(new Date())), -7);
     const { token, grantId } = await openGrant(startDate);
@@ -887,11 +897,17 @@ describe('参谋运行时', () => {
     assert.ok(next.length, '第 2 周要有还没制作的内容');
     const type = next[0].contentType;
     let reviews = 0;
-    __setOpsWeeklyModelForTest(async () => {
+    const metas: (UsageMeta | undefined)[] = [];
+    __setOpsWeeklyModelForTest(async (args) => {
       reviews += 1;
+      metas.push(args.usageMeta);
       return { live: true, attempts: 1, data: { judgments: [{ kind: 'improve', text: '播放没到 500' }], adjustments: [{ contentType: type, title: '换成评论区问得最多的', desc: '咨询都来自评论区' }] } };
     });
-    __setOpsTopicsModelForTest(okTopics);
+    __setOpsTopicsModelForTest(async (args) => { metas.push(args.usageMeta); return okTopics(args); });
+    // 起流程第一次失败（Temporal 抖了一下）：回填后重试一次就起来了，不用等第二天。
+    const real = signalerFor(env.client as never, QUEUE);
+    let startFails = 1;
+    __setAdvisorSignalerForTest({ ...real, startTask: async (...a) => { if (startFails-- > 0) throw new Error('连不上'); return real.startTask(...a); } });
     brain = (req, who) => {
       if (who !== 'jun' || !all(req).includes('【交接单】')) return say('无');
       if (!called(req, 'make_week_review')) return call('make_week_review', { week: 1 }, 'c-rev');
@@ -904,7 +920,8 @@ describe('参谋运行时', () => {
     const m = await pendingMemorial(grantId);
     assert.equal(m.tool, 'apply_adjustments');
     assert.equal(m.advisor, 'jun');
-    const task = await prisma.advisorTask.findFirstOrThrow({ where: { grantId } });
+    // 奏折先写、任务随后标「等批准」：等它标上再看。
+    const task = await until(() => prisma.advisorTask.findFirst({ where: { grantId, status: 'waiting' } }), '任务标等批准');
     assert.deepEqual([task.advisor, task.source, task.dedupeKey, task.status], ['jun', 'event', 'review:1', 'waiting']);
     let ms = await messages(grantId);
     assert.ok(ms.some((x) => x.kind === 'dispatch' && x.from === 'jun' && /回填了第 1 周/.test(x.text)));
@@ -925,6 +942,10 @@ describe('参谋运行时', () => {
     ms = await messages(grantId);
     const pc = ms.filter((x) => x.kind === 'card').map(cardOf).find((c) => c?.type === 'plan_change') as { changes: unknown[] } | undefined;
     assert.ok(pc && pc.changes.length === changed.length, '调整卡列出改了哪几条');
+    __setAdvisorSignalerForTest(real);
+    assert.ok(startFails < 0, '起流程失败过一次、重试起来了');
+    // 复盘、按复盘重出选题的模型调用记在参谋名下（kind=advisor），老网页路径不给就照旧记 aux。
+    assert.deepEqual(metas.map((x) => [x?.auxKind, x?.agentKey, x?.userId]), [['advisor', 'advisor:jun:week_review', token], ['advisor', 'advisor:jun:adjust_plan', token]]);
     const rv = await api('GET', `/api/ops-plan/grants/${grantId}/weeks/1/review`, { token });
     assert.ok(rv.body.generatedAt);
     assert.equal(rv.body.applied.length, changed.length);

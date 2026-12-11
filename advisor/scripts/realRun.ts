@@ -34,6 +34,8 @@ const arg = (name: string, d: string) => { const i = process.argv.indexOf(`--${n
 const RUNS = Number(arg('runs', '3'));
 const OUT = arg('out', '');
 const FLOWS = new Set(arg('flows', 'A,B,C,D,E').split(','));
+/** D 只跑哪几位（--d copy,ip），不给 = 三位都跑。 */
+const D_ONLY = new Set(arg('d', '').split(',').filter(Boolean));
 const BASE_URL = process.env.ADVISOR_REAL_BASE_URL || 'https://api.onetoken.love/v1';
 const MODEL = process.env.ADVISOR_REAL_MODEL || 'deepseek-v4.1-flash';
 const KEY_FILE = process.env.ADVISOR_REAL_KEY_FILE || join(homedir(), '.onetoken', 'aistar-deepseek');
@@ -382,7 +384,7 @@ try {
     console.log(`  ${c.ok ? '通过' : '没通过'} ${c.seconds.toFixed(1)}s ${JSON.stringify(c.usage)} 卡片 ${JSON.stringify(c.card)} ${c.note}`);
   }
   for (let i = 1; FLOWS.has('D') && i <= RUNS; i++) {
-    for (const k of ['ip', 'grow', 'copy'] as const) {
+    for (const k of (['ip', 'grow', 'copy'] as const).filter((x) => D_ONLY.size === 0 || D_ONLY.has(x))) {
       console.log(`\n== D ${D_CASES[k].name} 第 ${i} 遍`);
       const d = await runD(i, k).catch((e) => ({ run: i, advisor: k, ok: false, note: String((e as Error).message) } as DRun));
       results.d.push(d);

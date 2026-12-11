@@ -12,6 +12,7 @@ import { prisma } from '../db.js';
 import { businessFormLabel } from '../data/businessProfile.js';
 import { now, dateKey } from './clock.js';
 import { retryThrownOnce, structuredMetered } from '../llm/gateway.js';
+import type { UsageMeta } from './usage.js';
 import { OPS_CONTENT_KEYS, OPS_MODEL_DAILY_LIMIT, OPS_PLATFORMS, opsContentLabel, opsFunnelLabels, opsMetricBase, opsMetricLabel } from '../data/opsPlan.js';
 import { accountByGrant, accountTotal, appendPostMetric, normalizeMetrics, postMetricsSchema, userForm } from './opsMetrics.js';
 import { OpsPlanError, grantTasks, isOpen, snapshotOf, userGrant, type StoredTopic } from './opsPlanGrant.js';
@@ -282,10 +283,12 @@ const WeeklySchema = z.object({
   })).max(3).catch([]),
 });
 type WeeklyRaw = z.infer<typeof WeeklySchema>;
-export type WeeklyModel = (args: { system: string; user: string }) => Promise<{ data: WeeklyRaw | null; attempts: number; live: boolean }>;
+export type WeeklyModel = (args: { system: string; user: string; usageMeta?: UsageMeta }) => Promise<{ data: WeeklyRaw | null; attempts: number; live: boolean }>;
 const defaultModel: WeeklyModel = (args) => structuredMetered(WeeklySchema, {
-  system: args.system, user: args.user, maxChars: 10_200, maxTokens: 1500, allowAux: false,
+  system: args.system, user: args.user, maxChars: 10_200, maxTokens: 1500, allowAux: false, usageMeta: args.usageMeta,
 });
+/** 调用方给的记账口径（参谋运行时给，老网页路径不给 = 照旧记成 aux）。 */
+export interface WeeklyRunOptions { usageMeta?: UsageMeta }
 let weeklyModel: WeeklyModel = defaultModel;
 export function __setOpsWeeklyModelForTest(fn: WeeklyModel | null): void { weeklyModel = fn ?? defaultModel; }
 
@@ -337,7 +340,7 @@ export function weeklyPrompt(row: OpsPlanGrant, view: OpsWeekReviewView, nextTyp
   return L.join('\n').slice(0, 10_000);
 }
 
-export async function generateWeekReview(user: Actor, grantId: string, rawWeek: string): Promise<OpsWeekReviewView> {
+export async function generateWeekReview(user: Actor, grantId: string, rawWeek: string, opts: WeeklyRunOptions = {}): Promise<OpsWeekReviewView> {
   const row = await userGrant(user, grantId);
   if (row.status === 'revoked') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
   const week = parseWeek(rawWeek);
@@ -351,7 +354,7 @@ export async function generateWeekReview(user: Actor, grantId: string, rawWeek: 
   rows.filter((o) => weekOf(startDate, o.date) === week + 1 && isOpen(o))
     .forEach((o) => { const t = (o.contentType ?? 'persona') as OpsContentType; nextTypes.set(t, (nextTypes.get(t) ?? 0) + 1); });
   const rules = rulesFor(snapshotOf(row).rules ?? [], [...new Set([...view.posts.map((p) => p.contentType), ...nextTypes.keys()])]);
-  const out = await retryThrownOnce(() => weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, leadsFromPosts, form }) }));
+  const out = await retryThrownOnce(() => weeklyModel({ system: loadOpsPrompt('ops-plan-weekly.md'), user: weeklyPrompt(row, view, nextTypes, rules, { known, leadsFromPosts, form }), usageMeta: opts.usageMeta }));
   if (!out.live) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
   if (!out.data) {
     if (out.attempts <= 1) throw new OpsPlanError('复盘服务暂时不可用，请稍后再试', 503, 'AI_UNAVAILABLE');
@@ -379,7 +382,7 @@ export async function generateWeekReview(user: Actor, grantId: string, rawWeek: 
 
 // —— 采纳 ——
 
-export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek: string, body: unknown): Promise<OpsWeekReviewView> {
+export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek: string, body: unknown, opts: WeeklyRunOptions = {}): Promise<OpsWeekReviewView> {
   const row = await userGrant(user, grantId);
   if (row.status === 'revoked') throw new OpsPlanError('这份方案已经撤销', 409, 'OPS_PLAN_REVOKED');
   const week = parseWeek(rawWeek);
@@ -401,7 +404,7 @@ export async function applyWeekAdjustments(user: Actor, grantId: string, rawWeek
   let topics = new Map<string, StoredTopic>();
   if (targets.length) {
     await reserveWeekRun(row.id, week);
-    ({ topics } = await draftTopics(row, week + 1, { taskIds: targets.map((o) => o.id), overwrite: true, directions: picked, skipReserve: true, includeMade: true }));
+    ({ topics } = await draftTopics(row, week + 1, { taskIds: targets.map((o) => o.id), overwrite: true, directions: picked, skipReserve: true, includeMade: true, usageMeta: opts.usageMeta }));
     // 一条都没写好按模型失败算：整批不改，可以重试。
     if (!topics.size) throw new OpsPlanError('这次调整没写好，请再试一次', 502, 'TOPICS_INVALID');
   }
