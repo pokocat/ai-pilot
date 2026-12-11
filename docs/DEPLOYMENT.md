@@ -491,15 +491,14 @@ fc-list :lang=zh | wc -l && fc-match "Noto Sans CJK SC" && fc-match "Noto Serif 
 > **先发代码不会误放量**：唯一的开关就是 `FeatureFlag` 行 `creative-poster` 的 `enabled`，而**行缺失被显式当作「关」**（生产库本来就没有这一行）。所以不存在「忘了留 false」这种事。
 > ⚠️ 但注意另一面：这一行在 prisma 里 `enabled` 是 `@default(true)`，后台写 payload 走 upsert。服务端因此在保存配置时**每次都显式落一遍 `enabled`**（patch 没带就回落到当前值），否则运营第一次进后台「只改个单价」就会创建出 `enabled=true` 的行，把还没验收的功能放出去。改 `updateCreativeConfig` 时别把这一步当冗余删掉。
 
-### 5.4 参谋运行时 worker（`advisor/`，还没上线，上线前要定的）
+### 5.4 参谋运行时（Temporal + advisor worker）
 
-工程约束见 `docs/agents/08-backend.md` §8.5。这一步只在本地和测试库跑过，正式部署前要定并补到这里：
+上线步骤、回滚、排查、连接数预算全在 **`docs/ADVISOR_RUNTIME_DEPLOYMENT.md`**；工程约束见 `docs/agents/08-backend.md` §8.5。要点：
 
-- **Temporal 放在哪台机器**、用自建还是托管；API 进程和 worker 都要配 `TEMPORAL_ADDRESS` / `TEMPORAL_NAMESPACE` / `ADVISOR_TASK_QUEUE`。
-- **worker 是单独进程，有自己的一份 Prisma 连接池**：生产库连接数紧（API 进程只有 5 条），`advisor/src/main.ts` 在 `DATABASE_URL` 没写 `connection_limit` 时补成 `ADVISOR_DB_CONNECTIONS`（默认 3）；上线前按 RDS 的总连接数核一遍。
-- **并发显式设小**：`ADVISOR_MAX_ACTIVITIES`（默认 4，模型调用也是活动，同时在调模型的最多这么多）、`ADVISOR_MAX_WORKFLOW_TASKS`（默认 10）。到点开工一次可能起很多件事，只是排队；模型接入点的限流也按这个数核。
-- worker 用 tsx 跑源码（`npm start`），要 `server/` 已 `npm ci` + `prisma generate`；还是先打包，没定。
-- **worker 的工作目录必须是 `advisor/`、和 `server/` 平级**：诸葛的周复盘、青衍按活动换方向调的是 server 的规则函数，它们按 `../server/prompts` 读提示词（`opsTopics.loadOpsPrompt`）；换目录结构要一起改。周复盘和重出选题用的是对话那条模型路由（不是「参谋运行时」路由），worker 进程也要能读到同一份 AI 配置。
+- A 机自建 Temporal 1.32.3 单实例（`junshi-temporal`，只听私网 `10.20.1.215:7233`，RDS 上独立两个库 + 角色 `junshi_temporal`），装 / 升级用 `deploy/temporal/install.sh`，**不随发布重启**。
+- worker `junshi-advisor` 只在 A 机一个实例，跑编译后的 `advisor/dist/main.js`（不用 tsx），随主产品发布在两台 API 之后更新；切流前先用新流程包重放在跑的流程，对不上就停发布。
+- 单点：A 机或 Temporal 挂了，参谋团对话回 503 `ADVISOR_RUNTIME_UNAVAILABLE`（消息已落库，恢复后 worker 补发）；这一期只给内部账号。
+- worker 的工作目录是发布版本里的 `advisor/`，和 `server/` 平级（规则函数按 `../server/prompts` 读提示词）。
 
 ## 6. （可选）启用 pgvector 语义检索加速
 默认走"内存余弦"，数据量大时再开 pgvector（HNSW ANN）：

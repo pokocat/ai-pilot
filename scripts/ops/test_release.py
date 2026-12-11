@@ -29,8 +29,8 @@ CONFIG = json.loads((ROOT / 'deploy/cluster/production.json').read_text())
 
 
 class FakeCluster:
-    def __init__(self, failing=None, active='a', selected=None):
-        self.config = CONFIG
+    def __init__(self, failing=None, active='a', selected=None, config=None):
+        self.config = config or CONFIG
         self.sha = 'f' * 40
         self.selected = selected or ['junshi', 'quickreel']
         self.active = active
@@ -146,6 +146,111 @@ class RollingTests(unittest.TestCase):
         cluster = FakeCluster(selected=['quickreel'])
         self.release(cluster)
         self.assertFalse(any(event == 'scheduler' for event, _ in cluster.events))
+
+
+def advisor_config(enabled=True):
+    config = copy.deepcopy(CONFIG)
+    config['advisor']['enabled'] = enabled
+    return config
+
+
+ADVISOR_ENV = {'NODE_ENV': 'production', 'SCHEDULER_ENABLED': 'false',
+               'DATABASE_URL': 'postgresql://' + CONFIG['database']['user'] + ':x@' + CONFIG['database']['host'] + '/' +
+                               CONFIG['database']['name'] + '?sslmode=require&sslaccept=strict',
+               'TEMPORAL_ADDRESS': CONFIG['advisor']['temporal_address'], 'TEMPORAL_NAMESPACE': CONFIG['advisor']['namespace'],
+               'ADVISOR_TASK_QUEUE': CONFIG['advisor']['task_queue']}
+
+
+class AdvisorReleaseTests(unittest.TestCase):
+    def release(self, cluster):
+        deploy.rolling_release(cluster, cluster.active, lambda node: cluster.event('built', node))
+
+    def test_worker_is_replaced_after_both_api_nodes_and_the_scheduler(self):
+        cluster = FakeCluster(config=advisor_config())
+        self.release(cluster)
+        events = cluster.events
+        worker = CONFIG['advisor']['node']
+        other = next(n for n in CONFIG['nodes'] if n != worker)
+        self.assertLess(events.index(('activate', 'a')), events.index(('advisor', worker)))
+        self.assertLess(events.index(('activate', 'b')), events.index(('advisor', worker)))
+        self.assertLess(events.index(('scheduler', 'a')), events.index(('advisor', worker)))
+        self.assertLess(events.index(('advisor', other)), events.index(('advisor', worker)), 'standby is checked inactive first')
+        self.assertEqual(cluster.active, 'a')
+
+    def test_disabled_advisor_or_quickreel_only_never_touches_the_worker(self):
+        for cluster in [FakeCluster(config=advisor_config(False)), FakeCluster(config=advisor_config(), selected=['quickreel'])]:
+            self.release(cluster)
+            self.assertFalse(any(event == 'advisor' for event, _ in cluster.events))
+
+    def test_worker_failure_keeps_a_healthy_api_serving(self):
+        cluster = FakeCluster(('advisor', CONFIG['advisor']['node']), config=advisor_config())
+        with self.assertRaises(RuntimeError):
+            self.release(cluster)
+        self.assertTrue(cluster.healthy[cluster.active])
+        self.assertIn(('recovered', cluster.active), cluster.events)
+
+    def test_temporal_must_listen_on_the_worker_node_private_address(self):
+        for address in [CONFIG['nodes']['a']['host'] + ':7233', CONFIG['nodes']['b']['private_ip'] + ':7233', '0.0.0.0:7233']:
+            config = advisor_config()
+            config['advisor']['temporal_address'] = address
+            with self.assertRaisesRegex(RuntimeError, 'private address'):
+                deploy.validate_config(config)
+        deploy.validate_config(advisor_config())
+
+    def test_worker_environment_must_match_production_identity_and_temporal(self):
+        remote.validate_advisor_environment(CONFIG, dict(ADVISOR_ENV))
+        for key, value in [('DATABASE_URL', ADVISOR_ENV['DATABASE_URL'].replace(CONFIG['database']['user'], 'junshi_temporal')),
+                           ('SCHEDULER_ENABLED', 'true'), ('NODE_ENV', 'test'), ('TEMPORAL_NAMESPACE', 'default'),
+                           ('TEMPORAL_ADDRESS', 'localhost:7233'), ('DATABASE_URL', ADVISOR_ENV['DATABASE_URL'].replace('sslaccept=strict', ''))]:
+            with self.assertRaises(RuntimeError):
+                remote.validate_advisor_environment(CONFIG, dict(ADVISOR_ENV, **{key: value}))
+
+    def test_worker_never_runs_on_the_other_node(self):
+        other = next(n for n in CONFIG['nodes'] if n != CONFIG['advisor']['node'])
+        with patch.object(remote.subprocess, 'call', return_value=0):
+            with self.assertRaisesRegex(RuntimeError, 'unexpectedly active'):
+                remote.advisor_switch(CONFIG, {'node': other, 'sha': 'f' * 40})
+        with patch.object(remote.subprocess, 'call', return_value=3):
+            self.assertEqual(remote.advisor_switch(CONFIG, {'node': other, 'sha': 'f' * 40}), {'advisor': 'inactive'})
+
+    def test_incompatible_workflow_code_stops_the_release_before_any_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = copy.deepcopy(CONFIG)
+            config['components']['junshi']['root'] = directory
+            sha = 'f' * 40
+            dist = pathlib.Path(directory) / 'releases' / sha / 'advisor' / 'dist'
+            dist.mkdir(parents=True)
+            (dist / 'workflow-bundle.js').write_text('bundle')
+            report = json.dumps({'replay_checked': 2, 'failed': [{'workflowId': 'advisor-task-1', 'runId': 'r', 'error': 'Nondeterminism'}]})
+            with patch.object(remote, 'environment', return_value=dict(ADVISOR_ENV)), \
+                    patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, report + '\n', '')):
+                with self.assertRaisesRegex(RuntimeError, 'patched'):
+                    remote.advisor_replay(config, {'node': CONFIG['advisor']['node'], 'sha': sha})
+            ok = json.dumps({'replay_checked': 2, 'failed': []})
+            with patch.object(remote, 'environment', return_value=dict(ADVISOR_ENV)), \
+                    patch.object(remote.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, ok + '\n', '')):
+                self.assertEqual(remote.advisor_replay(config, {'node': CONFIG['advisor']['node'], 'sha': sha})['replay_checked'], 2)
+
+    def test_temporal_probe_uses_the_installed_cli_not_the_running_api(self):
+        calls = []
+        def execute(command, **kwargs):
+            calls.append(command)
+            if 'task-queue' in command:
+                return json.dumps({'taskQueues': [{'pollers': [{'identity': 'w1'}]}], 'pollers': [{'identity': 'w2'}]})
+            return '{}'
+        with patch.object(remote, 'execute', side_effect=execute):
+            self.assertEqual(remote.temporal_probe(CONFIG['advisor']), {'namespace_ok': True, 'pollers': 2})
+        self.assertTrue(all(c[0] == remote.TEMPORAL_CLI for c in calls))
+        self.assertIn(CONFIG['advisor']['namespace'], calls[0])
+        with patch.object(remote, 'execute', side_effect=RuntimeError('Remote command failed: temporal')):
+            self.assertFalse(remote.temporal_probe(CONFIG['advisor'])['namespace_ok'])
+
+    def test_plan_flags_workflow_code_changes(self):
+        with patch.object(deploy, 'command', return_value=''):
+            self.assertFalse(deploy.workflow_code_changed('a' * 40, 'b' * 40))
+        with patch.object(deploy, 'command', return_value='advisor/src/workflows.ts\n'):
+            self.assertTrue(deploy.workflow_code_changed('a' * 40, 'b' * 40))
+        self.assertTrue(deploy.workflow_code_changed(None, 'b' * 40), 'first worker release counts as changed')
 
 
 class GuardTests(unittest.TestCase):

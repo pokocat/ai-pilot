@@ -25,5 +25,7 @@
     "junshi": {"unit": "junshi-api", "root": "/opt/junshi", "environment": "/etc/junshi/junshi-prod.env", "port": 4000, "profile": "all", "host": "wxapi.aibuzz.cn"},
     "quickreel": {"unit": "junshi-quickreel", "root": "/opt/junshi-quickreel", "environment": "/etc/junshi/junshi-quickreel-prod.env", "port": 4010, "profile": "quickreel", "host": "copilot.aibuzz.cn"}
   },
-  "scheduler": {"unit": "junshi-scheduler", "primary": "a", "environment": "/etc/junshi/junshi-scheduler.env"}
+  "scheduler": {"unit": "junshi-scheduler", "primary": "a", "environment": "/etc/junshi/junshi-scheduler.env"},
+  "advisor": {"enabled": false, "unit": "junshi-advisor", "node": "a", "environment": "/etc/junshi/junshi-advisor.env",
+              "temporal_unit": "junshi-temporal", "temporal_address": "10.20.1.215:7233", "namespace": "junshi-advisor", "task_queue": "advisor"}
 }

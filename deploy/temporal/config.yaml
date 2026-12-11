@@ -1,0 +1,106 @@
+# enable-template
+# 军师 · 参谋运行时用的 Temporal 服务端配置（单实例，四个服务在一个进程里）。docs/ADVISOR_RUNTIME_DEPLOYMENT.md。
+# 由官方 config/development-postgres12.yaml（v1.32.3）改来：库和密码从环境读（systemd EnvironmentFile=/etc/junshi/junshi-temporal.env，
+# 第一行的 enable-template 让服务端按 Go 模板渲染 {{ env "…" }}），只监听内网地址，关掉归档。
+# numHistoryShards 第一次启动后不能再改（改要新建集群）；官方小规模部署建议 512。
+log:
+  stdout: true
+  level: info
+
+persistence:
+  defaultStore: postgres-default
+  visibilityStore: postgres-visibility
+  numHistoryShards: 512
+  datastores:
+    postgres-default:
+      sql:
+        pluginName: "postgres12"
+        databaseName: {{ env "TEMPORAL_DB_NAME" | quote }}
+        connectAddr: "{{ env "TEMPORAL_DB_HOST" }}:{{ env "TEMPORAL_DB_PORT" }}"
+        connectProtocol: "tcp"
+        user: {{ env "TEMPORAL_DB_USER" | quote }}
+        password: {{ env "TEMPORAL_DB_PASSWORD" | quote }}
+        maxConns: {{ default "8" (env "TEMPORAL_DB_MAX_CONNS") }}
+        maxIdleConns: {{ default "8" (env "TEMPORAL_DB_MAX_CONNS") }}
+        maxConnLifetime: "1h"
+        tls:
+          enabled: {{ default "true" (env "TEMPORAL_DB_TLS") }}
+          caFile: {{ env "TEMPORAL_DB_TLS_CA" | quote }}
+          enableHostVerification: {{ default "true" (env "TEMPORAL_DB_TLS") }}
+          serverName: {{ env "TEMPORAL_DB_HOST" | quote }}
+    postgres-visibility:
+      sql:
+        pluginName: "postgres12"
+        databaseName: {{ env "TEMPORAL_VISIBILITY_DB_NAME" | quote }}
+        connectAddr: "{{ env "TEMPORAL_DB_HOST" }}:{{ env "TEMPORAL_DB_PORT" }}"
+        connectProtocol: "tcp"
+        user: {{ env "TEMPORAL_DB_USER" | quote }}
+        password: {{ env "TEMPORAL_DB_PASSWORD" | quote }}
+        maxConns: 2
+        maxIdleConns: 2
+        maxConnLifetime: "1h"
+        tls:
+          enabled: {{ default "true" (env "TEMPORAL_DB_TLS") }}
+          caFile: {{ env "TEMPORAL_DB_TLS_CA" | quote }}
+          enableHostVerification: {{ default "true" (env "TEMPORAL_DB_TLS") }}
+          serverName: {{ env "TEMPORAL_DB_HOST" | quote }}
+
+global:
+  membership:
+    maxJoinDuration: 30s
+    broadcastAddress: {{ env "TEMPORAL_BIND_IP" | quote }}
+  metrics:
+    prometheus:
+      framework: "tally"
+      timerType: "histogram"
+      listenAddress: "127.0.0.1:{{ default "8039" (env "TEMPORAL_METRICS_PORT") }}"
+
+services:
+  frontend:
+    rpc:
+      grpcPort: 7233
+      membershipPort: 6933
+      bindOnIP: {{ env "TEMPORAL_BIND_IP" | quote }}
+  matching:
+    rpc:
+      grpcPort: 7235
+      membershipPort: 6935
+      bindOnIP: {{ env "TEMPORAL_BIND_IP" | quote }}
+  history:
+    rpc:
+      grpcPort: 7234
+      membershipPort: 6934
+      bindOnIP: {{ env "TEMPORAL_BIND_IP" | quote }}
+  worker:
+    rpc:
+      grpcPort: 7239
+      membershipPort: 6939
+      bindOnIP: {{ env "TEMPORAL_BIND_IP" | quote }}
+
+clusterMetadata:
+  enableGlobalNamespace: false
+  failoverVersionIncrement: 10
+  masterClusterName: "active"
+  currentClusterName: "active"
+  clusterInformation:
+    active:
+      enabled: true
+      initialFailoverVersion: 1
+      rpcName: "frontend"
+      rpcAddress: "{{ env "TEMPORAL_BIND_IP" }}:7233"
+
+dcRedirectionPolicy:
+  policy: "noop"
+
+archival:
+  history:
+    state: "disabled"
+  visibility:
+    state: "disabled"
+
+namespaceDefaults:
+  archival:
+    history:
+      state: "disabled"
+    visibility:
+      state: "disabled"

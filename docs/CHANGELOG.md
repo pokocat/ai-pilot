@@ -6,6 +6,17 @@
 
 ## 变更日志
 
+### 2026-12-11 · 参谋运行时上线准备：自建 Temporal、编译后的 worker、发布接入、连不上时补发
+
+- 新手册 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md`：按第一次上线顺序写（库和角色 → 装 Temporal → namespace → 加表 → 带 worker 发布 → 路由和名单 → 开开关 → 发一条验收），含回滚、排查、连接数预算、改流程代码的规则。本次只写代码、脚本和文档，没碰线上。
+- Temporal：A 机自建 1.32.3 单实例。`deploy/temporal/install.sh`（版本和 sha256 写死，不可变版本目录，库属主建表，只许逐个小版本升，不随发布重启）、`create-databases.sql`（RDS 管理账号建 `junshi_temporal` 角色和两个库，不需要超级用户）、`config.yaml`、`junshi-temporal.service`、env 样例。
+- worker：`advisor/scripts/build.mjs` 编译到 `dist/`、引用改到 `server/dist`、流程代码预打包；SIGTERM 优雅关停（等手上的活最多 300 秒），JSON 行日志；`deploy/cluster/junshi-advisor.service` + env 样例（连接 3 条，不起 scheduler）。
+- 发布：`production.json` 加 `advisor` 段（`enabled:false`，装好 Temporal 后评审提交再开）；`deploy_cluster.py` / `cluster_remote.py` 构建 advisor、切流前用新流程包重放在跑的流程（`dist/replayCheck.js`，失败停发布）、两台 API 之后换 worker、`--plan` 列 worker 与 Temporal 状态和流程代码是否变化；`test_release.py` 加 9 例（31 例全绿）；Temporal 探针用 A 机装的 `temporal` CLI，不依赖正在跑的旧版 API。
+- Temporal 连不上：503 `ADVISOR_RUNTIME_UNAVAILABLE` 带 `saved:true` + `seq`（契约 `AdvisorSendUnavailable`，只加类型）；worker 每分钟补发 24 小时内没回的老板消息（`advisor/src/recovery.ts`）。
+- 开开关：`server/scripts/advisorEnable.ts`（`npm run advisor:enable`）默认只读，`--add/--remove/--on/--off` 要 `--apply` 才写，名单只能显式传；`--on` 前检查表、路由、名单、Temporal 和 worker 在线。模型路由走运营后台现成的「参谋运行时」用途。
+- 验证（Mac mini，devq 任务内临时起、结束即停）：临时 PG 18.6 上用「非超级用户 + CREATEDB/CREATEROLE」的管理账号跑 `create-databases.sql` 通过；`install.sh --no-systemd` 核对官方 darwin_arm64 包 sha256、库属主跑 setup/update-schema 到 1.19 / 1.14、属主自己建出 `btree_gin`，重复 `--first-install` 被拒、再跑幂等；temporal-server 1.32.3 起在 PG18 上、建 namespace（168h），空闲连接 25 条；advisor 测试 36 例连这台真服务端跑 35 过（唯一失败是北京时间周六零点后必红的「名单外照旧出选题」，与本次无关，见 13-todo）；`npm run build` 出 `dist/` + 流程包，`NODE_ENV=production node dist/main.js` 连上并有 poller，SIGTERM 退出码 0；`dist/replayCheck.js`、`advisorEnable.ts`（只读、`--on` 检查不过拒绝）跑通，`advisorEnable.ts` 类型检查 0；`test_release.py` 31 例全绿、`bash -n` 通过。PG18 不在 Temporal 官方测试矩阵（只到 PG16），以上是我们自己实测。没在 Linux/systemd、RDS 上跑过。
+- 影响面：新部署文件与脚本；API 发消息 503 多带两个字段；worker 运行方式。线上没有任何改动。
+
 ### 2026-12-11 · 参谋运行时：人设几项合成一本奏折；对老板称「你」
 
 - `adjust_persona` 加 `items`（一次多项）：老板一句话交代的人设、口头禅、出镜方式一本奏折批一次，批准一起记成已确认；奏折标题收短成「定人设：人设、口头禅、出镜方式 3 项」，新内容放卡片正文。

@@ -5,6 +5,7 @@
 // 第二步：鸣璋 / 青衍 / 墨言对话和接活出卡、涉及价格的回复先问老板、回填叫醒诸葛复盘并调整下一周、名单里不跑老的定时选题、请别人看的次数上限、同时干活的上限。
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { TestWorkflowEnvironment } from '@temporalio/testing';
 import type { Worker } from '@temporalio/worker';
 import { Usage, type Model, type ModelRequest, type ModelResponse } from '@openai/agents-core';
@@ -22,9 +23,11 @@ import { __setOpsTopicsModelForTest, scanOpsTopics, type TopicsModel } from '../
 import { __setOpsWeeklyModelForTest } from '../../server/src/services/opsWeekly.js';
 import { recordAuxUsage, type UsageMeta } from '../../server/src/services/usage.js';
 import { api, cleanBusiness, closeApp, getApp, login, seedBaseline, uniquePhone } from '../../server/test/helpers.js';
-import { advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
+import { WORKFLOWS_PATH, advisorPlugin, createAdvisorWorker, ensureDailySchedule, triggerDailyStart } from '../src/worker.js';
 import { __setAdvisorModelForTest } from '../src/model.js';
 import { __failAfterWriteForTest, dropHandover, tidy } from '../src/activities.js';
+import { resendUnanswered } from '../src/recovery.js';
+import { replayRunning } from '../src/replayCheck.js';
 import { getQuotaState } from '../../server/src/services/tokenQuota.js';
 import { ingestChatImage } from '../../server/src/services/chatImage.js';
 import { __setAdvisorImageObserverForTest, advisorAttachmentMaterial } from '../../server/src/services/advisorAttachments.js';
@@ -35,8 +38,13 @@ let worker: Worker;
 let running: Promise<void>;
 const plugin = advisorPlugin();
 
+// 默认在本机起一个 Temporal 开发服务（createLocal）。设了 ADVISOR_TEST_TEMPORAL_ADDRESS 就连一个现成的 Temporal（比如线上同版本的 temporal-server
+// 接真 PostgreSQL，见 docs/ADVISOR_RUNTIME_DEPLOYMENT.md 的验证记录），namespace 用 ADVISOR_TEST_TEMPORAL_NAMESPACE（要先建好）。
+const TEST_TEMPORAL = process.env.ADVISOR_TEST_TEMPORAL_ADDRESS;
+const TEST_NAMESPACE = (TEST_TEMPORAL && process.env.ADVISOR_TEST_TEMPORAL_NAMESPACE) || 'default';
+
 async function startWorker(): Promise<void> {
-  worker = await createAdvisorWorker({ connection: env.nativeConnection, client: env.client, taskQueue: QUEUE, plugin });
+  worker = await createAdvisorWorker({ connection: env.nativeConnection, client: env.client, taskQueue: QUEUE, namespace: TEST_NAMESPACE, plugin });
   running = worker.run();
 }
 async function restartWorker(): Promise<void> {
@@ -178,7 +186,9 @@ const junDispatch = (orderId: string): Brain => (req, who) => {
 };
 
 before(async () => {
-  env = await TestWorkflowEnvironment.createLocal();
+  env = TEST_TEMPORAL
+    ? await TestWorkflowEnvironment.createFromExistingServer({ address: TEST_TEMPORAL, namespace: TEST_NAMESPACE })
+    : await TestWorkflowEnvironment.createLocal();
   process.env.ADVISOR_TASK_QUEUE = QUEUE;
   __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
   __setAdvisorModelForTest(() => ({ model: fake, provider: 'test', name: 'fake-advisor' }));
@@ -432,6 +442,25 @@ describe('参谋运行时', () => {
       assert.equal(await prisma.advisorMemorial.count({ where: { grantId } }), 1);
       assert.equal((await cards(grantId)).length, 0);
     }
+  });
+
+  test('发布闸门：在跑的流程（等批的任务、闲着的对话）用同一份流程代码重放都通过；换成不兼容的流程代码重放报错', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'confirm' });
+    const orderId = await openOrder(grantId);
+    brain = junDispatch(orderId);
+    assert.equal((await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-replay-1')).status, 200);
+    const m = await pendingMemorial(grantId);
+    await until(async () => (await prisma.advisorTask.findFirst({ where: { grantId, status: 'waiting' } })), '任务在等批');
+    const same = await replayRunning(env.client as never, { workflowsPath: WORKFLOWS_PATH });
+    assert.ok(same.replay_checked >= 2, `至少重放了等批的任务和对话：${JSON.stringify(same)}`);
+    assert.deepEqual(same.failed, []);
+    const bad = await replayRunning(env.client as never, { workflowsPath: fileURLToPath(new URL('./fixtures/incompatibleWorkflows.ts', import.meta.url)) });
+    assert.equal(bad.failed.length, bad.replay_checked, '不兼容的流程代码，每条都重放失败');
+    assert.ok(bad.failed.some((f) => f.workflowId === m.workflowId));
+    assert.equal((await decide(token, grantId, m.id, { approve: true })).status, 200);
+    await doneTask(grantId);
   });
 
   test('过期：到期没批标过期、不执行；过期后再批 409', async () => {
@@ -1228,6 +1257,9 @@ describe('参谋运行时', () => {
       const r = await send(token, grantId, '你好', 'crid-down-1');
       assert.equal(r.status, 503);
       assert.equal(r.body.code, 'ADVISOR_RUNTIME_UNAVAILABLE');
+      assert.deepEqual([r.body.saved, r.body.seq], [true, 1], '消息已经落库，页面据此说「已收到」');
+      const r2 = await send(token, grantId, '在吗', 'crid-down-2');
+      assert.deepEqual([r2.status, r2.body.saved, r2.body.seq], [503, true, 2]);
     } finally {
       __setAdvisorSignalerForTest(signalerFor(env.client as never, QUEUE));
     }
@@ -1236,6 +1268,11 @@ describe('参谋运行时', () => {
     assert.equal(again.status, 200);
     assert.equal(again.body.replay, true);
     await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === 'reply:1'), '恢复后的回复');
-    assert.equal((await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } })).chatCount, 1);
+    // 第二条老板没再点：worker 的补发扫到它（还没回复），补一次信号，照常回复；再扫不重复补（已回 / 10 分钟内补过）。
+    assert.deepEqual(await resendUnanswered(env.client as never, QUEUE, { minAgeMs: 0 }), [`${grantId}:2`]);
+    await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === 'reply:2'), '补发后的回复');
+    assert.deepEqual(await resendUnanswered(env.client as never, QUEUE, { minAgeMs: 0 }), []);
+    assert.equal((await messages(grantId)).filter((x) => x.dedupeKey === 'reply:2').length, 1);
+    assert.equal((await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } })).chatCount, 2);
   });
 });
