@@ -1,6 +1,7 @@
 # 运营方案首次上线手册（军师侧）
 
-> 正式线上 A/B 两台都还停在 `02e0f208`（2026-11-25）。这一次要发的是 main 上之后的全部运营方案提交（第一段到第五段，加上参谋运行时的代码）。本文按真实顺序写：每一步谁来做、用哪个账号、做之前查什么、做完查什么。
+> **进度（2026-12-12）**：第 1–3 步已做完。正式库已建表，A/B 两台都在 `06367302`，开关 `ops-plan`、`advisor-runtime` 都关着，用户看不到运营方案。第 4 步起还没做。执行记录见 `docs/CHANGELOG.md` 2026-12-12「运营方案代码上线」那一条。
+> 发布前线上 A/B 两台停在 `02e0f208`（2026-11-25）。这一次发的是 main 上之后的全部运营方案提交（第一段到第五段，加上参谋运行时的代码）。本文按真实顺序写：每一步谁来做、用哪个账号、做之前查什么、做完查什么。
 > 参谋运行时（Temporal + advisor worker）放在本文全部做完、运营方案对内部账号跑通之后，按 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md` 单独上，不和这一次混在一起。
 > 接口契约见 `docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md` 和 `docs/OPS_PLAN_SEGMENT2…5_CONTRACT.md`；集群发布工具见 `docs/CLUSTER_DEPLOYMENT.md`。
 
@@ -9,7 +10,7 @@
 | 步 | 做什么 | 谁 | 对线上用户的影响 |
 |---|---|---|---|
 | 1 | 建表：在正式库执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql`（同时显式建两个关着的开关行） | 运维（临时迁移账号） | 第 1 段无；第 2 段给四张老表各加一次很短的排他锁，挑低峰 |
-| 2 | 发布机的测试库同步表结构 | 运维 | 无（只动 `junshi_migration_test`） |
+| 2 | 发布机的测试库：不用手动同步，发布工具跑测试前自己同步（见 §2） | — | 无（只动 `junshi_migration_test`） |
 | 3 | 发布代码 `deploy-prod.sh --schema-reviewed` | 运维 | 正常滚动发布；开关全关，用户看不到运营方案（依据见 §4） |
 | 4 | 配环境变量（军师调声量AI 的地址和令牌） | 运维 + 声量AI | 无（开关还关着，只排队不发） |
 | 5 | 打开 `ops-plan` 开关 | 运维（命令，见 §6；后台开关页不管这个 key） | 声量AI 的开通通知开始受理；入口在声量AI 那边 |
@@ -54,16 +55,13 @@ SELECT table_name, column_name FROM information_schema.columns WHERE table_schem
 
 **回退**：旧代码 `02e0f208` 不读新表和新列，留着不影响回退发布，不要因为回退去删表。
 
-## 2. 发布机测试库同步表结构（发布前，运维）
+## 2. 发布机测试库：不用手动同步
 
-发布工具在备用机上跑全量测试，连的是同一个 RDS 上的 `junshi_migration_test`（`/etc/junshi/release-test.env`）。`cluster_remote.py` 的 build 只做 `npm ci / prisma generate / build / npm test / test:profile`，**不会给测试库建表**。这次新增的测试要读写新表，而且老表的新列不在测试库里，几乎所有用到会话或记忆的用例都会报错。所以发布前要先用测试库自己的账号同步一次：
+发布工具在备用机上跑全量测试，连的是同一个 RDS 上的 `junshi_migration_test`（`/etc/junshi/release-test.env`）。`cluster_remote.py` 的 build 用 `npm test` 跑全量，而 `server/package.json` 里有 `pretest`：`prisma db push --skip-generate --accept-data-loss`，读的是同一份 `.env.test`。所以每次发布跑测试之前，测试库的表结构会自动同步到目标版本，不需要人工先跑一遍。2026-12-12 首次上线就是这样过的（全量 2331 项，2329 通过、2 项原有跳过）。本文的早期版本写过「要先手动同步」，那是没看到 `pretest`，已更正。
 
-```bash
-# 在一个装好 main 依赖的目录里（例如发布机上一次构建留下的 server/），只连测试库
-node --env-file=/etc/junshi/release-test.env node_modules/prisma/build/index.js db push --skip-generate
-```
+`release-test.env` 里的账号不是 `junshi_app`，库名也不是 `junshi_prod`，发布工具自己会核对这两点；`--accept-data-loss` 只会落在测试库上。
 
-只动 `junshi_migration_test`。`release-test.env` 里的账号不是 `junshi_app`，库名也不是 `junshi_prod`，发布工具自己也会核对这两点。
+**备用机内存**：构建前工具要求备用机可用内存不少于 3 GiB（`/proc/meminfo` 的 `MemAvailable`），不够就在预检停下，不切流、线上不变。B 机只有 7.4 GiB、没有 swap，还跑着账号中心和声量AI 的热备。2026-12-12 第一次发布就停在这里（差 140 MB）：B 上的军师备用进程连续跑了 17 天，占 1.2 GB。处理办法是用发布工具自己的锁、停领单和排空流程（`Cluster.acquire_lock` / `drain`）把这个零权重的备用进程按原版本重启一次，确认在途请求和未完成任务都是零、探活通过，再重新发布。不要为了过预检去改 3 GiB 这个门槛。
 
 ## 3. 发布代码（运维）
 
