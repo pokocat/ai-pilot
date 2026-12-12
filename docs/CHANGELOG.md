@@ -6,6 +6,18 @@
 
 ## 变更日志
 
+### 2026-12-12 · 运营方案代码上线，开关全关（正式库建表 + 主备滚动发布） · 影响面：正式库 `junshi_prod`、A/B 两台 `junshi-api`、A 机 `junshi-scheduler`、`docs/OPS_PLAN_LAUNCH.md`、`docs/DEPLOYMENT.md` §5.4a
+
+时间均为北京时间。来源 main `063673023e648a6c5b27f22aedab45df328eaa15`（PR #62 合并后），上一版两台都是 `02e0f208`（2026-11-25）。
+
+- **建表（10:05）**：执行前核对 RDS `pgm-bp1gp4819mbs30z3` 最近一次全量快照成功（12-12 05:06 结束）、日志备份开启；库里没有超过 1 分钟的事务，没有 `embedding_vec` 列，没有 `ops-plan` / `advisor-runtime` 开关行；四张老表都很小（`memory` 1846 行最大）。临时高权限账号 `junshi_ddl_20261212` 经 A 机转发连库，执行 `deploy/sql/2026-12-12-ops-plan-advisor.sql`，一秒内跑完，没有报错。第 4 段核对：16 张新表属主 `aibuzz`、`junshi_app` 读写四项全是 `t`；老表新列 casefile_order 15、memory 1、session 1、user_journey 2；两个老表索引 `indisvalid = t`；开关行 `advisor-runtime`、`ops-plan` 都是 `f`。临时账号名下没有任何对象，已删除并核对不在账号列表里。
+- **第一次发布停在预检（10:06）**：备用机 B 的 `MemAvailable` 是 2.86 GiB，比工具要求的 3 GiB 少 140 MB，工具没有构建、没有切流，线上不变。B 上的军师备用进程从 11-25 起连续运行，占 1.2 GB。用发布工具自己的锁、停领单和排空流程把它按原版本 `02e0f208` 重启了一次（10:09:54；在途请求 0，generation / creative / video / clone / effects 未完成数全 0；重启后探活和 ALB 就绪通过），B 可用内存升到 3.8 GiB。这一步在常规发布流程之外，做法写进了 `docs/OPS_PLAN_LAUNCH.md` §2。
+- **发布（10:10–10:27）**：`deploy-prod.sh --schema-reviewed`。B 上构建并验证：全量 2331 项，2329 通过、2 项原有跳过、0 失败；`test:profile` 12/12；admin 108/108。产物 `bd046480b8eab6f91b1c68291db4fde22b38a56dbfc597c29fe810da33970893`。结构只读比对通过。10:24:06 B 换版，10:24:16 流量切到 B；10:27:35 A 换版，10:27:40 A 机定时进程换版，10:27:48 流量切回 A（A=100、B=0）。两台排空时在途请求和未完成任务都是 0。回执在发布机本地 `.deploy-logs/cluster-06367302-7be64a6a2ae9/state.json`。
+- **发布后核对**：公网 `/api/health`、`/api/health/ready` 200，`/api/plans` 正常，`/admin/` 200。`GET /api/ops-plan/current`、`GET /api/business-profile`、`GET /api/business-profile/diagnosis` 都回 404 `OPS_PLAN_DISABLED`；不带令牌的 `POST /api/s2s/ops-plan-openings` 回 401。两台 `junshi-api` 和 A 机 `junshi-scheduler` 都跑在新版本目录，重启次数 0，换版后的日志没有 error / warn，没有 `does not exist`、`P2021`、`P2022` 之类的缺表缺列报错，5xx 为 0。定时进程登记了 24 个任务，含 5 个 `ops-plan-*`；10:39 再看，`ops-plan-outbox`、`ops-plan-biz-import` 各跑过两轮、`ops-plan-register` 一轮，都是 ok（开关关着，空跑几毫秒），`ops-plan-swap`、`ops-plan-topics` 间隔长还没到；上线 12 分钟内 API 没有 error 日志、没有 5xx，两个进程重启次数都是 0。运行账号只读查库：两个开关行都是 false，`ops_plan_grant`、`ops_plan_outbox`、`advisor_message` 和带 `opsGrantId` 的会话都是 0 行。
+- **没有验证的**：周六上午真实用户请求很少，A 换版后头几分钟里非探活请求只有个位数；没有登录小程序或后台实际操作；运营方案功能在线上没跑过（开关关着）；回退没有演练。
+- **文档更正**：`docs/OPS_PLAN_LAUNCH.md` §2 原来写「发布前要手动给发布机测试库同步表结构」，不对：`npm test` 的 `pretest` 会在跑测试前对测试库执行 `prisma db push`。这次没有手动同步，发布工具自己过了。`docs/DEPLOYMENT.md` §5.4a 同步更正。
+- **还没做**：手册第 4 步起（两边环境变量、打开 `ops-plan`、验收），以及参谋运行时。
+
 ### 2026-12-12 · 开关缓存不再把默认值串给别的调用方；企业资料接口挂上运营方案开关 · 影响面：`services/featureFlag.ts`（所有功能开关）、`/api/business-profile/*`、定时任务 `ops-plan-topics/swap`、`deploy/sql/2026-12-12-ops-plan-advisor.sql`
 
 - **开关缓存（所有开关）**：`isFeatureEnabled` 的 60 秒缓存原来存的是「套过默认值的布尔」。开关行不存在时，定时任务 `ops-plan-topics`、`ops-plan-swap`（以默认 `true` 读）一跑，就把 `ops-plan` → true 写进缓存，之后 60 秒内运营方案的 46 个接口（以默认 `false` 读）也是开的，等于时开时关。新测试在修之前的代码上复现出来了：定时任务读过之后 `opsPlanEnabled()` 返回 true。现在缓存只存行的状态（有行时的 enabled，或「没有行」），默认值由调用方读出来后自己套；两个定时任务也补上了 `false`。全仓核对过：修之前同一个 key 用不同默认值读的只有 `ops-plan`，其余 key 行为不变。守卫 `test/featureFlagDefaults.test.ts`（无行时先以默认 true 读、再以默认 false 读，结果必须是 false）。
