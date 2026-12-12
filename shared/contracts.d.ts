@@ -4946,7 +4946,10 @@ export interface AdvisorMessagesView {
  * to：@ 了谁（五位核心参谋之一）。不带由诸葛判断交给谁；带了由那位直接接话。
  * text ≤ 2000 字；refs ≤ 9 份（图片 ≤ 9 张，合计 ≤ 24MB，图片要是本人传的，取不到回 422 REFERENCE_NOT_FOUND + missing）；
  * texts ≤ 3 份、每份 ≤ 30000 字。
+ * 参谋运行时（Temporal）连不上：503 ADVISOR_RUNTIME_UNAVAILABLE。消息已经落库时响应带 saved=true 和 seq（AdvisorSendUnavailable）：
+ * 页面把这条显示成「已收到，参谋团恢复后接着回」，不要当成没发出去；恢复后 worker 自己补发，不用老板再点（同一 clientRequestId 重发也安全）。
  */
+export interface AdvisorSendUnavailable { code: 'ADVISOR_RUNTIME_UNAVAILABLE'; error: string; saved?: true; seq?: number; }
 export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: AdvisorCoreKey; refs?: MessageRef[]; texts?: AdvisorTextAttachment[]; }
 export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; }
 /** POST …/advisor/read：读到第几条。比库里的小就不动。 */
@@ -4957,7 +4960,7 @@ export interface AdvisorFeedbackRequest { value: AdvisorFeedbackValue | null; }
 export interface AdvisorFeedbackResult { seq: number; feedback: AdvisorFeedbackValue | null; }
 /** GET …/advisor/quick-asks：输入框上方的快捷问题，按当前计划拼，每位最多 2 条（和老对话的 quickAsks 同一套）。 */
 export interface AdvisorQuickAsksView { quickAsks: { advisor: AdvisorCoreKey; text: string }[]; }
-/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。 */
+/** POST …/advisor/memorials/:id/decision。同样的批复重发是幂等的；已处理成另一种、已过期的回 409。参谋运行时连不上不影响批复（库里已批，流程自己读库），照常返回。 */
 export interface AdvisorDecisionRequest { approve: boolean; reason?: string; }
 export type AdvisorTaskStatus = 'queued' | 'running' | 'waiting' | 'done' | 'failed';
 export interface AdvisorTaskView {

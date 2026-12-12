@@ -54,6 +54,7 @@ bash scripts/renew-alb-certificate.sh
 4. 待更新实例先收到 SIGUSR2，停止后台领单并保留 HTTP；脚本确认实际 PID 日志回执，等 ALB 排空间隔、HTTP 在途和持久任务完成后才重启。至少三次空闲观察；超时保留旧进程，不强杀、不清状态。Quickreel-only 不停止军师 worker。
 5. 更新备用实例的 systemd drop-in，验证实际 PID 环境、版本路径、两个产品健康与显式 ALB 探针、跨机 Tair 读写，再把正式流量切过去。原主降权后，排空并更新原主。
 6. 主产品发布时同时更新 scheduler：B 只准备新入口且禁用自启；A 停止周期触发、等已排队/执行任务完成，再启动唯一新进程。systemd 不因固定短超时强杀正在排空的 scheduler；它可能延长发布耗时，其他节点继续提供 API。
+6a. 参谋运行时（`production.json` 的 `advisor.enabled=true` 时才有）：构建节点在 server 之后编译 `advisor/`（`dist/` + 预打包流程代码，prune 掉 dev 依赖）随产物分发；分发后、切流前在 A 机用新流程包重放所有在跑的流程，有一个对不上就停发布、不做任何改动；两台 API 与 scheduler 都换完后，确认 B 机没有 worker，再在 A 机换 `junshi-advisor`（旧进程收 SIGTERM 后不领新活、等手上的活，systemd 不强杀），新 PID 报 started 且环境、目录对上才算过，否则还原旧版。Temporal（`junshi-temporal`）不随发布重启，首次安装和升级见 [参谋运行时上线手册](ADVISOR_RUNTIME_DEPLOYMENT.md)。`--plan` 列出 worker 单元、版本、Temporal 可达、namespace、poller 与流程代码是否变化。Quickreel-only 不碰 worker。
 7. 恢复 A=100、B=0，核验两台实际版本与探针，写 .deploy-version/.deploy-history；清本次临时构建/归档，保留不可变版本和日志。状态记录在本机 .deploy-logs/cluster-*/state.json，远端测试/构建日志在 /opt/aibuzz-deploy/logs/<run>/。
 
 首次将无排空协议的迁移旧版本升级时，才允许显式 `--bootstrap-legacy-drain`，仍必须经过零在途/零任务门。正常发布不得继续依赖它；目标版本必须有排空协议。本次已用它完成首次接入，后续默认命令不需要该参数。

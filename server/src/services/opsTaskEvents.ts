@@ -97,7 +97,7 @@ export function deadlinePassed(taskDate: string, clock: { date: string; hour: nu
  * 每条只顺延一次；找不到可对调的不动。只看今天及以后的任务（过去的不再挪）。
  */
 export async function scanOpsSwaps(): Promise<number> {
-  if (!(await isFeatureEnabled('ops-plan'))) return 0;
+  if (!(await isFeatureEnabled('ops-plan', false))) return 0;
   const clock = shanghaiClock(now());
   const tomorrow = addDays(clock.date, 1);
   const due = await prisma.casefileOrder.findMany({

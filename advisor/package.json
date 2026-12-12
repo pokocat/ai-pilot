@@ -14,7 +14,9 @@
     "test": "node --env-file=../server/.env.test --import ../server/test/hermeticEnv.mjs --import tsx --test --test-concurrency=1 test/*.test.ts",
     "trigger:daily": "tsx src/triggerDaily.ts",
     "dev:stack": "tsx scripts/devStack.ts",
-    "realrun": "tsx scripts/realRun.ts"
+    "realrun": "tsx scripts/realRun.ts",
+    "build": "node scripts/build.mjs",
+    "start:dist": "node dist/main.js"
   },
   "dependencies": {
     "@openai/agents-core": "0.22.0",

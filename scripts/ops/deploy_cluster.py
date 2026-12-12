@@ -62,6 +62,35 @@ def validate_config(config):
             raise RuntimeError('Invalid systemd unit name')
         if not re.fullmatch(r'/opt/[a-z0-9-]+', component['root']):
             raise RuntimeError('Invalid component release root')
+    advisor = config.get('advisor')
+    if advisor:
+        # The advisor worker and Temporal live on one named node and listen only on its private address.
+        if advisor['node'] not in config['nodes']:
+            raise RuntimeError('Advisor node is not part of the cluster')
+        for key in ['unit', 'temporal_unit']:
+            if not re.fullmatch(r'[a-z0-9-]+', advisor[key]):
+                raise RuntimeError('Invalid systemd unit name')
+        if advisor['temporal_address'] != config['nodes'][advisor['node']]['private_ip'] + ':7233':
+            raise RuntimeError('Temporal must listen on the advisor node private address only')
+        if not re.fullmatch(r'[a-z0-9-]+', advisor['namespace']) or not re.fullmatch(r'[a-z0-9-]+', advisor['task_queue']):
+            raise RuntimeError('Invalid Temporal namespace or task queue')
+        if not re.fullmatch(r'/etc/junshi/[a-z0-9-]+\.env', advisor['environment']):
+            raise RuntimeError('Advisor environment must live in /etc/junshi')
+
+
+def advisor_enabled(config, selected):
+    # Only main-product releases carry the worker; Quickreel-only releases never touch it.
+    return bool(config.get('advisor', {}).get('enabled')) and 'junshi' in selected
+
+
+# Paths whose change can make running workflow histories non-replayable (workflow code, its shared constants, SDK versions).
+WORKFLOW_PATHS = ['advisor/src/workflows.ts', 'server/src/data/advisorRuntime.ts', 'advisor/package-lock.json']
+
+
+def workflow_code_changed(previous, sha):
+    if not previous:
+        return True
+    return bool(command(['git', 'diff', '--name-only', previous, sha, '--'] + WORKFLOW_PATHS, cwd=ROOT).strip())
 
 
 def require_committed_tools():
@@ -110,7 +139,7 @@ class Cluster:
         script = 'import sys\nsys.argv=["cluster_remote.py"]\n' + self.helper
         # Code and payload travel over stdin; production credentials never leave the host.
         request = 'import io,sys\nsys.stdin=io.StringIO(' + repr(json.dumps(data)) + ')\n' + script
-        attempts = 3 if action in ['inspect', 'verify', 'drain', 'static'] else 1
+        attempts = 3 if action in ['inspect', 'verify', 'drain', 'static', 'advisor_inspect'] else 1
         for attempt in range(attempts):
             result = subprocess.run(['ssh', *self.transport, self.address(node), 'python3 -'], input=request,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -304,6 +333,13 @@ def rolling_release(cluster, active, build_and_prepare):
             cluster.remote(secondary, 'scheduler', sha=cluster.sha)
             cluster.remote(cluster.config['scheduler']['primary'], 'scheduler', sha=cluster.sha)
             cluster.journal('dedicated_scheduler_updated')
+        if advisor_enabled(cluster.config, cluster.selected):
+            # The worker is replaced only after both API nodes run the new release (signals are add-only between them).
+            # It stops gracefully (no new tasks, in-flight activities finish or are handed back); Temporal itself is not restarted.
+            worker = cluster.config['advisor']['node']
+            for node in [n for n in cluster.config['nodes'] if n != worker] + [worker]:
+                cluster.remote(node, 'advisor', sha=cluster.sha)
+            cluster.journal('advisor_worker_updated', node=worker)
         cluster.set_active(cluster.config['primary'])
         for node in cluster.config['nodes']:
             cluster.verify(node)
@@ -366,11 +402,30 @@ def main():
                 differences = command(['git', 'diff', '--name-only', previous, sha, '--', 'server/prisma/schema.prisma', 'server/prisma/pgvector.sql'], cwd=ROOT)
                 schema_changed = schema_changed or bool(differences.strip())
         cluster.journal('preflight_passed', active=active, baseline=baseline, schema_changed=schema_changed, assets=assets)
+        advisor = None
+        if config.get('advisor') and (args.plan or advisor_enabled(config, selected)):
+            # Read-only: worker unit, its release, Temporal reachability, namespace and pollers, seen from both nodes.
+            advisor = {node: cluster.remote(node, 'advisor_inspect') for node in config['nodes']}
+            worker_sha = advisor[config['advisor']['node']].get('sha')
+            advisor_summary = {'enabled': config['advisor']['enabled'], 'nodes': advisor,
+                               'workflow_code_changed': workflow_code_changed(worker_sha, sha)}
+            cluster.journal('advisor_inspected', **advisor_summary)
         if args.plan:
+            order = ['build and test inactive node', 'verify standby', 'switch traffic', 'drain old node',
+                     'update old node', 'single scheduler release']
+            if advisor_enabled(config, selected):
+                order[1:1] = ['replay running advisor workflows with the new workflow bundle']
+                order.append('advisor worker after both API nodes (graceful stop, Temporal untouched)')
+            order.append('restore primary 100 / standby 0')
             log('read_only_plan', sha=sha, selected=selected, schema_change_requires_review=schema_changed,
-                order=['build and test inactive node', 'verify standby', 'switch traffic', 'drain old node',
-                       'update old node', 'single scheduler release', 'restore primary 100 / standby 0'])
+                advisor=advisor_summary if advisor else 'not configured', order=order)
             return
+        if advisor_enabled(config, selected):
+            worker_state = advisor[config['advisor']['node']]
+            if not worker_state['temporal_reachable'] or not worker_state.get('namespace_ok'):
+                raise RuntimeError('Advisor is enabled but Temporal/namespace is not ready; run the first-install SOP before releasing')
+            if not all(state['api_temporal_config_ok'] for state in advisor.values()):
+                raise RuntimeError('API environment does not point at the configured Temporal address/namespace/queue')
         if any(not node[name]['quiesce_supported'] for node in baseline.values() for name in selected) and not args.bootstrap_legacy_drain:
             raise RuntimeError('Legacy processes need the one-time --bootstrap-legacy-drain migration; normal releases require drain support')
         entry_source = command(['git', 'show', sha + ':server/src/index.ts'], cwd=ROOT)
@@ -393,7 +448,8 @@ def main():
                      'mkdir -p ' + shlex.quote(config['runtime_root'] + '/incoming')])
             command(['scp', *cluster.transport, str(archive), cluster.address(standby) + ':' + remote_archive])
             built = cluster.remote(standby, 'build', sha=sha, source_archive=remote_archive,
-                                   source_sha256=source_hash, server_tree=server_tree, validation_receipt=receipt)
+                                   source_sha256=source_hash, server_tree=server_tree, validation_receipt=receipt,
+                                   advisor=advisor_enabled(config, selected))
             cluster.journal('artifact_validated', build_node=standby, **built)
             if schema_changed:
                 cluster.remote(standby, 'schema', sha=sha)
@@ -415,6 +471,10 @@ def main():
             # The same verified bytes are used on both machines; no live-directory build occurs.
             archive.unlink()
             local_artifact.unlink()
+            if advisor_enabled(config, selected):
+                # Before any traffic or process change: every running workflow must replay with the new bundle.
+                replay = cluster.remote(config['advisor']['node'], 'advisor_replay', sha=sha)
+                cluster.journal('advisor_replay_passed', **replay)
         rolling_release(cluster, active, build_and_prepare)
         for node in config['nodes']:
             cluster.remote(node, 'cleanup')

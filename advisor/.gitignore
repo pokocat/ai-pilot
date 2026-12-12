@@ -1,2 +1,5 @@
 # npm run dev:stack 的本机 Temporal 数据
 .devstack/
+# npm run build 的产物
+dist/
+build/

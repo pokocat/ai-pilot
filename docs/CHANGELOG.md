@@ -6,6 +6,41 @@
 
 ## 变更日志
 
+### 2026-12-12 · 开关缓存不再把默认值串给别的调用方；企业资料接口挂上运营方案开关 · 影响面：`services/featureFlag.ts`（所有功能开关）、`/api/business-profile/*`、定时任务 `ops-plan-topics/swap`、`deploy/sql/2026-12-12-ops-plan-advisor.sql`
+
+- **开关缓存（所有开关）**：`isFeatureEnabled` 的 60 秒缓存原来存的是「套过默认值的布尔」。开关行不存在时，定时任务 `ops-plan-topics`、`ops-plan-swap`（以默认 `true` 读）一跑，就把 `ops-plan` → true 写进缓存，之后 60 秒内运营方案的 46 个接口（以默认 `false` 读）也是开的，等于时开时关。新测试在修之前的代码上复现出来了：定时任务读过之后 `opsPlanEnabled()` 返回 true。现在缓存只存行的状态（有行时的 enabled，或「没有行」），默认值由调用方读出来后自己套；两个定时任务也补上了 `false`。全仓核对过：修之前同一个 key 用不同默认值读的只有 `ops-plan`，其余 key 行为不变。守卫 `test/featureFlagDefaults.test.ts`（无行时先以默认 true 读、再以默认 false 读，结果必须是 false）。
+- **企业资料接口**：`/api/business-profile/*` 的 14 个接口原来按第一段契约 §22 没挂开关。统筹改了这个决定，现在都先过 `ops-plan`，关着回 404 `OPS_PLAN_DISABLED`。挂在插件级 `onRequest`，先于鉴权、套餐闸和读 body。无套餐放行名单保留。parse-text / parse-file 的单独限流这次不做，记 13-todo。
+- **建表 SQL**：第 1 段末尾显式建开关行 `ops-plan`、`advisor-runtime`，`enabled=false`，已有的行不动；第 0 段遇到这两行已存在且开着就停。理由：运营后台功能开关页不管这两个 key，建不了行。上线手册 §6 改成用命令开关，不走后台。
+- 验证（Mini，Node 24.12.0，独立 PG18）：`tsc --noEmit` 0；涉及开关、企业资料和运营方案的 29 个测试文件 606/606；`test:profile` 12/12；SQL 演练重跑，`migrate diff` 无差异、`schema_check` 通过、两行开关都是关，已开着的开关行会被第 0 段拦下。没有重跑全量。
+
+### 2026-12-12 · 运营方案首次上线的建表 SQL 与上线手册 · 影响面：`deploy/sql/`、`docs/OPS_PLAN_LAUNCH.md`、`docs/DEPLOYMENT.md` §5.4a、`docs/agents/13-todo.md`
+
+- 新增 `deploy/sql/2026-12-12-ops-plan-advisor.sql`，正式库从 `02e0f208` 升到 main `d1e86217`。DDL 由 `prisma migrate diff --from-schema-datamodel <02e0f208 的 schema> --to-schema-datamodel prisma/schema.prisma --script` 生成后原样照抄，内容是 16 张新表加 28 个索引、4 张老表加可空列（共 19 列）、老表上 2 个索引；没有 DROP、没有改类型。照 2026-11-24 的做法，由临时迁移账号 `SET ROLE aibuzz` 执行，再给 `junshi_app` 授读写。全文分五段：第 0 段只读检查，不过就停；第 2 段改老表，单独一个事务，`lock_timeout 5s`，挑低峰执行；第 3 段的老表索引用 `CONCURRENTLY`；第 4 段是执行后核对。这次没有执行，也没有连线上。
+- 新增 `docs/OPS_PLAN_LAUNCH.md`，按真实顺序写了：建表 → 同步发布机测试库 `junshi_migration_test` 的表结构（发布工具不会给测试库建表）→ `deploy-prod.sh --schema-reviewed` → 配 `OPS_STUDIO_API_BASE` / `OPS_STUDIO_S2S_TOKEN` → 打开 `ops-plan` → 验收 → 回退。另有对照代码逐项核对的配置清单，以及开关全关时对现有用户影响的依据。参谋运行时排在它之后，按 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md` 上。
+- 只读核对发现两处和「开关全关就没有影响」不一致，已记入 13-todo，等统筹拍板。代码没改。① `/api/business-profile/*` 的 14 个接口按第一段契约 §22 没挂开关，发布即开放。② `ops-plan-topics`、`ops-plan-swap` 两个定时任务在开关行不存在时当作开，所以关运营方案只能设 `enabled=false`，不能删行。
+- Mini 临时 PG18（18.6）演练（Node 24.12.0）：用 `02e0f208` 的 schema `db push` 建库，模拟属主 `aibuzz`、运行账号 `junshi_app`、临时迁移账号。执行 SQL 之前，发布工具的 `schema_check`（`cluster_remote.py` 原样调用）不过，这是对照；执行之后 `prisma migrate diff --from-url … --to-schema-datamodel <main> --exit-code` 退出码 0、无差异，`schema_check` 返回 `schema_matches_database: true`。16 张表属主都是 `aibuzz`，`junshi_app` 读写都通；重跑整份文件、或用不能切到 `aibuzz` 的账号跑，都在第 0 段被拦下，没有改动。这台 PG18 没有 pgvector 扩展，所以向量列用 tsvector 列加索引来模拟：`migrate diff` 返回 2，要求删掉。也就是说，正式库只要有向量列，结构比对就会拦下（11-25 那次通过了，说明当时没有）。手册里加了执行前的检查。
+- main 头（`8937ffa9`，含 `d1e86217`）按发布机的同款命令在 Mini 上跑（Node 24.12.0、独立 PG18 测试库、仓库 `.env.test`，没有任何运营方案开关）：`npm ci` → `prisma generate` → `npm run build` → 全量 2327 项（2325 通过、2 项原有跳过、0 失败）→ `test:profile` 12/12 → `scheduler.mjs --check` 通过（24 个任务，比之前多 5 个 `ops-plan-*`）。运营后台这次只改了 2 行，没有另外跑。
+
+### 2026-12-12 · 参谋运行时上线准备评审补丁：周六必红的用例、批复不回 503、日志轮转、install.sh 切换
+
+- 用例「名单里的开通不跑老的定时选题，名单外照旧」北京时间周六、周日 18:00 前必红：方案前 2 天是准备期（`OPS_PREP_DAYS`），周六开的方案第一条内容落到下周一、本周没有内容，而老的定时选题周末 18:00 前只出本周——产品规则如此，不是缺陷；用例用「现在」开方案又按「现在」扫，才随日子变。改成方案 2026-12-07（周一）开始、`runWithNow` 钉在周三 10:00 扫。修好后北京时间周六 00:36 在 Mini 上跑 36/36。
+- 批奏折时通知流程失败不再回 503：库里已批，流程每 `approvalPollMinutes` 自己读库，只记日志、照常返回奏折（回 503 页面会把成功的批复当失败）。发消息那条仍是 503 + `saved:true`。
+- `deploy/cluster/junshi-advisor.logrotate`：两份新日志按天、超 100 MB 提前、留 14 天、`copytruncate`；手册首次上线加「日志」一步（先查 A 机有没有通配规则，再装；SLS 采集配置加这两个文件；Temporal 启动时的 `shard status unknown` 不要触发告警）。
+- `install.sh` 切 `current`：按 `uname` 分 GNU `mv -T` / BSD `mv -h`，切完核对 `readlink`，不再靠报错区分系统。
+- numHistoryShards 保持 512（Mac mini、PG 18.6 实测，启动 5 分钟后）：512 分片常驻 273 MiB、空闲 CPU 单核 2.7%；64 分片 166 MiB、2.1%；都远低于「1 GB / 单核 10%」的改小门槛。手册加「上线前在 A 机核对可用内存」。日志实测：启动头几分钟约 4.8 MB，之后空闲约 2.4 KB/分钟；`config.yaml` 的日志级别改成可由 `TEMPORAL_LOG_LEVEL` 覆盖（默认仍 info）。
+- 影响面：一条测试、批复接口失败路径、部署文件和手册。
+
+### 2026-12-11 · 参谋运行时上线准备：自建 Temporal、编译后的 worker、发布接入、连不上时补发
+
+- 新手册 `docs/ADVISOR_RUNTIME_DEPLOYMENT.md`：按第一次上线顺序写（库和角色 → 装 Temporal → namespace → 加表 → 带 worker 发布 → 路由和名单 → 开开关 → 发一条验收），含回滚、排查、连接数预算、改流程代码的规则。本次只写代码、脚本和文档，没碰线上。
+- Temporal：A 机自建 1.32.3 单实例。`deploy/temporal/install.sh`（版本和 sha256 写死，不可变版本目录，库属主建表，只许逐个小版本升，不随发布重启）、`create-databases.sql`（RDS 管理账号建 `junshi_temporal` 角色和两个库，不需要超级用户）、`config.yaml`、`junshi-temporal.service`、env 样例。
+- worker：`advisor/scripts/build.mjs` 编译到 `dist/`、引用改到 `server/dist`、流程代码预打包；SIGTERM 优雅关停（等手上的活最多 300 秒），JSON 行日志；`deploy/cluster/junshi-advisor.service` + env 样例（连接 3 条，不起 scheduler）。
+- 发布：`production.json` 加 `advisor` 段（`enabled:false`，装好 Temporal 后评审提交再开）；`deploy_cluster.py` / `cluster_remote.py` 构建 advisor、切流前用新流程包重放在跑的流程（`dist/replayCheck.js`，失败停发布）、两台 API 之后换 worker、`--plan` 列 worker 与 Temporal 状态和流程代码是否变化；`test_release.py` 加 9 例（31 例全绿）；Temporal 探针用 A 机装的 `temporal` CLI，不依赖正在跑的旧版 API。
+- Temporal 连不上：503 `ADVISOR_RUNTIME_UNAVAILABLE` 带 `saved:true` + `seq`（契约 `AdvisorSendUnavailable`，只加类型）；worker 每分钟补发 24 小时内没回的老板消息（`advisor/src/recovery.ts`）。
+- 开开关：`server/scripts/advisorEnable.ts`（`npm run advisor:enable`）默认只读，`--add/--remove/--on/--off` 要 `--apply` 才写，名单只能显式传；`--on` 前检查表、路由、名单、Temporal 和 worker 在线。模型路由走运营后台现成的「参谋运行时」用途。
+- 验证（Mac mini，devq 任务内临时起、结束即停）：临时 PG 18.6 上用「非超级用户 + CREATEDB/CREATEROLE」的管理账号跑 `create-databases.sql` 通过；`install.sh --no-systemd` 核对官方 darwin_arm64 包 sha256、库属主跑 setup/update-schema 到 1.19 / 1.14、属主自己建出 `btree_gin`，重复 `--first-install` 被拒、再跑幂等；temporal-server 1.32.3 起在 PG18 上、建 namespace（168h），空闲连接 25 条；advisor 测试 36 例连这台真服务端跑 35 过（唯一失败是北京时间周六零点后必红的「名单外照旧出选题」，原因和修法见下一条）；`npm run build` 出 `dist/` + 流程包，`NODE_ENV=production node dist/main.js` 连上并有 poller，SIGTERM 退出码 0；`dist/replayCheck.js`、`advisorEnable.ts`（只读、`--on` 检查不过拒绝）跑通，`advisorEnable.ts` 类型检查 0；`test_release.py` 31 例全绿、`bash -n` 通过。PG18 不在 Temporal 官方测试矩阵（只到 PG16），以上是我们自己实测。没在 Linux/systemd、RDS 上跑过。
+- 影响面：新部署文件与脚本；API 发消息 503 多带两个字段；worker 运行方式。线上没有任何改动。
+
 ### 2026-12-11 · 参谋运行时：人设几项合成一本奏折；对老板称「你」
 
 - `adjust_persona` 加 `items`（一次多项）：老板一句话交代的人设、口头禅、出镜方式一本奏折批一次，批准一起记成已确认；奏折标题收短成「定人设：人设、口头禅、出镜方式 3 项」，新内容放卡片正文。

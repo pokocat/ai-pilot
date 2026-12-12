@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -214,6 +215,19 @@ def build_locked(config, payload):
     run_log([node, '--env-file=.env.test', str(directory / 'deploy/cluster/scheduler.mjs'), '--check'], server,
             dict(values, NODE_ENV='test', SCHEDULER_ENABLED='true', SERVICE_PROFILE='all'), logs / 'scheduler-registry.log')
     test_file.unlink()
+    if payload.get('advisor'):
+        # Compiled worker + prebuilt workflow bundle; it imports the server build above (../server/dist), never tsx sources.
+        advisor = directory / 'advisor'
+        run_log(['npm', 'ci', '--include=dev'], advisor, values, logs / 'advisor-install.log')
+        run_log(['npm', 'run', 'typecheck'], advisor, values, logs / 'advisor-typecheck.log')
+        shutil.copyfile(config['test_environment'], str(test_file))
+        test_file.chmod(0o600)
+        run_log([node, '--env-file=' + str(test_file), 'scripts/build.mjs'], advisor, dict(values, NODE_ENV='test'), logs / 'advisor-build.log')
+        test_file.unlink()
+        run_log(['npm', 'prune', '--omit=dev'], advisor, values, logs / 'advisor-prune.log')
+        if not (advisor / 'dist/workflow-bundle.js').is_file() or not (advisor / 'dist/main.js').is_file():
+            raise RuntimeError('Advisor build did not produce dist/main.js and the workflow bundle')
+        advisor_info = json.loads((advisor / 'dist/build-info.json').read_text())
     if payload['assets'].get('admin'):
         admin = directory / 'admin'
         run_log(['npm', 'ci', '--include=dev'], admin, values, logs / 'admin-install.log')
@@ -236,11 +250,16 @@ def build_locked(config, payload):
     manifest = {'sha': payload['sha'], 'server_tree': payload['server_tree'], 'source_sha256': payload['source_sha256'],
                 'node_version': version, 'compiled_digest': compiled_digest(server),
                 'tests': tests, 'assets': payload['assets'], 'status': 'passed'}
+    if payload.get('advisor'):
+        manifest['advisor'] = {'compiled_digest': compiled_digest(directory / 'advisor'),
+                               'workflow_bundle_sha256': advisor_info['workflowBundleSha256']}
     (directory / '.artifact-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     artifact = root / 'artifacts' / (payload['deployment_id'] + '.tar.gz')
     artifact.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(str(artifact), 'w:gz') as package:
         package.add(str(server), arcname='server')
+        if payload.get('advisor'):
+            package.add(str(directory / 'advisor'), arcname='advisor')
         package.add(str(directory / 'deploy/cluster/scheduler.mjs'), arcname='ops/scheduler.mjs')
         package.add(str(directory / '.artifact-manifest.json'), arcname='.artifact-manifest.json')
         for name, source_dir in [('admin', 'admin/dist'), ('quickreel', 'quickreel-console/dist'), ('h5', 'app/dist-h5')]:
@@ -280,9 +299,20 @@ def prepare(config, payload):
                 raise RuntimeError('Existing release has different provenance; refusing overwrite')
             if compiled_digest(release / 'server') != manifest['compiled_digest']:
                 raise RuntimeError('Existing immutable release was modified; refusing to reuse')
+            if name == 'junshi' and manifest.get('advisor'):
+                if previous.get('advisor') not in (None, manifest['advisor']):
+                    raise RuntimeError('Existing release has a different advisor build; refusing overwrite')
+                if previous.get('advisor') is None:
+                    # Same server release prepared earlier without the worker: add the verified worker build next to it.
+                    shutil.copytree(str(staging / 'advisor'), str(release / 'advisor'), symlinks=True)
+                    shutil.copyfile(str(staging / '.artifact-manifest.json'), str(release / '.artifact-manifest.json'))
+                elif compiled_digest(release / 'advisor') != manifest['advisor']['compiled_digest']:
+                    raise RuntimeError('Existing immutable advisor release was modified; refusing to reuse')
         else:
             release.mkdir()
             shutil.copytree(str(staging / 'server'), str(release / 'server'), symlinks=True)
+            if name == 'junshi' and manifest.get('advisor'):
+                shutil.copytree(str(staging / 'advisor'), str(release / 'advisor'), symlinks=True)
             shutil.copytree(str(staging / 'ops'), str(release / 'ops'))
             shutil.copyfile(str(staging / '.artifact-manifest.json'), str(release / '.artifact-manifest.json'))
         if (release / 'server/.env').exists() or (release / 'server/.env.test').exists():
@@ -559,6 +589,174 @@ def scheduler(config, payload):
     return {'scheduler': 'active' if primary else 'inactive', 'sha': payload['sha']}
 
 
+def advisor_release(config, sha):
+    return pathlib.Path(config['components']['junshi']['root']) / 'releases' / sha / 'advisor'
+
+
+def validate_advisor_environment(config, values):
+    settings = config['advisor']
+    db = urllib.parse.urlsplit(values['DATABASE_URL'])
+    expected = config['database']
+    if (db.hostname, db.path, db.username) != (expected['host'], '/' + expected['name'], expected['user']):
+        raise RuntimeError('Advisor database identity mismatch')
+    query = urllib.parse.parse_qs(db.query)
+    if query.get('sslaccept') != ['strict'] or query.get('sslmode') != ['require']:
+        raise RuntimeError('Strict database TLS is required')
+    if values.get('NODE_ENV') != 'production' or values.get('SCHEDULER_ENABLED') != 'false':
+        raise RuntimeError('Advisor worker must run in production mode without the scheduler')
+    temporal_config_matches(settings, values, 'Advisor worker')
+    return values
+
+
+def temporal_config_matches(settings, values, who):
+    actual = (values.get('TEMPORAL_ADDRESS'), values.get('TEMPORAL_NAMESPACE'), values.get('ADVISOR_TASK_QUEUE') or 'advisor')
+    if actual != (settings['temporal_address'], settings['namespace'], settings['task_queue']):
+        raise RuntimeError(who + ' Temporal address/namespace/queue mismatch')
+
+
+def tcp_reachable(address):
+    host, port = address.rsplit(':', 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+TEMPORAL_CLI = '/opt/junshi-temporal/current/temporal'
+
+
+def count_pollers(value):
+    if isinstance(value, dict):
+        return sum(len(v) if k == 'pollers' and isinstance(v, list) else count_pollers(v) for k, v in value.items())
+    if isinstance(value, list):
+        return sum(count_pollers(v) for v in value)
+    return 0
+
+
+def temporal_probe(settings):
+    base = [TEMPORAL_CLI, '--address', settings['temporal_address'], '--namespace', settings['namespace']]
+    try:
+        execute(base[:1] + ['operator', 'namespace', 'describe'] + base[1:] + ['-o', 'json'])
+    except Exception as error:
+        return {'namespace_ok': False, 'error': str(error)[:200]}
+    try:
+        queue = json.loads(execute(base[:1] + ['task-queue', 'describe'] + base[1:] + ['--task-queue', settings['task_queue'], '-o', 'json']))
+        return {'namespace_ok': True, 'pollers': count_pollers(queue)}
+    except Exception as error:
+        return {'namespace_ok': True, 'pollers': None, 'error': str(error)[:200]}
+
+
+def advisor_inspect(config, payload):
+    settings = config['advisor']
+    worker_node = payload['node'] == settings['node']
+    output = execute(['systemctl', 'show', settings['unit'], '-p', 'LoadState', '-p', 'ActiveState', '-p', 'MainPID', '-p', 'WorkingDirectory'])
+    state = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+    directory = pathlib.Path(state.get('WorkingDirectory') or '/nonexistent')
+    match = re.fullmatch(re.escape(config['components']['junshi']['root']) + r'/releases/([0-9a-f]{40})/advisor', str(directory))
+    info = directory / 'dist/build-info.json'
+    result = {'role': 'worker' if worker_node else 'standby', 'unit': state.get('LoadState'), 'state': state.get('ActiveState'),
+              'sha': match.group(1) if match else None,
+              'workflow_bundle_sha256': json.loads(info.read_text())['workflowBundleSha256'] if info.exists() else None,
+              'temporal_reachable': tcp_reachable(settings['temporal_address'])}
+    try:
+        temporal_config_matches(settings, environment(config['components']['junshi']['environment']), 'API')
+        result['api_temporal_config_ok'] = True
+    except (RuntimeError, KeyError):
+        result['api_temporal_config_ok'] = False
+    if worker_node:
+        output = execute(['systemctl', 'show', settings['temporal_unit'], '-p', 'LoadState', '-p', 'ActiveState'])
+        temporal = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+        result['temporal_unit'] = temporal.get('LoadState') + '/' + temporal.get('ActiveState')
+        if result['temporal_reachable']:
+            # Through the Temporal CLI installed with the server (not the running API release, which may predate the advisor).
+            result.update(temporal_probe(settings))
+    return result
+
+
+def advisor_replay(config, payload):
+    settings = config['advisor']
+    if payload['node'] != settings['node']:
+        raise RuntimeError('Replay check runs on the advisor node')
+    release = advisor_release(config, payload['sha'])
+    if not (release / 'dist/workflow-bundle.js').is_file():
+        raise RuntimeError('Advisor release was not prepared')
+    values = dict(os.environ, **validate_advisor_environment(config, environment(settings['environment'])))
+    result = subprocess.run([config['node_binary'], 'dist/replayCheck.js'], cwd=str(release), env=values, timeout=600,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    report = {}
+    for line in reversed((result.stdout + '\n' + result.stderr).splitlines()):
+        if line.startswith('{"replay_'):
+            report = json.loads(line)
+            break
+    if result.returncode != 0 or 'replay_checked' not in report:
+        failed = report.get('failed') or report.get('replay_error') or 'no report'
+        raise RuntimeError('New workflow code does not replay running advisor workflows; nothing was changed. ' +
+                           'Wait for them to finish or guard the change with patched(): ' + json.dumps(failed, ensure_ascii=False)[:600])
+    return report
+
+
+def advisor_switch(config, payload):
+    settings = config['advisor']
+    unit = settings['unit']
+    if payload['node'] != settings['node']:
+        if subprocess.call(['systemctl', 'is-active', '--quiet', unit]) == 0:
+            raise RuntimeError('Advisor worker is unexpectedly active on a non-worker node')
+        return {'advisor': 'inactive'}
+    values = validate_advisor_environment(config, environment(settings['environment']))
+    release = advisor_release(config, payload['sha'])
+    if not (release / 'dist/main.js').is_file() or not (release / 'dist/workflow-bundle.js').is_file():
+        raise RuntimeError('Advisor release was not prepared')
+    dropin = pathlib.Path('/etc/systemd/system') / (unit + '.service.d') / '20-cluster-release.conf'
+    previous = dropin.read_text() if dropin.exists() else None
+    logfile = pathlib.Path(config['log_directory']) / (unit + '.log')
+    position = logfile.stat().st_size if logfile.exists() else 0
+    dropin.parent.mkdir(exist_ok=True)
+    try:
+        dropin.write_text('[Service]\nWorkingDirectory=' + str(release) + '\nExecStart=\nExecStart=' +
+                          config['node_binary'] + ' dist/main.js\n')
+        execute(['systemctl', 'daemon-reload'])
+        # The old worker drains on SIGTERM (no new tasks, in-flight activities finish); systemd waits for it.
+        execute(['systemctl', 'restart', unit], timeout=None)
+        deadline = time.monotonic() + 90
+        started = None
+        while time.monotonic() < deadline and not started:
+            pid = service_state({'unit': unit})['MainPID']
+            if logfile.exists():
+                with logfile.open() as stream:
+                    stream.seek(position)
+                    for line in stream.read().splitlines():
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if entry.get('service') == 'junshi-advisor' and entry.get('event') == 'started' and str(entry.get('pid')) == pid:
+                            started = pid
+            time.sleep(1)
+        if not started:
+            raise RuntimeError('Advisor worker did not report started')
+        state = service_state({'unit': unit})
+        process_env = dict(entry.split('=', 1) for entry in
+                           (pathlib.Path('/proc') / state['MainPID'] / 'environ').read_bytes().decode().split('\0') if '=' in entry)
+        for key in ['DATABASE_URL', 'TEMPORAL_ADDRESS', 'TEMPORAL_NAMESPACE', 'ADVISOR_TASK_QUEUE']:
+            if process_env.get(key) != values.get(key):
+                raise RuntimeError('Loaded advisor configuration mismatch: ' + key)
+        if state['WorkingDirectory'] != str(release):
+            raise RuntimeError('Loaded advisor directory mismatch')
+        execute(['systemctl', 'enable', unit])
+    except Exception as error:
+        if previous is None:
+            if dropin.exists():
+                dropin.unlink()
+        else:
+            dropin.write_text(previous)
+        execute(['systemctl', 'daemon-reload'])
+        if previous is not None:
+            execute(['systemctl', 'restart', unit], timeout=None)
+        raise RuntimeError('Advisor worker release failed (' + str(error) + '); previous worker configuration restored')
+    return {'advisor': 'active', 'sha': payload['sha'], 'pid': started}
+
+
 def cache_probe(config, payload):
     operation, key = payload['operation'], 'deploy:shared-cache:' + payload['deployment_id']
     code = """import {cacheSet,cacheGet,cacheDel} from './dist/services/cache.js';
@@ -629,6 +827,12 @@ if __name__ == '__main__':
             result = activate(CONFIG, request)
         elif action == 'scheduler':
             result = scheduler(CONFIG, request)
+        elif action == 'advisor_inspect':
+            result = advisor_inspect(CONFIG, request)
+        elif action == 'advisor_replay':
+            result = advisor_replay(CONFIG, request)
+        elif action == 'advisor':
+            result = advisor_switch(CONFIG, request)
         elif action == 'cache':
             result = cache_probe(CONFIG, request)
         elif action == 'schema':

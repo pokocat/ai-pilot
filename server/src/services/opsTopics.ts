@@ -334,7 +334,7 @@ export function weeksToGenerate(startDate: string, clock: { date: string; dow: n
  * 同一份开通同一周每天最多自动试一次（记在 topicAutoJson），失败等明天或用户手动重试。
  */
 export async function scanOpsTopics(): Promise<number> {
-  if (!(await isFeatureEnabled('ops-plan'))) return 0;
+  if (!(await isFeatureEnabled('ops-plan', false))) return 0;
   const clock = shanghaiClock(now());
   const grants = await prisma.opsPlanGrant.findMany({ where: { status: 'active', userId: { not: null }, startAt: { not: null } }, take: 200, orderBy: { appliedAt: 'asc' } });
   // 参谋运行时名单里的开通：选题和脚本由易谋按「到点开工」写（docs/agents/08-backend.md §8.5），这里不再各做一遍。
