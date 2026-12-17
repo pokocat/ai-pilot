@@ -67,13 +67,31 @@ server {
     root /var/www/junshi/h5;             # ← 改成你放 app/dist-h5 的路径
     index index.html;
 
-    # 普通 API 保持保守上限；大文件只在下方两个白名单 location 放宽，不能全站开到 120MB。
+    # 普通 API 保持保守上限；大文件只在下方三个白名单 location 放宽，不能全站开到 120MB。
     client_max_body_size 10m;
 
     # 知识资料的业务上限是 20MB，Nginx 额外预留 multipart 边界/字段开销。
     location = /api/knowledge/upload {
         client_max_body_size 25m;
         error_page 413 = @knowledge_upload_too_large;
+        limit_req zone=junshi_api burst=60 nodelay;
+
+        proxy_pass http://junshi_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection         "";
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 180s;
+        proxy_buffering off;
+        proxy_cache off;
+    }
+
+    # 对话图片的业务上限是 40MB，超过 10MB 的由军师压缩；45MB 用于容纳 multipart 开销。
+    location = /api/chat/image-upload {
+        client_max_body_size 45m;
+        error_page 413 = @image_upload_too_large;
         limit_req zone=junshi_api burst=60 nodelay;
 
         proxy_pass http://junshi_api;
@@ -105,6 +123,11 @@ server {
         proxy_read_timeout 180s;
         proxy_buffering off;
         proxy_cache off;
+    }
+
+    location @image_upload_too_large {
+        default_type application/json;
+        return 413 '{"error":"单张图片不能超过 40MB","code":"IMAGE_TOO_LARGE"}';
     }
 
     location @knowledge_upload_too_large {
