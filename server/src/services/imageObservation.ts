@@ -78,7 +78,7 @@ function failedUsage(batch: ImageBatch): Usage {
   return { inputTokens: batch.images.length * 1_000, outputTokens: 0, cachedInput: 0, billableTokens: batch.images.length * 1_000 };
 }
 
-function formatObservationLine(observations: ImageObservationView[], skipped: number[]): string | null {
+function formatObservationLine(observations: ImageObservationView[], skipped: number[], docs: string[]): string | null {
   if (!observations.length && !skipped.length) return null;
   const body = observations
     .sort((a, b) => a.batchNumber - b.batchNumber)
@@ -87,7 +87,7 @@ function formatObservationLine(observations: ImageObservationView[], skipped: nu
   const failures = skipped.length
     ? `\n未成功读取：${skipped.sort((a, b) => a - b).map((index) => `图${index}`).join('、')}。回答时必须明确说明，不能假装看过。`
     : '';
-  return `【本轮图片观察（轻量视觉批次的结构化结果）】\n${body}${failures}\n最终回答要综合用户问题与全部成功观察，并用“图1、图2”标注证据；不要声称重新看到了原图。`;
+  return `【本轮图片观察（轻量视觉批次的结构化结果）】\n${body}${failures}\n最终回答要综合用户问题与全部成功观察，并用“图1、图2”标注证据；不要声称重新看到了原图。${docs.length ? `\n这里只看了图片；用户同时带的资料（${docs.join('、')}）已收到，在【用户引用的资料】里，以那里为准，观察里说没收到其他附件不算数。` : ''}`;
 }
 
 export interface PreparedImageContext {
@@ -114,6 +114,8 @@ export async function prepareImageObservations(args: {
 }): Promise<PreparedImageContext> {
   const requested = (args.refs ?? []).filter((ref) => ref.kind === 'image').length;
   if (!requested) return { observationLine: null, notices: [], imageCount: 0, batchCount: 0, completedBatches: 0, skippedImageIndexes: [], totalBytes: 0 };
+  // 资料走另一条路读正文。看图这一步不知道有资料，会写「只收到一张图」，把最后的回答带偏
+  const docs = (args.refs ?? []).filter((ref) => ref.kind === 'knowledge').map((ref) => ref.label || '资料');
   const resolved = await resolveImageRefsDetailed(args.job.tenantId, args.refs);
   const batches = groupImageBatches(resolved.images);
   const observations = storedObservations(args.job);
@@ -136,7 +138,7 @@ export async function prepareImageObservations(args: {
     try {
       outcome = await observer({
         images: batch.images.map(({ index, mediaType, base64 }) => ({ index, mediaType, base64 })),
-        userQuestion: args.userQuestion,
+        userQuestion: docs.length ? `${args.userQuestion}\n（用户另带了 ${docs.length} 份资料，由别处读取；你只看这批图片，不用提资料。）` : args.userQuestion,
         signal: args.signal,
         usageMeta: {
           tenantId: args.job.tenantId,
@@ -186,7 +188,7 @@ export async function prepareImageObservations(args: {
   }
   const skippedIndexes = [...skipped].sort((a, b) => a - b);
   return {
-    observationLine: formatObservationLine(observations, skippedIndexes),
+    observationLine: formatObservationLine(observations, skippedIndexes, docs),
     notices: skippedIndexes.length ? [`${skippedIndexes.map((index) => `图 ${index}`).join('、')}未成功读取，其余图片已继续分析。`] : [],
     imageCount: requested,
     batchCount: batches.length,

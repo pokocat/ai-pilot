@@ -421,7 +421,7 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
       const session = await lobbySession(user);
       const turn = await existingTurn(user.id, parsed.data.clientRequestId) ?? await prepareLobbyTurn(user, session, parsed.data);
-      await streamOpsTurn(reply, user, session.id, { text: parsed.data.text, clientRequestId: parsed.data.clientRequestId }, turn);
+      await streamOpsTurn(reply, user, session.id, { text: parsed.data.text, clientRequestId: parsed.data.clientRequestId, refs: parsed.data.refs }, turn);
       return;
     } catch (error) { return opsStreamFail(reply, error); }
   });

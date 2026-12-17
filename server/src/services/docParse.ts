@@ -111,7 +111,8 @@ async function parsePdf(buf: Buffer): Promise<string> {
   const { PDFParse } = await import('pdf-parse');
   const parser = new PDFParse({ data: new Uint8Array(buf), verbosity: 0 });
   try {
-    const res = await parser.getText();
+    // 默认会在每页后面加「-- 1 of 3 --」：没有文字的扫描件会因此被当成读到了内容
+    const res = await parser.getText({ pageJoiner: '' });
     return res.text ?? '';
   } finally {
     await parser.destroy().catch(() => {});

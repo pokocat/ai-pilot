@@ -12,7 +12,7 @@
 | 声量AI **后端** | 账号中心 `client_credentials` **机器令牌**（见 §3.1） | 本文 §3 的 `/api/s2s/plan-grants*` |
 
 - 军师现有接口原样可用：带 `Authorization: Bearer <用户令牌>` 即可。第一次带令牌进来时军师按手机号自动建档（已有手机号账号则合并到同一个账号），所以令牌必须有 `phone_verified=true` 且申请时带 `phone` scope，否则 403 `PHONE_BINDING_REQUIRED` / 502 `IDENTITY_PHONE_UNAVAILABLE`。
-- 套餐闸：没套餐的账号写接口返回 403 `PLAN_REQUIRED`，只放行建档类与 `POST /api/quickscan`（每天一次免费诊断）；过期账号写接口 403 `PLAN_EXPIRED`。**只读（GET）接口不受套餐闸限制**，过期用户能看任务、方案、案卷、会话（测试已覆盖：`/api/casefile`、`/api/progress`、`/api/reviews`、`/api/reports`、`/api/sessions`、`/api/prescriptions`、`/api/journey`、`/api/me`）。
+- 套餐闸：没套餐的账号写接口返回 403 `PLAN_REQUIRED`，只放行建档类与 `POST /api/quickscan`（每天一次免费诊断）；运营方案开关开着时还放行对话里的两个上传接口（第五段契约 §11.4）；过期账号写接口 403 `PLAN_EXPIRED`。**只读（GET）接口不受套餐闸限制**，过期用户能看任务、方案、案卷、会话（测试已覆盖：`/api/casefile`、`/api/progress`、`/api/reviews`、`/api/reports`、`/api/sessions`、`/api/prescriptions`、`/api/journey`、`/api/me`）。
 - 跨域：浏览器 Origin 必须在白名单里（§4）。
 
 ## 1. 网页要用到的现成接口（不改逻辑，只列出入口）
@@ -26,6 +26,7 @@
 | 操盘台 | `GET /api/casefile`、`GET /api/progress`、`GET /api/reviews` 及 `/api/casefile*` 写接口 |
 | 套餐与价格 | `GET /api/plans`（套餐 id 给 §3 用） |
 | 对话里的图片 | `POST /api/chat/image-upload`（multipart，字段 `file`）。格式和大小由系统处理：HEIC、AVIF、TIFF 等自动转成 JPEG/PNG，超过 10MB 自动压缩；JPG/PNG/GIF/WebP 不超限的原样保存。只有不是图片或解不开（400 `IMAGE_DECODE_FAILED`）、原始文件超过 40MB（413 `IMAGE_TOO_LARGE`）才报错；没配存储 503 `OSS_NOT_CONFIGURED`；本月空间用完 402 `KNOWLEDGE_QUOTA`。网页选图时不要再按格式或 10MB 拦，只挡 40MB |
+| 对话里的资料 | `POST /api/knowledge/upload`（multipart，字段 `file`，文件名放 `originalName`）：PDF、Word、xlsx、pptx、CSV、Markdown、TXT，单份 20MB，超出 413；本月额度用完 402 `KNOWLEDGE_QUOTA`。返回 `{ id, status }`，直接作为 `refs: [{ kind:'knowledge', id, label }]` 发出，正文由军师在回答前取好 |
 | 完整的我 | `GET /api/me`（较重；网页优先用 §2.1） |
 
 SSE 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`，`Access-Control-Allow-Origin` 只回显白名单 Origin。

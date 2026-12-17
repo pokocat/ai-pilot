@@ -34,6 +34,8 @@ export const lobbySendSchema = z.object({
   clientRequestId: z.string().trim().min(1).max(128),
   page: z.enum(OPS_LOBBY_PAGES).nullish(),
   plans: z.array(z.unknown()).max(20).optional(),
+  /** 带的图片和资料：先经 /chat/image-upload、/knowledge/upload 传上来拿 id。只收这两种，张数和合计大小由 enqueueDurableGeneration 查。 */
+  refs: z.array(z.object({ kind: z.enum(['image', 'knowledge']), id: z.string().trim().min(1).max(64), label: z.string().trim().max(200).default('') })).max(9).optional(),
 });
 
 /** 页面上的方案摘要：只当对话上下文（老板自己页面上看到的），不合法的丢掉、不报错；最多 6 份。 */

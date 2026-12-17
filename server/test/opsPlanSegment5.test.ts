@@ -40,6 +40,20 @@ function machineToken(): string {
   const input = `${b64urlJson({ alg: 'RS256', typ: 'JWT', kid: signer.kid })}.${b64urlJson(payload)}`;
   return `${input}.${b64url(cryptoSign('sha256', Buffer.from(input, 'utf8'), signer.privateKey))}`;
 }
+let webUserinfo: Record<string, unknown> | null = null;
+/** 声量AI 网页换到的用户令牌（aud 只有 junshi-api）。 */
+function webToken(uid: string): string {
+  const t = Math.floor(Date.now() / 1000);
+  const payload = { iss: ISSUER, iat: t, nbf: t, exp: t + 300, sub: uid, azp: 'web-aiavatar', aud: ['junshi-api'], scope: ['openid', 'phone'], phone_verified: true };
+  const input = `${b64urlJson({ alg: 'RS256', typ: 'JWT', kid: signer.kid })}.${b64urlJson(payload)}`;
+  return `${input}.${b64url(cryptoSign('sha256', Buffer.from(input, 'utf8'), signer.privateKey))}`;
+}
+async function uploadDoc(headers: Record<string, string>, name: string, content: string) {
+  const boundary = '----junshiLobbyDoc1234567890';
+  const payload = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: text/plain\r\n\r\n${content}\r\n--${boundary}--\r\n`;
+  const res = await (await getApp()).inject({ method: 'POST', url: '/api/knowledge/upload', headers: { ...headers, 'content-type': `multipart/form-data; boundary=${boundary}` }, payload });
+  return { status: res.statusCode, body: res.json() as any };
+}
 async function s2s(url: string, body: unknown) {
   const app = await getApp();
   const res = await app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json', authorization: `Bearer ${machineToken()}` }, payload: body as object });
@@ -127,6 +141,9 @@ before(async () => {
     const url = new URL(String(input));
     if (url.origin === ISSUER && url.pathname === '/oauth2/jwks') {
       return new Response(JSON.stringify({ keys: [signer.jwk] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.origin === ISSUER && url.pathname === '/userinfo' && webUserinfo) {
+      return new Response(JSON.stringify(webUserinfo), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     throw new Error(`未打桩的外部请求：${url.toString()}`);
   }) as typeof fetch;
@@ -340,6 +357,41 @@ describe('开通前的诸葛对话（§11）', () => {
     __setOpsTopicsModelForTest(async (args) => { seen = args.user; return base(args); });
     assert.equal((await api('POST', `/api/ops-plan/grants/${g.grantId}/topics`, { token, body: { week: 1 } })).status, 200);
     assert.ok(seen.includes('【老板在对话里说过的】') && seen.includes('- 为什么先不挂团购'), seen.slice(0, 1500));
+  });
+
+  test('能带资料：网页用户没军师套餐也能上传，传完就能发，正文进这一轮和下一句追问，历史里看得到', async () => {
+    const { token, uid } = await newUser({ junshiPlan: false });
+    const web = { authorization: `Bearer ${webToken(uid)}` };
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: token }, select: { id: true, tenantId: true } });
+
+    const { phone } = await prisma.user.findUniqueOrThrow({ where: { id: token }, select: { phone: true } });
+    webUserinfo = { sub: uid, phone_verified: true, phone_number: phone, phone_number_verified: true };
+
+    // 小程序老登录态照旧要套餐；网页令牌放行。
+    const legacy = await uploadDoc({ 'x-user-id': token }, '报价.txt', '美甲 168 元');
+    assert.equal(legacy.status, 403);
+    assert.equal(legacy.body.code, 'PLAN_REQUIRED');
+    const up = await uploadDoc(web, '门店介绍.txt', `滨江店主打手绘美甲，单次 168 元，周末约满。${'店里常年做基础护理。'.repeat(30)}尾款到店再付。`);
+    assert.equal(up.status, 200, JSON.stringify(up.body));
+
+    const refs = [{ kind: 'knowledge', id: up.body.id, label: '门店介绍.txt' }];
+    const r = await sendLobby(token, { text: '看看这份介绍', clientRequestId: 'lf-1', page: 'welcome', refs });
+    assert.equal(r.status, 200, r.text);
+    const view = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
+    assert.deepEqual(view.messages[0].refs, refs);
+    assert.equal(view.messages[1].refs, undefined);
+    const job = await prisma.generationJob.findFirstOrThrow({ where: { userId: user.id, clientRequestId: 'lf-1' } });
+    assert.deepEqual((job.requestJson as any).refs, refs);
+    // 传完马上就发，正文由后端等好：这一轮给模型的材料里有全文；下一句没再带资料，全文还在。
+    const material = async (clientRequestId: string) => JSON.stringify((await prisma.generationJob.findFirstOrThrow({ where: { userId: user.id, clientRequestId } })).contextJson);
+    assert.ok((await material('lf-1')).includes('尾款到店再付'));
+    assert.equal((await sendLobby(token, { text: '那价格呢', clientRequestId: 'lf-1b' })).status, 200);
+    assert.ok((await material('lf-1b')).includes('尾款到店再付'));
+
+    // 只收图片和资料；开关关着上传也照旧拦。
+    assert.equal((await sendLobby(token, { text: 'x', clientRequestId: 'lf-2', refs: [{ kind: 'report', id: 'r1', label: '报告' }] })).status, 400);
+    await setFeatureFlag('ops-plan', false);
+    assert.equal((await uploadDoc(web, '报价.txt', '美甲 168 元')).status, 403);
   });
 
   test('每天条数到了 429；参数不合法 400；开关关着 404', async () => {

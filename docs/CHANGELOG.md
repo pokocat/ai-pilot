@@ -6,6 +6,19 @@
 
 ## 变更日志
 
+### 2026-12-17 · 开通前的诸葛对话能带图片和资料 · 影响面：`POST /ops-plan/lobby/chat`、套餐禁写闸、资料引用、`OpsChatMessage`
+
+- 原因：声量AI 网页 12-17 起把诸葛对话作为「今天」的默认对话，它没有上传入口，接口也不收附件；而没买军师套餐的人连上传接口都会被 403 `PLAN_REQUIRED` 拦下。
+- `OpsLobbySend.refs` 收图片和资料（最多 9 份）；禁写闸对账号中心令牌（`aud` 含 `junshi-api`）放行 `/chat/image-upload`、`/knowledge/upload`，只在 `ops-plan` 开关开着时生效，额度不变；小程序老登录态不变。
+- 对话历史带回附件（`OpsChatMessage.refs`，参谋团老对话同样有）。
+- 资料传完就能发：回答前由军师等正文取好（`waitForFreshDocs`，最多 25 秒，三种对话都走）；正文已落库、还在切片的直接用。
+- 诸葛和参谋团老对话里追问时，最近一批资料的全文继续给模型（`earlierDocRefs`）。原来只有带附件的那一句有全文，后面只剩检索到的 120 字片段，会答「资料里没写」。
+- 图片和资料一起发时，看图那一步不再误报「只收到一张图」（`imageObservation.ts`）；没有文字的扫描版 PDF 按读不出处理，不再把页码标记当正文（`docParse.ts`）。
+- 参谋团新版后台（Temporal）同样：追问时带上前 10 条里最近一批资料和长文字附件（`advisorAttachments.earlierDocs`），只改 activity，不改流程代码，在跑的流程不受影响。
+- 诸葛和参谋团老对话的材料里写明这条消息带了哪些附件（`generationWorker.attachmentList`）。只给正文时，真实模型会答「没收到」。
+- 提示词 `ops-lobby.md`：先说清从图片、资料里看到了什么，读不出的直说。
+- 不改表。上线顺序：军师先发，声量AI 网页后发。契约 §11.4，守卫 `test/opsPlanSegment5.test.ts`。
+
 ### 2026-12-12 · 运营方案代码上线，开关全关（正式库建表 + 主备滚动发布） · 影响面：正式库 `junshi_prod`、A/B 两台 `junshi-api`、A 机 `junshi-scheduler`、`docs/OPS_PLAN_LAUNCH.md`、`docs/DEPLOYMENT.md` §5.4a
 
 时间均为北京时间。来源 main `063673023e648a6c5b27f22aedab45df328eaa15`（PR #62 合并后），上一版两台都是 `02e0f208`（2026-11-25）。

@@ -3,12 +3,13 @@ import type { OpsTurn } from './generationRequest.js';
 import { prepareStudioDraft, type StudioGeneration } from './studioDraft.js';
 import { randomUUID } from 'node:crypto';
 import { GenerationKind, Prisma, type GenerationJob } from '@prisma/client';
-import type { ChatReply, Deliverable, GenContext, Usage } from '../llm/schema.js';
+import type { ChatReply, Deliverable, GenContext, MessageRef, Usage } from '../llm/schema.js';
 import { chatCompleteStream, generateDeliverable, hasLiveProvider, recoverChatAsks, shouldRecoverChatAsks } from '../llm/gateway.js';
 import { prisma } from '../db.js';
 import { isAiTestMode } from '../env.js';
 import { resolveEffectiveAgent } from './agentVersions.js';
 import { buildGenContext, isBriefInterviewRequest, resolveAgentRuntime } from './context.js';
+import { earlierDocRefs, waitForFreshDocs } from './retrieval.js';
 import { resolveMode } from './intent.js';
 import { bumpDiagRound } from './strategicProfile.js';
 import { recordReview } from './reviewLog.js';
@@ -109,6 +110,15 @@ function withoutRuntimeSecrets(ctx: GenContext): GenContext {
   return { ...withoutImages, runtime };
 }
 
+/** 告诉参谋老板带了哪些附件。只给正文不说是「这条带的」，模型会看着「企业资料：还没有」回一句「没收到」。 */
+function attachmentList(sent: MessageRef[] | undefined, used: MessageRef[] | undefined): string {
+  const docs = (list: MessageRef[] | undefined) => (list ?? []).filter((r) => r.kind === 'knowledge').map((r) => `《${r.label || '资料'}》`).join('');
+  const images = (sent ?? []).filter((r) => r.kind === 'image').length;
+  const now = [docs(sent), images ? `图片 ${images} 张` : ''].filter(Boolean).join('，');
+  if (now) return `【老板这条消息带的附件】${now}。都收到了，资料内容在【用户引用的资料】里，读不出的那里会写明。`;
+  return docs(used) ? `【老板前面发来的资料】${docs(used)}。内容在【用户引用的资料】里，可以接着用。` : '';
+}
+
 async function loadOrBuildContext(job: GenerationJob): Promise<FrozenContext> {
   const frozen = job.contextJson && typeof job.contextJson === 'object'
     ? job.contextJson as unknown as FrozenContext
@@ -172,13 +182,18 @@ async function loadOrBuildContext(job: GenerationJob): Promise<FrozenContext> {
     request.text,
     deliverableRecentLimit(willDeliver, digest),
   );
+  let refs = request.refs as Parameters<typeof buildGenContext>[0]['refs'];
+  if (request.ops && !refs?.some((r) => r.kind === 'knowledge')) {
+    refs = [...(refs ?? []), ...await earlierDocRefs(job.tenantId, job.sessionId, job.userMessageId)];
+  }
+  await waitForFreshDocs(job.tenantId, refs);
   const built = await buildGenContext({
     userId: job.userId,
     tenantId: job.tenantId,
     agentKey: job.agentKey,
     userMessage: request.text,
     projectId: request.projectId ?? null,
-    refs: request.refs as Parameters<typeof buildGenContext>[0]['refs'],
+    refs,
     sessionId: job.sessionId,
     difyConversationId: session.difyConversationId,
     effective,
@@ -192,7 +207,9 @@ async function loadOrBuildContext(job: GenerationJob): Promise<FrozenContext> {
   const routing = generationSummary(job);
   const currentStage = routing.delivery?.stages.find((stage) => stage.key === routing.delivery?.currentStageKey);
   if (routing.delivery && currentStage) built.ctx.deliveryLine = stageInstruction(currentStage, routing.delivery.stages);
-  if (request.ops) built.ctx.modeLine = await opsSystemBlock({ id: job.userId, tenantId: job.tenantId }, request.ops);
+  if (request.ops) {
+    built.ctx.modeLine = [await opsSystemBlock({ id: job.userId, tenantId: job.tenantId }, request.ops), attachmentList(request.refs as MessageRef[] | undefined, refs)].filter(Boolean).join('\n');
+  }
   built.ctx.contextTrace = {
     ...(built.ctx.contextTrace ?? { recallIntent: false, history: { recentMessages: 0, carryoverMessages: 0, totalChars: 0 }, memories: [] }),
     continuity: {

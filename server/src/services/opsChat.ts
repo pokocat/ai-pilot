@@ -29,6 +29,7 @@ import { userForm } from './opsMetrics.js';
 import { bizRows, writeBizForUser } from './opsBiz.js';
 import { advisorSettings, permOf, specialistCards, type AdvisorSettings } from './opsTeam.js';
 import type { OpsTurn } from './generationRequest.js';
+import type { MessageRef } from '../llm/schema.js';
 
 type Actor = { id: string; tenantId: string };
 
@@ -381,7 +382,7 @@ export async function finishOpsReply(user: Actor, turn: OpsTurn, reply: ChatRepl
 
 // —— 动作执行 ——
 
-export const MESSAGE_SELECT = { id: true, sessionId: true, role: true, contentJson: true, createdAt: true } as const;
+export const MESSAGE_SELECT = { id: true, sessionId: true, role: true, contentJson: true, refsJson: true, createdAt: true } as const;
 
 async function patchAction(messageId: string, fn: (a: OpsChatAction) => OpsChatAction | null): Promise<OpsChatAction | null> {
   return prisma.$transaction(async (tx) => {
@@ -497,15 +498,17 @@ export async function decideAction(user: Actor, grantId: string, messageId: stri
 
 // —— 对话页 ——
 
-type MessageRow = { id: string; role: string; contentJson: Prisma.JsonValue; createdAt: Date };
+type MessageRow = { id: string; role: string; contentJson: Prisma.JsonValue; refsJson?: Prisma.JsonValue; createdAt: Date };
 
 export function toChatMessage(m: MessageRow, turns: Map<string, OpsTurn>): OpsChatMessage {
   const c = (m.contentJson ?? {}) as unknown as ChatReply & { text?: string };
   if (m.role === 'user') {
     const t = turns.get(m.id);
+    const refs = Array.isArray(m.refsJson) ? m.refsJson as unknown as MessageRef[] : [];
     return {
       id: m.id, at: m.createdAt.toISOString(), mine: true, to: (t?.to as OpsAdvisorKey | null) ?? null, advisor: null,
       text: c.text ?? '', handoff: null, relay: [], quote: null, tool: null, action: null,
+      ...(refs.length ? { refs } : {}),
     };
   }
   const o = c.ops;
