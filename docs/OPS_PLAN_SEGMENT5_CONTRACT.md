@@ -296,7 +296,8 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
   ```ts
   { text: string; clientRequestId: string;
     page?: 'welcome' | 'onboard' | 'diagnose' | 'market' | 'market_skip' | 'plan' | 'checkout' | null;   // 老板正在看的页面
-    plans?: { id; name; kind?; cycleDays?; priceYuan?; contentCount?; intro?; stages?: { name; days }[] }[] }   // 页面上的方案摘要
+    plans?: { id; name; kind?; cycleDays?; priceYuan?; contentCount?; intro?; stages?: { name; days }[] }[];   // 页面上的方案摘要
+    refs?: { kind: 'image' | 'knowledge'; id; label }[] }   // 带的图片和资料，最多 9 份，见 §11.4
   ```
   返回 SSE，和参谋团对话同一套事件（`generation` → `advisor`（恒为 `{ advisor:'jun', to:null, handoff:null }`）→ `meta` → 之后的正文和结束事件同参谋团对话，`no-transform`）。同一个 `clientRequestId` 重发，接回原来那一轮。
 - `plans` 只当对话上下文（老板自己页面上看到的东西）：不合法的丢掉、不报错，最多 6 份；诸葛说价格、周期、条数时照抄这里，不估、不算优惠。页面没给价格就说「以方案页写的为准」。
@@ -321,3 +322,12 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
 - 每一轮的 `generation_job.requestJson.ops` 冻结 `{ grantId:'lobby:<userId>', advisor:'jun', lobby:{ page, plans } }`。
 - **开通时**（开通通知落地或挂起单领取，同一事务里），这个会话改成这份开通的参谋团对话：`opsGrantId` 改成开通 id，标题改成方案名。开通后 `GET …/grants/:id/chat` 的前面就是开通前的问答（画板 3.1：同一个对话接着往下）。画板 3.1 里第 1 天诸葛和参谋们的欢迎话不在这次范围。
 - 守卫 `test/opsPlanSegment5.test.ts`「开通前的诸葛对话」。
+
+### 11.4 带图片和资料（2026-12-17，用户要求）
+
+- **上传走现有接口**：图片 `POST /api/chat/image-upload`，资料 `POST /api/knowledge/upload`（不带 `staged`，直接进资料库并切片；PDF、Word、Excel(xlsx)、PPTX、CSV、Markdown、TXT，单份 20MB）。拿到的 id 放进 `refs`。
+- **不要求军师套餐**：开关 `ops-plan` 开着、且是账号中心令牌（`aud` 含 `junshi-api`，也就是声量AI 网页）时，套餐禁写闸放行这两个上传接口，没套餐和套餐过期都可以。额度照旧：每月 30 份资料、合计 200MB，用完 402 `KNOWLEDGE_QUOTA`。小程序老登录态不变。
+- **传完就能发**：上传返回就可以把 id 放进 `refs` 发出去，不用等、不用轮询。正文由军师在回答前取好（最多等 25 秒）；读不出的，诸葛会直说。
+- **追问也带全文**：这段对话里最近一批资料（往回 10 条以内），后面没再带资料的话，也把全文给诸葛和参谋，不只靠检索到的片段。
+- **历史**：`OpsChatMessage.refs` 带回老板这条带的附件（参谋团老对话的 `GET …/grants/:id/chat` 同样有），没带就没有这个字段。
+- `refs` 里出现图片、资料以外的种类回 400。

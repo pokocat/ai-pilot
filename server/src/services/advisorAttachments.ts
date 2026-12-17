@@ -9,7 +9,7 @@ import { prisma } from '../db.js';
 import { observeImageBatch } from '../llm/gateway.js';
 import { resolveImageRefsDetailed } from './chatImage.js';
 import { groupImageBatches } from './imageObservation.js';
-import { resolveReferences } from './retrieval.js';
+import { resolveReferences, waitForFreshDocs } from './retrieval.js';
 import { lockAdvisorMessages, refsOf, textsOf } from './advisorBoard.js';
 import { ADVISOR_TEXT_READ_EACH, ADVISOR_TEXT_READ_TOTAL } from '../data/advisorRuntime.js';
 
@@ -82,22 +82,34 @@ export function textMaterial(texts: { name: string; text: string }[]): string | 
 
 export interface AttachmentMaterial { text: string | null; imageTokens: number }
 
-/** 老板第 seq 条消息带的附件 → 给参谋看的材料（没有附件 text 为 null）。 */
+/** 这条没带资料时，往前 10 条老板的话里最近一批资料（含长文字附件）：追问也要看得到全文，规则同老对话的 earlierDocRefs。 */
+async function earlierDocs(grantId: string, seq: number) {
+  const rows = await prisma.advisorMessage.findMany({
+    where: { grantId, from: 'boss', seq: { lt: seq } }, orderBy: { seq: 'desc' }, take: 10, select: { metaJson: true },
+  });
+  return rows.map((r) => ({ refs: refsOf(r.metaJson).filter((x) => x.kind === 'knowledge'), texts: textsOf(r.metaJson) }))
+    .find((r) => r.refs.length || r.texts.length) ?? null;
+}
+
+/** 老板第 seq 条消息带的附件，或前面最近一批资料 → 给参谋看的材料（都没有 text 为 null）。 */
 export async function advisorAttachmentMaterial(grantId: string, seq: number): Promise<AttachmentMaterial> {
   const row = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId, seq } } });
   if (!row || row.from !== 'boss') return { text: null, imageTokens: 0 };
-  const refs = refsOf(row.metaJson);
-  const texts = textsOf(row.metaJson);
+  let refs = refsOf(row.metaJson);
+  let texts = textsOf(row.metaJson);
+  const carried = refs.some((r) => r.kind === 'knowledge') || texts.length ? null : await earlierDocs(grantId, seq);
+  if (carried) { refs = [...refs, ...carried.refs]; texts = carried.texts; }
   if (!refs.length && !texts.length) return { text: null, imageTokens: 0 };
   const g = await prisma.opsPlanGrant.findUnique({ where: { id: grantId }, select: { userId: true, tenantId: true } });
   const who = g?.userId && g.tenantId ? { userId: g.userId, tenantId: g.tenantId } : null;
-  const parts: string[] = [];
+  const parts: string[] = carried ? ['（下面的资料是老板前面发来的，这条没有重新带。）'] : [];
   let imageTokens = 0;
   if (who) {
     const observed = await observeImages(grantId, seq, row.text, refs, who);
     if (observed) { parts.push(observed.text); imageTokens = observed.tokens; }
     const others = refs.filter((r) => r.kind !== 'image');
     if (others.length) {
+      await waitForFreshDocs(who.tenantId, others);
       const r = await resolveReferences(who.tenantId, who.userId, others);
       if (r.lines.length) parts.push(['【老板引用的资料】', ...r.lines].join('\n'));
       if (r.notices.length) parts.push(`（${r.notices.join('；')}）`);

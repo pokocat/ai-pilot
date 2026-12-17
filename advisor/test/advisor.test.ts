@@ -790,6 +790,11 @@ describe('参谋运行时', () => {
     const back = (await stream(token, grantId)).messages.find((m: { seq: number }) => m.seq === r.body.message.seq);
     assert.equal(back.texts[0].text, long1, '读消息流带回原文');
     assert.equal(back.refs[0].id, img.id);
+    // 追问没再带资料：前面那批的正文还在，图不重读
+    const next = await send(token, grantId, '那顾客评价里提得最多的是什么', 'crid-att-4');
+    await until(async () => (await messages(grantId)).find((x) => x.dedupeKey === `reply:${next.body.message.seq}`), '追问的回复');
+    assert.ok(seen.at(-1)!.includes('甲'.repeat(8000)), '追问也看得到资料正文');
+    assert.equal(looks, 1);
   });
 
   test('往前翻、未读、有用 / 没用', async () => {

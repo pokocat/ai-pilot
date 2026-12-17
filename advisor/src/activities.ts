@@ -126,13 +126,13 @@ export async function postMessage(input: PostInput): Promise<{ seq: number; crea
 }
 
 /**
- * 老板第 seq 条带的附件整理成给参谋看的材料（server 的 advisorAttachmentMaterial，规则同老对话）；没有附件返回 null。
- * 有附件时先挂「正在看附件」。读图结果存在那条消息上，重试不再调看图模型。
+ * 老板第 seq 条带的附件整理成给参谋看的材料（server 的 advisorAttachmentMaterial，规则同老对话）；这条没带时用前面最近一批资料，都没有返回 null。
+ * 这条带了附件时先挂「正在看附件」。读图结果存在那条消息上，重试不再调看图模型。
  */
 export async function attachmentMaterial(input: { grantId: string; seq: number; workflowId: string; advisor: string }): Promise<string | null> {
   const msg = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.seq } } });
-  if (!msg || (!board.refsOf(msg.metaJson).length && !board.textsOf(msg.metaJson).length)) return null;
-  await board.setAdvisorPresence({
+  if (!msg) return null;
+  if (board.refsOf(msg.metaJson).length || board.textsOf(msg.metaJson).length) await board.setAdvisorPresence({
     grantId: input.grantId, workflowId: input.workflowId, advisor: input.advisor as board.PresenceInput['advisor'], text: '正在看附件', ttlMs: ADVISOR_PRESENCE_TTL_MS,
   });
   return (await advisorAttachmentMaterial(input.grantId, input.seq)).text;

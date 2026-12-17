@@ -1,6 +1,6 @@
 // 应用工厂：构建并注册所有路由的 Fastify 实例（不监听端口）。
 // index.ts 用它来 listen；集成测试用它来 app.inject(...) 免端口直测。
-import { hasActiveOpsGrant } from './services/opsPlanGrant.js';
+import { hasActiveOpsGrant, opsPlanEnabled } from './services/opsPlanGrant.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { serviceProfile, shouldRegister, shouldRunJunshiWorkers } from './serviceProfile.js';
 import cors from '@fastify/cors';
@@ -58,7 +58,7 @@ import { registerHttpAudit } from './services/audit.js';
 import { sandboxEnabled, assertSandboxSafe } from './services/sandbox.js';
 import { enterNow } from './services/clock.js';
 import { getRedis } from './services/redis.js';
-import { QUICKREEL_AUDIENCE } from './services/identity.js';
+import { JUNSHI_AUDIENCE, QUICKREEL_AUDIENCE } from './services/identity.js';
 import { attachIdentityUser, identifyRequest } from './services/identityProvisioning.js';
 import { isCorsOriginAllowed } from './services/cors.js';
 import { studioWebRoutes } from './routes/studioWeb.js';
@@ -249,6 +249,9 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     // 注销是法定退出能力，不属于商业写权限；无套餐与已过期账号都必须可用。
     // 运营方案开通前的诸葛对话：给还没开通的人问诊断和方案，不卖也不要求军师套餐，次数由运营开关限（第五段契约 §11）。
     const ALLOW_WITHOUT_PLAN = new Set(['DELETE /api/me', 'POST /api/studio/open', 'POST /api/studio/approve', 'POST /api/studio/cancel', 'POST /api/ops-plan/lobby/chat']);
+    // 声量AI 网页上的诸葛对话、参谋团对话能带图片和资料（第五段契约 §11.4）：上传也不要求军师套餐，额度照旧（30 份 / 200MB）。
+    // 只认账号中心令牌（网页），小程序老登录态不变；开关 ops-plan 关着时照旧拦。
+    const OPS_UPLOADS = new Set(['POST /api/chat/image-upload', 'POST /api/knowledge/upload']);
     app.addHook('onRequest', async (req, reply) => {
       if (!WRITE_METHODS.has(req.method)) return;
       if (!req.url.startsWith('/api/')) return;
@@ -276,6 +279,7 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       // 运营方案（声量AI 卖的）和军师套餐分开：只买了运营方案、没有军师套餐（或军师套餐过期）的用户，
       // 运营方案自己的写接口（回填、选题、参谋团对话……）照常可用。docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2.2。
       if (state !== 'active' && path.startsWith('/api/ops-plan/') && await hasActiveOpsGrant(userId)) return;
+      if (state !== 'active' && OPS_UPLOADS.has(`${req.method} ${path}`) && identity.aud.includes(JUNSHI_AUDIENCE) && await opsPlanEnabled()) return;
       if (state === 'none') {
         if (ALLOW_NONE_ONLY.has(`${req.method} ${path}`)) return;
         if (ALLOW_NONE_PREFIX.some((p) => path === p || path.startsWith(`${p}/`))) return;

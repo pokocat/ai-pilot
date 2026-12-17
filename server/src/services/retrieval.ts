@@ -189,6 +189,34 @@ export interface ResolvedRefs {
 }
 
 /**
+ * 刚传上来的资料还在取正文：回答前在这里等它，老板传完就能发，不用在页面上等。
+ * 取正文最多 20 秒（docParse 的上限），所以只等最近一分钟内传的；更早还停在 parsing 的是没跑完的旧条目，等也没用。
+ */
+export async function waitForFreshDocs(tenantId: string, refs: MessageRef[] | undefined, timeoutMs = 25_000): Promise<void> {
+  const ids = (refs ?? []).filter((r) => r.kind === 'knowledge').map((r) => r.id);
+  if (!ids.length) return;
+  for (const until = Date.now() + timeoutMs; Date.now() < until;) {
+    const reading = await prisma.knowledgeItem.count({ where: { id: { in: ids }, tenantId, status: 'parsing', createdAt: { gt: new Date(Date.now() - 60_000) } } });
+    if (!reading) return;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+/** 这段对话里最近一批资料（往回看 10 条老板的话）。追问时没再带资料，也要把全文给参谋，不能只靠检索到的开头几句。 */
+export async function earlierDocRefs(tenantId: string, sessionId: string, userMessageId: string): Promise<MessageRef[]> {
+  const rows = await prisma.message.findMany({
+    where: { sessionId, role: 'user', id: { not: userMessageId } }, orderBy: { createdAt: 'desc' }, take: 10, select: { refsJson: true },
+  });
+  for (const row of rows) {
+    const refs = (Array.isArray(row.refsJson) ? row.refsJson as unknown as MessageRef[] : []).filter((r) => r.kind === 'knowledge');
+    if (!refs.length) continue;
+    const usable = await prisma.knowledgeItem.findMany({ where: { id: { in: refs.map((r) => r.id) }, tenantId, status: { in: ['ready', 'embedding'] } }, select: { id: true } });
+    return refs.filter((r) => usable.some((k) => k.id === r.id));
+  }
+  return [];
+}
+
+/**
  * 解析显式引用 → 带出处标注的上下文文本（仅取该用户/租户可见的资料，严格隔离）。
  *
  * 三处「不许瞒着人」的约定：
@@ -240,7 +268,7 @@ export async function resolveReferences(
         if (k) {
           const title = k.title ?? k.kind;
           // 上传即挂引用、解析却是异步的：客户手快时正文尚未落库。此时明说未就绪，不塞空块。
-          if (k.status === 'parsing' || k.status === 'embedding') {
+          if (k.status === 'parsing' || (k.status === 'embedding' && !k.text.trim())) {
             entries.push({
               head: `知识：${title}（尚在拆读，正文未到手）`,
               body: '此件仍在拆读，正文尚未成形。不可臆测其内容；若需据此件断事，直言尚在拆读、请客户稍候再问。',

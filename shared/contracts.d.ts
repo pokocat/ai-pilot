@@ -4681,6 +4681,8 @@ export interface OpsChatMessage {
   action: OpsChatAction | null;
   asks?: ChatAsk[];
   truncated?: boolean;
+  /** 老板这条带的附件（图片 kind='image'，资料 kind='knowledge'）；没带就没有这个字段。 */
+  refs?: MessageRef[];
 }
 export interface OpsChatView {
   sessionId: string;
@@ -4718,6 +4720,8 @@ export interface OpsLobbySend {
   page?: OpsLobbyPage | null;
   /** 页面上的方案摘要，最多 6 份（多的丢掉，不合法的丢掉不报错）。 */
   plans?: OpsLobbyPlanInput[];
+  /** 带的图片和资料，最多 9 份；只收 kind='image'（/chat/image-upload）和 'knowledge'（/knowledge/upload）。 */
+  refs?: MessageRef[];
 }
 export interface OpsLobbyView {
   /** 还没问过 = null。 */
