@@ -70,6 +70,9 @@ export async function observeImageBatch(args: {
   userQuestion: string;
   signal?: AbortSignal;
   usageMeta?: UsageMeta;
+  /** 换掉默认的观察口径（资料专区要逐字抄图上的文字）；缺省不传，既有调用零变化。 */
+  system?: string;
+  maxTokens?: number;
 }): Promise<ImageBatchObservation> {
   const cfg = await getAiConfig();
   const live = liveProvider(cfg);
@@ -84,8 +87,8 @@ export async function observeImageBatch(args: {
   const images = args.images.map(({ mediaType, base64 }) => ({ mediaType, base64 }));
   if (live === 'openai') {
     const { openaiRawMetered } = await import('./providers/openai.js');
-    const out = await openaiRawMetered(cfg, IMAGE_OBSERVATION_SYSTEM, user, {
-      allowThinking: false, maxTokens: 900, signal: args.signal, images,
+    const out = await openaiRawMetered(cfg, args.system ?? IMAGE_OBSERVATION_SYSTEM, user, {
+      allowThinking: false, maxTokens: args.maxTokens ?? 900, signal: args.signal, images,
       affinityKey: `image-observation:${indexes.join('-')}`,
     });
     await recordTokenUsage({
@@ -98,8 +101,8 @@ export async function observeImageBatch(args: {
     return { ...out, provider: live, model: cfg.model, providerInvoked: true };
   }
   const { claudeRawMetered } = await import('./providers/claude.js');
-  const out = await claudeRawMetered(cfg, IMAGE_OBSERVATION_SYSTEM, user, {
-    allowThinking: false, maxTokens: 900, signal: args.signal, images,
+  const out = await claudeRawMetered(cfg, args.system ?? IMAGE_OBSERVATION_SYSTEM, user, {
+    allowThinking: false, maxTokens: args.maxTokens ?? 900, signal: args.signal, images,
     affinityKey: `image-observation:${indexes.join('-')}`,
   });
   await recordTokenUsage({

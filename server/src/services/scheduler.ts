@@ -38,6 +38,7 @@ import { scanOpsTopics } from './opsTopics.js';
 import { flushOpsOutbox } from './opsOutbox.js';
 import { scanOpsRegistrations } from './opsRegister.js';
 import { scanBizImports } from './opsBizImport.js';
+import { scanLibraryFiles } from './bizLibrary.js';
 import { scanOpsSwaps } from './opsTaskEvents.js';
 
 export interface ScheduledJob {
@@ -427,6 +428,8 @@ registerJob({ name: 'ops-plan-outbox', intervalMs: 5 * 60_000, run: async () => 
 registerJob({ name: 'ops-plan-register', intervalMs: 10 * 60_000, run: async () => { await scanOpsRegistrations(); } });
 // 经营数据表格导入：卡在「AI 整理中」超过 5 分钟的接着做（上传后本来就在进程里直接做）。
 registerJob({ name: 'ops-plan-biz-import', intervalMs: 5 * 60_000, run: async () => { await scanBizImports(); } });
+// 资料专区：进程断在半路的文件接着整理。
+registerJob({ name: 'biz-library-organize', intervalMs: 5 * 60_000, run: async () => { await scanLibraryFiles(); } });
 registerJob({ name: 'plan-expiry-reminder', intervalMs: 2 * 3600_000, run: async () => { await scanPlanExpiryReminders(); } });
 registerJob({ name: 'prescription-followup-scan', intervalMs: 6 * 3600_000, run: async () => { await scanPrescriptionFollowup(); } });
 // 数字分身训练是石榴云端异步任务；用户离开小程序后由服务端继续轮询。

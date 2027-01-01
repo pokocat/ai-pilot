@@ -20,6 +20,9 @@ import { bestUploadName } from '../services/uploadName.js';
 import { looksFinancial } from '../services/finParse.js';
 import { runFinCheckup } from '../services/finCheckup.js';
 import { isModuleEnabled } from '../services/modules.js';
+import { isFeatureEnabled } from '../services/featureFlag.js';
+import { BizProfileError } from '../services/businessProfile.js';
+import { isLibraryOrigin, uploadToLibrary } from '../services/bizLibrary.js';
 import { reserveQuota, assertPlanActive, type QuotaReservation } from '../services/tokenQuota.js';
 import { structuredBillTokens } from '../llm/gateway.js';
 import { cacheGet, cacheSet } from '../services/cache.js';
@@ -61,7 +64,9 @@ export async function knowledgeRoutes(app: FastifyInstance) {
   // V7-06：staged=true 时走「待整理」通道——建 stage='staging' 条目 + docParse 存文本，**不切片不嵌入**
   //（对检索天然不可见），并挂 batchId（可由 query 传入以聚合「同批上传」；否则逐请求生成）；受本月免费额度门禁。
   // 非 staged（默认，如对话内上传）维持原行为：直入库 + 异步解析嵌入，既有动线不破坏。
-  app.post<{ Querystring: { projectId?: string; staged?: string; batchId?: string } }>('/knowledge/upload', async (req, reply) => {
+  // 资料专区（2026-12-31）：带 origin（page | chat | mini | asset）的走「读文字 → 整理 → 核对」，核对前只有带着它的那段对话能引用；
+  // 不带 origin 的老页面、老小程序照旧。
+  app.post<{ Querystring: { projectId?: string; staged?: string; batchId?: string; origin?: string } }>('/knowledge/upload', async (req, reply) => {
     const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
     let data;
     try {
@@ -83,6 +88,16 @@ export async function knowledgeRoutes(app: FastifyInstance) {
     // 老客户端没有 originalName 时，只有 multipart 文件名可用，若它也是临时名则交给展示层兜底。
     const rawOriginal = (data.fields as Record<string, { value?: string } | undefined> | undefined)?.originalName?.value;
     const fileName = bestUploadName(rawOriginal, data.filename) || '待识别资料';
+
+    if (isLibraryOrigin(req.query.origin) && await isFeatureEnabled('ops-plan')) {
+      try {
+        const { file } = await uploadToLibrary(user, { buf, fileName, mime: data.mimetype, origin: req.query.origin, projectId: req.query.projectId ?? null });
+        return { id: file.id, status: file.state === 'failed' ? 'failed' : 'parsing' };
+      } catch (e) {
+        if (e instanceof BizProfileError) return reply.code(e.statusCode).send({ error: e.message, code: e.code });
+        throw e;
+      }
+    }
 
     const staged = req.query.staged === 'true' || req.query.staged === '1';
     if (staged) {

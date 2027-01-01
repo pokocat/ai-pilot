@@ -2,7 +2,7 @@
 // 不读文件、不碰数据库、不取真实时间、不 import server 的业务代码（只引用 server/src/data/advisorRuntime 这份无依赖的常量）。
 // 这些事都在活动里做（activities.ts），提示词在流程开始时由活动读好传进来。
 //
-// - 对话 advisorChat：每份开通一条（编号 advisor-chat-<开通>，signalWithStart）。老板的消息进收件箱，一条一条处理，
+// - 对话 advisorChat：每段对话一条（编号 advisor-chat-<开通>[-<对话>]，signalWithStart），几段对话互不排队。老板的消息进收件箱，一条一条处理，
 //   处理完一段时间没有新的就结束，下次来消息再起。诸葛接话，问到哪位参谋那一摊的事就移交给他（老板 @ 谁就直接由谁接）；
 //   要动手的事建一件、另起一条任务流程，对话不等它（诸葛派给谁，或参谋自己接下）。
 // - 任务 advisorTask：一件事一条（advisor-task-<事>）。先占一个位置（每份开通同时干活的事有上限，满了排队），
@@ -94,20 +94,22 @@ function actTool(name: string, description: string, parameters: object, call: (a
   } as unknown as FunctionTool;
 }
 
-type ReadTool = 'read_profile' | 'read_plan' | 'read_item' | 'read_progress' | 'read_week' | 'read_biz' | 'read_todo';
+type ReadTool = 'read_profile' | 'search_files' | 'read_plan' | 'read_item' | 'read_progress' | 'read_week' | 'read_biz' | 'read_todo';
 /** 各位参谋能读什么：按 OPS_ADVISORS 里各自的看管范围（server/src/data/opsAdvisors.ts）。 */
 const READS: Record<AdvisorKey, ReadTool[]> = {
-  jun: ['read_profile', 'read_plan', 'read_progress', 'read_week', 'read_todo'],
-  bian: ['read_profile', 'read_plan', 'read_item'],
-  ip: ['read_profile', 'read_plan', 'read_item'],
-  grow: ['read_profile', 'read_plan', 'read_progress', 'read_biz'],
-  copy: ['read_profile', 'read_plan', 'read_item', 'read_biz'],
+  jun: ['read_profile', 'search_files', 'read_plan', 'read_progress', 'read_week', 'read_todo'],
+  bian: ['read_profile', 'search_files', 'read_plan', 'read_item'],
+  ip: ['read_profile', 'search_files', 'read_plan', 'read_item'],
+  grow: ['read_profile', 'search_files', 'read_plan', 'read_progress', 'read_biz'],
+  copy: ['read_profile', 'search_files', 'read_plan', 'read_item', 'read_biz'],
 };
 const WEEK = { type: 'integer', description: '第几周（从 1 起）' };
 
 function readTool(grantId: string, name: ReadTool): FunctionTool {
   switch (name) {
     case 'read_profile': return actTool(name, '读企业资料：店是做什么的、老板的说话方式和人设、所在阶段、还缺什么资料', NONE, () => A.readProfile({ grantId }));
+    case 'search_files': return actTool(name, '在老板确认过的资料文件里查原文（价目表、介绍、常见问题等），read_profile 里没写到的细节用它查。query 写两三个关键词，例如「冷冻 保存」',
+      obj({ query: { type: 'string', description: '关键词，空格隔开' } }, ['query']), (a) => A.searchFiles({ grantId, query: String(a.query ?? '') }));
     case 'read_plan': return actTool(name, '读本周和下周的计划：每条内容的 orderId、日期、类型、素材方式、选题、状态、还能不能改', NONE, () => A.readPlan({ grantId }));
     case 'read_item': return actTool(name, '读单条内容：选题、原因、要点、话题、脚本镜头', obj({ orderId: ORDER_ID }, ['orderId']), (a) => A.readItem({ grantId, orderId: String(a.orderId ?? '') }));
     case 'read_progress': return actTool(name, '读方案进度：现在第几天、第几周、哪个阶段，每个阶段的日期、广告占比上限、内容配比、做了多少', NONE, () => A.readProgress({ grantId }));
@@ -291,11 +293,19 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
         : '这件事已经开工。做完或者要老板批的时候系统会把结果发给老板；现在用一句话告诉老板你接下了，不要说已经做完',
     };
   };
+  const remember = actTool('remember',
+    '把老板亲口说的、关于他店里或他自己的一件事记进资料（比如停车、营业时间、规矩、不能说的话、他的习惯）。老板说「记一下」、告诉你资料里没有的情况，或者纠正资料时用。只记他说的，不加你的判断；记完按返回的 result 告诉他，返回 ok=false 就照实说没记上',
+    obj({
+      text: { type: 'string', description: '要记的内容，一句话，单独看也能懂，例如「门口有 6 个免费车位，周末比较紧张」' },
+      name: { type: 'string', description: '说的正好是资料里的某一项时，填那一项的名称，和 read_profile 里的一样，例如「营业时间」「不能说的话」；对不上就不填。填了这一项，text 就只写这一项现在完整的内容，例如「每天 7:00 到 20:00」，不写「改成」「现在是」' },
+      habit: { type: 'boolean', description: '说的是他希望怎么沟通、怎么提醒他时填 true' },
+    }, ['text']),
+    (a) => A.remember({ grantId, text: String(a.text ?? ''), name: typeof a.name === 'string' ? a.name : undefined, habit: a.habit === true }));
   const take = (who: AdvisorKey) => actTool('take_task',
     `老板要你动手（${DO[who]}）时，自己接下这件事：建一件事交给后台去做，你不用等。交接单五样都要写；权限是先问老板时会自动递奏折`,
     BRIEF_PARAMS, (a, callId) => openTask(who, who, a, callId));
   const helpers = (['bian', 'ip', 'grow', 'copy'] as const).map((k) => new Agent({
-    name: k, model: k, instructions: `${prompts[k]}${BOSS_TALK}`, handoffDescription: DESC[k], tools: [...readTools(grantId, k), take(k)],
+    name: k, model: k, instructions: `${prompts[k]}${BOSS_TALK}`, handoffDescription: DESC[k], tools: [...readTools(grantId, k), remember, take(k)],
   }));
   const assign = actTool('assign_task',
     '把一件要动手的事派给一位参谋（to 填谁，派给自己就填 jun）。建一件事、另起一条流程，你不用等；做完他会自己把结果发给老板。交接单五样都要写',
@@ -303,7 +313,7 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     (a, callId) => isKey(a.to) ? openTask('jun', a.to, a, callId) : Promise.resolve({ ok: false, problems: ['to 要是 jun / bian / ip / grow / copy 之一'] }));
   const jun = new Agent({
     name: 'jun', model: 'jun', instructions: `${prompts.jun}${BOSS_TALK}`,
-    tools: [readTool(grantId, 'read_plan'), readTool(grantId, 'read_progress'), readTool(grantId, 'read_week'), readTool(grantId, 'read_todo'), assign], handoffs: helpers,
+    tools: [...readTools(grantId, 'jun'), remember, assign], handoffs: helpers,
   });
   const byKey = new Map<string, Agent>([['jun', jun], ...helpers.map((h) => [h.name, h] as [string, Agent])]);
 
@@ -315,6 +325,8 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
     }
     const t = await A.chatTurn({ grantId, seq, history: limits.historyMessages });
     if (t.skip) return;
+    // 升级前开始的流程没有这一项，都在「日常安排」
+    const conversationId = t.conversationId ?? null;
     // @ 了谁就直接由谁接，不经诸葛；没 @ 由诸葛接话，问到谁那一摊就移交给谁。
     const start = (t.to && byKey.get(t.to)) || jun;
     const note = !t.to || t.to === 'jun' ? '' : `，点名问${t.toName}`;
@@ -324,17 +336,17 @@ export async function advisorChat(input: ChatInput): Promise<{ handled: number }
       const res = await withBudget(limits, () => runner().run(start, text, { maxTurns: limits.maxTurns }));
       const last: AdvisorKey = isKey(res.lastAgent?.name) ? res.lastAgent!.name as AdvisorKey : start.name as AdvisorKey;
       if (last !== start.name) {
-        await A.postMessage({ grantId, dedupeKey: `handoff:${seq}`, from: start.name as AdvisorKey, kind: 'handoff', to: last, text: `${NAME[start.name as AdvisorKey]}请${NAME[last]}来答` });
+        await A.postMessage({ grantId, conversationId, dedupeKey: `handoff:${seq}`, from: start.name as AdvisorKey, kind: 'handoff', to: last, text: `${NAME[start.name as AdvisorKey]}请${NAME[last]}来答` });
       }
       const out = String(res.finalOutput ?? '').trim();
       await A.postMessage({
-        grantId, dedupeKey: `reply:${seq}`, from: last, kind: out ? 'text' : 'error', tidy: true,
+        grantId, conversationId, dedupeKey: `reply:${seq}`, from: last, kind: out ? 'text' : 'error', tidy: true,
         text: out || `${NAME[last]}这次没答上来，再发一次试试。`,
       });
       await A.chargeReply({ grantId, seq, totalTokens: res.state.usage.totalTokens });
     } catch (e) {
       log.warn('advisor chat reply failed', { grantId, seq, error: chainText(e) });
-      await A.postMessage({ grantId, dedupeKey: `reply:${seq}`, from: start.name as AdvisorKey, kind: 'error', text: `${NAME[start.name as AdvisorKey]}这次没答上来：${explain(e, limits)}。再发一次试试。` });
+      await A.postMessage({ grantId, conversationId, dedupeKey: `reply:${seq}`, from: start.name as AdvisorKey, kind: 'error', text: `${NAME[start.name as AdvisorKey]}这次没答上来：${explain(e, limits)}。再发一次试试。` });
     } finally {
       await A.clearPresence({ workflowId });
     }

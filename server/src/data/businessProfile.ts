@@ -4,7 +4,10 @@
 import type {
   BizOnboardingCatalog,
   BizOnboardingQuestionKey,
+  BizProfileGroup,
+  BizProfileGroupKey,
   BizProfileItemKey,
+  BizProfilePageKey,
   BizProfileSectionKey,
   BusinessFormKey,
 } from '../../../shared/contracts';
@@ -41,17 +44,24 @@ export const BIZ_ITEMS: BizItemDef[] = [
   { key: 'location', label: '所在地和服务范围', section: 'basic', required: true, factKey: 'biz.location', placeholder: '例如：杭州滨江 · 同城，到店和外卖' },
   { key: 'scale', label: '规模', section: 'basic', required: false, factKey: 'biz.scale' },
   { key: 'operating_years', label: '经营年限', section: 'basic', required: false, factKey: 'company.operating_years' },
+  { key: 'business_hours', label: '营业时间', section: 'basic', required: false, factKey: 'biz.business_hours', placeholder: '例如：08:00 至 21:00' },
   { key: 'main_offer', label: '主营产品或服务', section: 'product', required: true, factKey: 'biz.main_offer', placeholder: '例如：面包和蛋糕' },
   { key: 'price_range', label: '价格带', section: 'product', required: false, factKey: 'biz.price_range' },
   { key: 'selling_points', label: '核心卖点', section: 'product', required: false, factKey: 'biz.selling_points' },
+  { key: 'best_margin', label: '毛利最高的产品', section: 'product', required: false, factKey: 'biz.best_margin', placeholder: '例如：桂花拿铁' },
   { key: 'customer_type', label: '客户是谁', section: 'product', required: true, factKey: 'biz.customer_type', placeholder: '例如：附近小区居民' },
   { key: 'acquisition_channels', label: '客户从哪来', section: 'product', required: false, factKey: 'biz.acquisition_channels', multi: 'labels' },
   { key: 'close_method', label: '怎么成交', section: 'product', required: false, factKey: 'biz.close_method' },
   { key: 'sales_cycle', label: '成交周期', section: 'product', required: false, factKey: 'biz.sales_cycle' },
+  { key: 'call_name', label: '称呼', section: 'boss', required: false, factKey: 'biz.call_name', placeholder: '例如：阿杰' },
+  { key: 'role_title', label: '身份', section: 'boss', required: false, factKey: 'biz.role_title', placeholder: '例如：店主，主理咖啡师' },
+  { key: 'experience', label: '从业经历', section: 'boss', required: false, factKey: 'biz.experience', placeholder: '例如：做过 5 年咖啡师' },
+  { key: 'expertise', label: '擅长', section: 'boss', required: false, factKey: 'biz.expertise', placeholder: '例如：手冲、烘豆' },
   { key: 'presenter', label: '出镜的人', section: 'boss', required: true, factKey: 'biz.presenter', placeholder: '例如：店主本人' },
   { key: 'persona', label: '人设', section: 'boss', required: false, factKey: 'biz.persona' },
   { key: 'catchphrase', label: '口头禅', section: 'boss', required: false, factKey: 'biz.catchphrase' },
   { key: 'on_camera_style', label: '出镜方式', section: 'boss', required: false, factKey: 'biz.on_camera_style' },
+  { key: 'avoid_shots', label: '不能出现的画面', section: 'boss', required: false, factKey: 'biz.avoid_shots', placeholder: '例如：后厨' },
   { key: 'reply_tone', label: '回复口吻', section: 'boss', required: false, factKey: 'biz.reply_tone' },
   { key: 'taboos', label: '不能说的话', section: 'boss', required: false, factKey: 'biz.taboos' },
   { key: 'current_stage', label: '现在的阶段', section: 'goal', required: false, factKey: 'biz.current_stage' },
@@ -70,6 +80,54 @@ export const BIZ_MISSING_ORDER: BizProfileItemKey[] = [
 /** 老用户确认列表的 7 项，顺序照画板 Onboard.dc.html 的 KNOWN。 */
 export const BIZ_KNOWN_KEYS: BizProfileItemKey[] = [
   'company_name', 'business_forms', 'industry', 'location', 'current_stage', 'top_problem', 'weekly_time',
+];
+
+// —— 资料专区（2026-12-31）：个人资料、企业资料两页的分组。叫法照设计稿，前端随接口拿。 ——
+
+interface GroupDef {
+  key: BizProfileGroupKey; page: BizProfilePageKey; title: string; hint: string;
+  /** 数组第二位 = 这一页上的叫法（和目录里的叫法不同时才写）。 */
+  fields: (BizProfileItemKey | [BizProfileItemKey, string])[];
+}
+
+export const BIZ_GROUPS: GroupDef[] = [
+  { key: 'intro', page: 'person', title: '基本介绍', hint: '介绍你是谁', fields: ['call_name', 'role_title', 'experience', 'expertise'] },
+  { key: 'voice', page: 'person', title: '人设和表达', hint: '写脚本和回复评论时使用', fields: ['persona', 'catchphrase', 'reply_tone', 'taboos'] },
+  { key: 'camera', page: 'person', title: '出镜和时间', hint: '安排拍摄和选题时使用', fields: ['presenter', 'on_camera_style', 'avoid_shots', ['weekly_time', '拍摄时间']] },
+  { key: 'shop', page: 'company', title: '企业信息', hint: '判断行业、地区和要看的数据', fields: ['company_name', 'industry', 'business_forms', ['location', '地址和范围'], 'business_hours', 'operating_years', 'scale'] },
+  { key: 'product', page: 'company', title: '产品和客户', hint: '写卖点、选题和回复时使用', fields: [['main_offer', '主营产品'], 'price_range', 'selling_points', 'best_margin', 'customer_type', ['acquisition_channels', '客户来源'], ['close_method', '成交方式'], 'sales_cycle'] },
+  { key: 'goal', page: 'company', title: '目标和约束', hint: '排计划和复盘时使用', fields: ['goal', ['top_problem', '最想解决'], 'current_stage', 'budget', 'publish_channels'] },
+];
+
+const GROUP_OF = new Map(BIZ_GROUPS.flatMap((g) => g.fields.map((f) => [Array.isArray(f) ? f[0] : f, g] as const)));
+
+export const bizGroup = (key: string): GroupDef | null => BIZ_GROUPS.find((g) => g.key === key) ?? null;
+export const bizGroupOf = (key: BizProfileItemKey): GroupDef => GROUP_OF.get(key)!;
+
+/** 做实体店的叫「门店信息」，其他叫「企业信息」。 */
+export function bizLayout(local: boolean): BizProfileGroup[] {
+  return BIZ_GROUPS.map((g) => ({
+    key: g.key, page: g.page, title: bizGroupTitle(g.key, local), hint: g.hint,
+    fields: g.fields.map((f) => {
+      const [key, label] = Array.isArray(f) ? f : [f, null];
+      const def = BY_KEY.get(key)!;
+      return { key, label: label ?? def.label, placeholder: def.placeholder ?? '' };
+    }),
+  }));
+}
+
+export function bizGroupTitle(key: BizProfileGroupKey, local: boolean): string {
+  return key === 'shop' && local ? '门店信息' : bizGroup(key)!.title;
+}
+
+/** 不是必填，但补上后制作时直接用得到的项，按有用程度排。 */
+export const BIZ_GAPS: { key: BizProfileItemKey; reason: string }[] = [
+  { key: 'best_margin', reason: '选题优先推荐这一款' },
+  { key: 'persona', reason: '脚本按你的人设写' },
+  { key: 'selling_points', reason: '写标题和卖点时使用' },
+  { key: 'avoid_shots', reason: '脚本和视频避开这些画面' },
+  { key: 'taboos', reason: '文案和回复避开这些说法' },
+  { key: 'price_range', reason: '写团购和回复价格时使用' },
 ];
 
 const BY_KEY = new Map(BIZ_ITEMS.map((d) => [d.key, d] as const));

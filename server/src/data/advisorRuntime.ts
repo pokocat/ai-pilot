@@ -9,7 +9,8 @@ export const ADVISOR_WORKFLOWS = { chat: 'advisorChat', task: 'advisorTask', dai
 export const ADVISOR_SIGNALS = { inbox: 'inbox', decide: 'decide' } as const;
 export const ADVISOR_SCHEDULE_ID = 'advisor-daily-start';
 
-export const chatWorkflowId = (grantId: string) => `advisor-chat-${grantId}`;
+/** 每段对话一条流程，互不排队；「日常安排」沿用原来的编号。 */
+export const chatWorkflowId = (grantId: string, conversationId?: string | null) => `advisor-chat-${grantId}${conversationId ? `-${conversationId}` : ''}`;
 export const taskWorkflowId = (taskId: string) => `advisor-task-${taskId}`;
 
 /** 对话收件箱里的一条：老板的消息（按序号）。一件事做完不再通知诸葛：参谋自己在消息流里交结果，诸葛下次从消息流里读到。 */

@@ -9,8 +9,8 @@ import { ApplicationFailure } from '@temporalio/common';
 import type { AdvisorBrief, AdvisorCard, AdvisorScriptCard, AdvisorTaskStatus } from '../../shared/contracts';
 import {
   ADVISOR_CORE_KEYS, ADVISOR_NAMES, ADVISOR_PRESENCE_TTL_MS, ORDER_SELECT, addDays, advisorAttachmentMaterial, advisorGrantList, advisorLimits, advisorSettings,
-  advisorTaskTimeoutMs, applyWeekAdjustments, bizItemDef, bizRows, board, checkTopic, dateKey, draftTopics, gatherEvidence, generateWeekReview, grantTasks, isOpen,
-  itemOrEmpty, missingOf, now, permOf, prisma, profileSnapshot, putChatValue, putUserValue, queueRegistrationsQuietly, readOnboardingState, weekOf, weekReviewView,
+  advisorTaskTimeoutMs, applyWeekAdjustments, bizItemDef, bizRows, board, checkTopic, dateKey, draftTopics, gatherEvidence, generateWeekReview, grantTasks, isOpen, libraryPassages,
+  itemOrEmpty, missingOf, now, permOf, prisma, profileExtras, profileNotes, profileSnapshot, putChatValue, putUserValue, queueRegistrationsQuietly, readOnboardingState, rememberFromChat, weekOf, weekReviewView,
   writeTopics, type AdvisorKey, type AdvisorLimits, type OrderRow, type StoredTopic,
 } from './bridge.js';
 
@@ -65,17 +65,17 @@ export async function loadChatSetup(input: { grantId: string }): Promise<Setup> 
   return { prompts: prompts(), limits: await advisorLimits(), enabled };
 }
 
-export type ChatTurn = { skip: true } | { skip: false; text: string; to: AdvisorKey | null; toName: string | null; context: string };
+export type ChatTurn = { skip: true } | { skip: false; text: string; to: AdvisorKey | null; toName: string | null; context: string; /** 老板这条在哪段对话，空 = 日常安排；回复写回同一段。 */ conversationId: string | null };
 
 /** 处理老板的第 seq 条：已经回复过的跳过（信号重发、流程重启）；否则给出老板的话、点名给谁、最近的对话。 */
 export async function chatTurn(input: { grantId: string; seq: number; history: number }): Promise<ChatTurn> {
   const msg = await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.seq } } });
   if (!msg || msg.from !== 'boss') return { skip: true };
   if (await board.findAdvisorMessage(input.grantId, `reply:${input.seq}`)) return { skip: true };
-  const rows = await board.recentAdvisorMessages(input.grantId, input.history, input.seq - 1);
+  const rows = await board.recentAdvisorMessages(input.grantId, msg.conversationId, input.history, input.seq - 1);
   const raw = (msg.metaJson as { to?: string | null } | null)?.to ?? null;
   const to = isAdvisorKey(raw) ? raw : null;
-  return { skip: false, text: msg.text, to, toName: to ? NAME[to] : null, context: await contextText(input.grantId, rows) };
+  return { skip: false, text: msg.text, to, toName: to ? NAME[to] : null, context: await contextText(input.grantId, rows), conversationId: msg.conversationId };
 }
 
 const CARD_NAME: Record<string, string> = {
@@ -112,7 +112,7 @@ async function contextText(grantId: string, rows: Awaited<ReturnType<typeof boar
     }
   });
   const today = dateKey(now());
-  return [`今天是 ${today}（北京时间）。`, '【最近的对话，旧的在前】', lines.length ? lines.join('\n') : '（还没有）'].join('\n');
+  return [`今天是 ${today}（北京时间）。`, '【最近的对话，旧的在前】', lines.length ? lines.join('\n') : '（这段对话刚开始。老板以前可能在别的对话里聊过，这里看不到；他问起以前聊的，就说这是一段新对话，以前的在「历史」里，不要说他没聊过）'].join('\n');
 }
 
 export interface PostInput extends board.AppendInput { tidy?: boolean; to?: string | null }
@@ -172,7 +172,9 @@ export async function dispatchTask(input: { grantId: string; workflowId: string;
   }
   if (problems.length) return { ok: false, message: `交接单不完整：${problems.join('；')}` };
   const limits = await advisorLimits();
+  const source = input.sourceSeq ? await prisma.advisorMessage.findUnique({ where: { grantId_seq: { grantId: input.grantId, seq: input.sourceSeq } }, select: { conversationId: true } }) : null;
   const r = await board.createAdvisorTask({
+    conversationId: source?.conversationId ?? null,
     grantId: input.grantId, dedupeKey: `chat:${input.workflowId}:${input.callId}`, source: 'chat', advisor: input.to, orderId, sourceSeq: input.sourceSeq ?? null,
     title: brief.goal, brief, dailyCap: limits.dailyTasks,
   });
@@ -260,12 +262,38 @@ async function snapOf(grantId: string) {
 /** 读企业资料：已有的每一项、资料库里的文件名、还缺什么。 */
 export async function readProfile(input: { grantId: string }): Promise<unknown> {
   const { user, snap } = await snapOf(input.grantId);
-  const ev = await gatherEvidence(user, snap);
+  const [ev, extras, notes] = await Promise.all([gatherEvidence(user, snap), profileExtras(user), profileNotes(user)]);
   return {
-    items: [...ev.items.values()].map((v) => `${v.label}：${v.value}`),
+    items: [...[...ev.items.values()].map((v) => `${v.label}：${v.value}${v.confirmed ? '' : '（老板还没确认，不能当事实用）'}`), ...extras.map((e) => `${e.label}：${e.value}`)],
+    notes: notes.map((n) => `${n.text}${n.confirmed ? '' : '（老板还没确认，不能当事实用）'}`),
     files: [...ev.files.values()].slice(0, 10).map((f) => `${f.fileName}${f.category ? `（${f.category}）` : ''}：${f.head.slice(0, 80)}`),
     missing: missingOf(snap).map((m) => m.label),
   };
+}
+
+/** 老板让记下的一件事，写进资料。回话照 result 说，没记上不能说记下了。 */
+export async function remember(input: { grantId: string; name?: string; text: string; habit?: boolean }): Promise<unknown> {
+  const { user } = await snapOf(input.grantId);
+  try {
+    const r = await rememberFromChat(user, input);
+    const result = {
+      filled: `已经填进资料的「${r.label}」`,
+      pending: `和资料里现在的「${r.label}」不一样，要老板到「资料」里核对后才换成新的`,
+      same: `「${r.label}」本来就是这样，没有改动`,
+      noted: '已经记进「资料」的「诸葛记下的」，以后安排内容都会参考',
+    }[r.state];
+    return { ok: true, result };
+  } catch (e) {
+    if ((e as { statusCode?: number }).statusCode) return { ok: false, problems: [(e as Error).message] };
+    throw e;
+  }
+}
+
+/** 在老板核对过的文件里查原文。查不到照实说，不许猜。 */
+export async function searchFiles(input: { grantId: string; query: string }): Promise<unknown> {
+  const { user } = await snapOf(input.grantId);
+  const passages = await libraryPassages(user, input.query);
+  return passages.length ? { passages } : { passages, note: '确认过的资料里没有写到，换个词再查一次；还没有就告诉老板资料里没写，不要猜' };
 }
 
 /** 读本周和下周的计划：每条的 id、日期、类型、素材、选题、状态、还能不能改。 */

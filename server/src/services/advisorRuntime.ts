@@ -17,10 +17,11 @@ import { assertPlanActive, ensureQuota } from './tokenQuota.js';
 import { OpsPlanError, grantTasks, userGrant } from './opsPlanGrant.js';
 import { advisorEnabledFor, advisorLimits } from './advisorFlag.js';
 import { canReviewWeek } from './opsWeekly.js';
+import { conversationOf, writableConversation } from './opsConversation.js';
 import { advisorSettings } from './opsTeam.js';
 import { shanghaiClock } from './opsTopics.js';
 import {
-  REJECT_REASON_MAX, appendAdvisorMessage, createAdvisorTask, decideAdvisorMemorial, findAdvisorMessage, listAdvisorMessages, listAdvisorTasks, markAdvisorRead, memorialView,
+  ADVISOR_TASK_STATUSES, REJECT_REASON_MAX, appendAdvisorMessage, createAdvisorTask, decideAdvisorMemorial, findAdvisorMessage, listAdvisorMessages, listAdvisorTasks, markAdvisorRead, memorialView,
   messageViews, setAdvisorFeedback,
 } from './advisorBoard.js';
 import {
@@ -33,7 +34,7 @@ type Actor = { id: string; tenantId: string };
 
 /** 发信号用到的最小一组（测试可以换成假的）。 */
 export interface AdvisorSignaler {
-  signalChat(grantId: string, item: AdvisorInboxItem): Promise<void>;
+  signalChat(grantId: string, item: AdvisorInboxItem, conversationId?: string | null): Promise<void>;
   signalDecision(workflowId: string, signal: AdvisorDecideSignal): Promise<void>;
   /** 起一件事的流程（事件叫醒用）。已经在跑不算错。 */
   startTask(taskId: string, workflowId: string, timeoutMs: number): Promise<void>;
@@ -57,9 +58,9 @@ const taskQueue = () => process.env.ADVISOR_TASK_QUEUE || ADVISOR_TASK_QUEUE_DEF
 /** 用一个现成的 Temporal Client 发信号（worker 侧、测试里用）。 */
 export function signalerFor(client: Client, queue = taskQueue()): AdvisorSignaler {
   return {
-    async signalChat(grantId, item) {
+    async signalChat(grantId, item, conversationId) {
       await client.workflow.signalWithStart(ADVISOR_WORKFLOWS.chat, {
-        workflowId: chatWorkflowId(grantId), taskQueue: queue, args: [{ grantId }], signal: ADVISOR_SIGNALS.inbox, signalArgs: [item],
+        workflowId: chatWorkflowId(grantId, conversationId), taskQueue: queue, args: [{ grantId }], signal: ADVISOR_SIGNALS.inbox, signalArgs: [item],
       });
     },
     async signalDecision(workflowId, signal) {
@@ -112,6 +113,7 @@ const sendSchema = z.object({
     name: z.string().trim().max(80).optional(),
     text: z.string().min(1, '文字附件是空的').max(ADVISOR_TEXT_ATTACHMENT_MAX, `一份文字附件最多 ${ADVISOR_TEXT_ATTACHMENT_MAX} 字`),
   }).strict()).max(ADVISOR_TEXT_ATTACHMENTS_MAX, `一条消息最多带 ${ADVISOR_TEXT_ATTACHMENTS_MAX} 份文字附件`).optional(),
+  conversation: z.string().trim().min(1).max(64).optional(),
 }).strict();
 
 /**
@@ -172,23 +174,28 @@ export async function sendAdvisorMessage(user: Actor, grantId: string, body: unk
   let msg = await findAdvisorMessage(row.id, dedupeKey);
   const replay = !!msg;
   if (!msg) {
+    // 指定的那段先确认还能写；'new' 等审核、条数都过了再建，不留空对话
+    if (parsed.data.conversation !== 'new') await writableConversation(user, row, parsed.data.conversation, { clientRequestId, text });
     await assertChatLeft(row);
     await checkRefs(user, refs);
     const billJunshi = await chatBilling(user.id);
     if (!(await moderate('input', [text, ...texts.map((t) => t.text)].join('\n'), { userId: user.id, tenantId: user.tenantId }))) {
       throw new OpsPlanError('这条消息没有通过内容审核，换个说法再发', 422, 'MODERATION_BLOCK');
     }
+    const { row: conv } = await writableConversation(user, row, parsed.data.conversation, { clientRequestId, text });
     const r = await appendAdvisorMessage({
-      grantId: row.id, dedupeKey, from: 'boss', kind: 'text', text,
+      grantId: row.id, dedupeKey, from: 'boss', kind: 'text', text, conversationId: conv.key === 'daily' ? null : conv.id,
       meta: { clientRequestId, to: to ?? null, billJunshi, ...(refs.length ? { refs } : {}), ...(texts.length ? { texts } : {}) },
     });
     msg = r.row;
     if (r.created) await countChat(row.id);
   }
+  // 重发的那条所在的对话已经删了：不再接着回
+  const conversationId = (await conversationOf(user, row, msg.conversationId)).id;
   if (!(await findAdvisorMessage(row.id, `reply:${msg.seq}`))) {
-    try { await (await signaler()).signalChat(row.id, { kind: 'boss', seq: msg.seq }); } catch (e) { throw unavailable(e, { seq: msg.seq }); }
+    try { await (await signaler()).signalChat(row.id, { kind: 'boss', seq: msg.seq }, msg.conversationId); } catch (e) { throw unavailable(e, { seq: msg.seq }); }
   }
-  return { message: (await messageViews([msg]))[0], replay };
+  return { message: (await messageViews([msg]))[0], replay, conversationId };
 }
 
 const decisionSchema = z.object({ approve: z.boolean(), reason: z.string().max(200).optional() }).strict();
@@ -224,20 +231,22 @@ const seqParam = (v: string | undefined, name: string): number | undefined => {
   return n;
 };
 
-export async function advisorMessagesView(user: Actor, grantId: string, q: { after?: string; before?: string; limit?: string; changedSince?: string }): Promise<AdvisorMessagesView> {
+export async function advisorMessagesView(user: Actor, grantId: string, q: { after?: string; before?: string; limit?: string; changedSince?: string; conversation?: string }): Promise<AdvisorMessagesView> {
   const row = await advisorGrant(user, grantId, { active: false });
   const after = seqParam(q.after, 'after');
   const before = seqParam(q.before, 'before');
   if (after != null && before != null) throw new OpsPlanError('after 和 before 只能带一个', 400, 'BAD_REQUEST');
-  return listAdvisorMessages(row.id, { after, before, limit: seqParam(q.limit, 'limit'), changedSince: seqParam(q.changedSince, 'changedSince') });
+  const conv = await conversationOf(user, row, q.conversation);
+  if (conv.sessionId) throw new OpsPlanError('这段对话在原来的参谋团对话里', 409, 'OPS_CONVERSATION_SOURCE');
+  return { title: conv.title, readOnly: conv.readOnly, ...await listAdvisorMessages(row.id, conv, { after, before, limit: seqParam(q.limit, 'limit'), changedSince: seqParam(q.changedSince, 'changedSince') }) };
 }
 
-const readSchema = z.object({ seq: z.number().int().min(0) }).strict();
+const readSchema = z.object({ seq: z.number().int().min(0), conversation: z.string().trim().min(1).max(64).optional() }).strict();
 export async function readAdvisorMessages(user: Actor, grantId: string, body: unknown): Promise<AdvisorReadResult> {
   const row = await advisorGrant(user, grantId, { active: false });
   const parsed = readSchema.safeParse(body ?? {});
   if (!parsed.success) throw new OpsPlanError('seq 要是非负整数', 400, 'BAD_REQUEST');
-  return { unread: await markAdvisorRead(row.id, parsed.data.seq) };
+  return { unread: await markAdvisorRead(row.id, await conversationOf(user, row, parsed.data.conversation), parsed.data.seq) };
 }
 
 const feedbackSchema = z.object({ value: z.enum(['up', 'down']).nullable() }).strict();
@@ -256,9 +265,12 @@ export async function advisorQuickAsksView(user: Actor, grantId: string): Promis
   return { quickAsks: quickAsks(stages, tasks, dateKey(now())) };
 }
 
-export async function advisorTasksView(user: Actor, grantId: string): Promise<AdvisorTasksView> {
+export async function advisorTasksView(user: Actor, grantId: string, q: { status?: string; q?: string; conversation?: string; cursor?: string; limit?: string } = {}): Promise<AdvisorTasksView> {
   const row = await advisorGrant(user, grantId, { active: false });
-  return { tasks: await listAdvisorTasks(row.id) };
+  const status = ADVISOR_TASK_STATUSES.find((s) => s === q.status);
+  if (q.status && !status) throw new OpsPlanError('status 不认识', 400, 'BAD_REQUEST');
+  const conv = q.conversation ? await conversationOf(user, row, q.conversation) : null;
+  return listAdvisorTasks(row.id, { status, q: q.q, conversationId: conv ? (conv.key === 'daily' ? null : conv.id) : undefined, cursor: q.cursor || undefined, limit: seqParam(q.limit, 'limit') });
 }
 
 /**

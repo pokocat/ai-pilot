@@ -3985,7 +3985,21 @@ export type BizProfileItemKey =
   | 'company_name' | 'industry' | 'business_forms' | 'location' | 'scale' | 'operating_years'
   | 'main_offer' | 'price_range' | 'selling_points' | 'customer_type' | 'acquisition_channels' | 'close_method' | 'sales_cycle'
   | 'presenter' | 'persona' | 'catchphrase' | 'on_camera_style' | 'reply_tone' | 'taboos'
-  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time' | 'publish_channels';
+  | 'current_stage' | 'top_problem' | 'goal' | 'budget' | 'weekly_time' | 'publish_channels'
+  // 2026-12-31 资料专区新增（都不是必填）
+  | 'business_hours' | 'best_margin' | 'call_name' | 'role_title' | 'experience' | 'expertise' | 'avoid_shots';
+
+/** 资料专区的两页；每页分几组，组里列哪些项、叫什么由服务端给（docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §10）。 */
+export type BizProfilePageKey = 'person' | 'company';
+export type BizProfileGroupKey = 'intro' | 'voice' | 'camera' | 'shop' | 'product' | 'goal';
+export interface BizProfileGroup {
+  key: BizProfileGroupKey;
+  page: BizProfilePageKey;
+  title: string;
+  hint: string;
+  /** 这一组的全部项，含还没填的；值按 key 到 sections 里取。 */
+  fields: { key: BizProfileItemKey; label: string; placeholder: string }[];
+}
 
 export type BizProfileItemStatus = 'confirmed' | 'pending';
 
@@ -4004,6 +4018,8 @@ export interface BizProfileSource {
   /** kind=document */
   documentId?: string | null;
   documentName?: string | null;
+  /** 来源文件已经删除（删的时候选了保留它填入的内容）。 */
+  documentDeleted?: boolean;
   /** 记下 / 填写 / 同步的时间；取不到为 null。 */
   at: string | null;
 }
@@ -4040,7 +4056,11 @@ export interface BizProfileMissingItem {
   placeholder: string;           // 「例如：麦香烘焙」
 }
 
-export type BizLibraryFileState = 'new' | 'organizing' | 'pending' | 'done' | 'failed';
+/** new = 已保存、还没整理；unused = 核对时选了「暂不使用」。 */
+export type BizLibraryFileState = 'new' | 'organizing' | 'pending' | 'done' | 'failed' | 'unused';
+/** 从哪里传上来的；老数据没有。 */
+export type BizLibraryFileOrigin = 'page' | 'chat' | 'mini' | 'paste' | 'asset';
+export type BizLibraryErrorCode = 'NO_TEXT' | 'PARSE_FAILED' | 'AI_UNAVAILABLE' | 'TRANSCRIBE_UNAVAILABLE' | 'ORIGINAL_MISSING' | 'QUOTA';
 
 export interface BizLibraryFile {
   id: string;                    // KnowledgeItem.id
@@ -4049,11 +4069,90 @@ export interface BizLibraryFile {
   category: string;              // bizCategories key；未整理为 'unknown'
   categoryLabel: string;
   state: BizLibraryFileState;
-  /** 画板「提取 N 条」。口径待定（§8 第 9 条），定之前恒为 null。 */
+  /** 从这份文件整理出几条资料（和现有资料相同的不算）；老上传流程的文件没有整理过，为 null。 */
   extractedCount: number | null;
   batchId: string | null;
-  error?: string | null;         // state=failed
+  error?: string | null;         // state=failed，或 state=new 时没整理的原因
   createdAt: string;
+  errorCode?: BizLibraryErrorCode | null;
+  origin?: BizLibraryFileOrigin | null;
+  size?: number | null;
+  /** 还没核对的条数。 */
+  pendingItems?: number;
+  /** 已经填进个人资料 / 企业资料的条数。 */
+  filled?: { person: number; company: number };
+  /** 认出了证件号或银行卡号：号码不会保存进资料，原文件要不要留由用户决定。 */
+  sensitive?: boolean;
+  /** 能不能下载原文件。 */
+  hasOriginal?: boolean;
+  /** 能不能点「整理 / 重试」。 */
+  canOrganize?: boolean;
+}
+
+/** 从文件里整理出来的一条。key 为 null 表示目录外的内容（如「新品」），由 label 说明。 */
+export interface BizFinding {
+  id: string;
+  key: BizProfileItemKey | null;
+  group: BizProfileGroupKey;
+  groupTitle: string;
+  label: string;
+  value: string;
+  /** 原文里的位置（按 UTF-16 下标），用来标出来源。 */
+  quote: string | null;
+  start: number | null;
+  end: number | null;
+  status: 'pending' | 'confirmed' | 'skipped';
+  /** 和现在已确认的内容不一样：选更新或保留。 */
+  current: { value: string; updatedAt: string | null; source: BizProfileSource } | null;
+}
+export interface BizLibraryFileView {
+  file: BizLibraryFile;
+  /** 识别出的文字（证件号、银行卡号已隐去）；过长只给前面一段。 */
+  text: string;
+  textTruncated: boolean;
+  items: BizFinding[];
+}
+export interface BizLibraryFilesView {
+  files: BizLibraryFile[];
+  /** 接着往后翻时带上；没有更多为 null。 */
+  next: string | null;
+}
+export interface BizLibraryUploadResult {
+  file: BizLibraryFile;
+  /** 已经有同名文件：由用户选替换还是都保留。 */
+  sameName: { id: string; createdAt: string } | null;
+}
+export interface BizLibraryTextRequest { text: string; title?: string; origin?: BizLibraryFileOrigin; }
+export interface BizLibraryConfirmRequest {
+  /** use = 填进资料（value 是改过的内容）；keep = 保留现在的，这条不要。没列出的留着待确认。 */
+  items: { id: string; action: 'use' | 'keep'; value?: string }[];
+}
+export interface BizFindingConfirmRequest { value?: string; }
+/** 目录外的资料（从文件整理出来、确认过的）。 */
+export interface BizProfileExtra {
+  id: string;
+  group: BizProfileGroupKey;
+  label: string;
+  value: string;
+  source: BizProfileSource;
+  updatedAt: string | null;
+}
+/** 要用户核对的一件。 */
+export interface BizPendingItem {
+  /** file = 整份文件等核对；finding = 已生效的文件里还没确认的一条；item = 资料项的新说法；memo = 记事。 */
+  kind: 'file' | 'finding' | 'item' | 'memo';
+  /** file：文件 id；finding：条目 id；item：资料项 key；memo：记事 id。 */
+  id: string;
+  page: BizProfilePageKey | 'files' | 'notes';
+  label: string | null;
+  value: string;
+  /** kind=item 确认、删除时带回。 */
+  ref: string | null;
+  current: { value: string; updatedAt: string | null } | null;
+  source: BizProfileSource;
+  /** kind=file：整理出几条，其中几条和现在的不一样。 */
+  count?: number;
+  conflicts?: number;
 }
 
 export interface BizLibraryView {
@@ -4062,6 +4161,8 @@ export interface BizLibraryView {
   files: BizLibraryFile[];
   quota: { usedDocs: number; freeDocs: number; usedBytes: number; freeBytes: number };
   pendingCount: number;          // = steps.pending
+  /** 现在能收哪些扩展名、单个多大；录音要接了转写服务才收。 */
+  accept: { exts: string[]; maxBytes: number; audio: boolean };
 }
 
 export interface BizMemoEntry {
@@ -4080,6 +4181,8 @@ export interface BizMemoGroup {
 export interface BizMemoView {
   total: number;
   groups: BizMemoGroup[];        // 固定 6 组、固定顺序
+  /** 同一批记事按资料专区的四组给：关于你、关于门店（企业）、打算、沟通习惯。 */
+  topics: { key: 'you' | 'company' | 'plans' | 'habits'; title: string; hint: string; entries: BizMemoEntry[] }[];
   updatedAt: string | null;
   pendingCount: number;
 }
@@ -4094,6 +4197,16 @@ export interface BusinessProfileView {
   pendingTotal: number;
   /** 能否生成诊断（经营形态和行业都有已确认值）。 */
   canDiagnose: boolean;
+  /** 资料专区：个人资料、企业资料两页的分组和字段。 */
+  layout: BizProfileGroup[];
+  /** 目录外的资料。 */
+  extras: BizProfileExtra[];
+  /** 全部待核对的，新的在前；条数 = pendingTotal。 */
+  pendings: BizPendingItem[];
+  /** 「诸葛对你的了解」：只用已确认的内容拼成，没有内容时 text 为 null。 */
+  summary: { text: string | null; count: number; updatedAt: string | null; basis: { key: BizProfileItemKey; label: string }[] };
+  /** 补充后制作时会用到的项（不含必填项，必填项在 missing）。 */
+  gaps: { key: BizProfileItemKey; label: string; reason: string }[];
 }
 
 /* —— 写 —— */
@@ -4649,12 +4762,18 @@ export interface OpsChatAction {
   label: string;
   params: Record<string, unknown>;
   /** running = 正在做（服务端在执行）。 */
-  state: 'pending' | 'running' | 'done' | 'rejected' | 'failed';
+  /** expired = 说的那件事已经变了（内容开始制作、调整已采纳、方案到期）或放了 7 天，不能再确认；读的时候算，不改原记录。 */
+  state: 'pending' | 'running' | 'done' | 'rejected' | 'failed' | 'expired';
   /** auto = 按权限直接做；confirm = 等你点。 */
   mode: 'auto' | 'confirm';
   result: string | null;
   /** 你点确认或「暂不处理」的时间；直接做的动作、还没处理的没有。没做成（failed）的可以再确认一次重试。 */
   decidedAt?: string | null;
+  /**
+   * type='record_profile' 做完后：填进了哪一项。filled = 已填入，可以撤销（DELETE /business-profile/items/:key?ref=）；
+   * pending = 和现在的内容不一样，等你确认；undone = 已撤销或删除；读的时候按资料现在的样子算。
+   */
+  profile?: { key: BizProfileItemKey; label: string; value: string; page: BizProfilePageKey; ref: string; state: 'filled' | 'pending' | 'undone' };
 }
 export interface OpsReplyMeta {
   advisor: OpsAdvisorKey;
@@ -4686,6 +4805,11 @@ export interface OpsChatMessage {
 }
 export interface OpsChatView {
   sessionId: string;
+  /** 这是哪一段对话；GET …/chat 不带 conversation 时是「日常安排」。 */
+  conversationId: string;
+  title: string;
+  /** 只能查看：方案到期或撤销、开通前的对话。 */
+  readOnly: boolean;
   header: { planName: string; stageLine: string | null; diagnosed: boolean; sellJunshiPlan: boolean };
   advisors: (OpsAdvisorCard & { pending: number })[];
   specialists: OpsSpecialistCard[];
@@ -4703,6 +4827,64 @@ export interface OpsChatSend {
   refs?: MessageRef[];
   /** 只能是 core 五位；不带 = 发给全部，由诸葛分配。 */
   to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy';
+  /** 发到哪一段：对话 id；'new' = 新开一段（同一 clientRequestId 重发还是那一段）；不带 = 「日常安排」。 */
+  conversation?: string;
+}
+/**
+ * 军师对话（多段）。一份开通固定有一段「日常安排」（系统排的事、没指定对话的消息都在这里，不能改名和删除），其余由老板新建。
+ * 新对话在发出第一条消息时才建，标题取第一句。一段对话只带自己的前文，换话题互不影响；企业资料和计划各段共用。
+ */
+export type OpsConversationKind = 'daily' | 'chat' | 'before';
+export interface OpsConversation {
+  id: string;
+  /** 开通前（或到期后续费前）的诸葛对话为 null。 */
+  grantId: string | null;
+  kind: OpsConversationKind;
+  /** 消息从哪读、往哪发：chat = …/chat；advisor = …/advisor/messages；lobby = /ops-plan/lobby/chat。 */
+  source: 'chat' | 'advisor' | 'lobby';
+  title: string;
+  /** 最后一条消息；还没有消息时为 null（只会是「日常安排」）。 */
+  last: { text: string; at: string; advisor: OpsCoreAdvisorKey | null } | null;
+  /** 列表按它排，也是没有消息时显示的时间。 */
+  at: string;
+  pinned: boolean;
+  readOnly: boolean;
+  /** 正在回复。 */
+  replying: boolean;
+  unread: number;
+  /** 等老板确认的几件（智囊团的；制作团的由制作团服务给）。 */
+  pending: number;
+  /** 智囊团在这段对话里还没做完的几件；不为 0 时不能删除。 */
+  openTasks: number;
+  /** 列表分组：置顶 / 今天 / 近 7 天 / 更早 / 开通方案前 / 以前的方案（看 plan）。 */
+  group: 'pinned' | 'today' | 'week' | 'earlier' | 'before' | 'past';
+  /** group = past 时有。 */
+  plan: { name: string; startDate: string; endDate: string } | null;
+  /** 搜索时有：命中标题还是内容，内容命中给前后一小段和那条消息的时间。 */
+  match?: { in: 'title' | 'text'; text: string; at: string };
+}
+/** GET /api/ops-plan/conversations?q=&cursor=&limit=（limit 默认 30，最多 100）。搜索时标题命中的在前。 */
+export interface OpsConversationsView {
+  items: OpsConversation[];
+  total: number;
+  /** 还有下一页时给，原样带回。 */
+  next: string | null;
+}
+/** PATCH /api/ops-plan/conversations/:id（小程序发不了 PATCH，用 PUT，含义相同）。标题 1 到 30 个字。「日常安排」不能改（409 OPS_CONVERSATION_FIXED）。 */
+export interface OpsConversationPatch { title?: string; pinned?: boolean; }
+/**
+ * DELETE /api/ops-plan/conversations/:id：内容不能恢复，安排过的任务和作品保留。
+ * 还有没做完的事或正在回复：409 OPS_CONVERSATION_BUSY（带 openTasks）。
+ */
+export interface OpsConversationDeleted { ok: true; }
+/**
+ * GET /api/ops-plan/grants/:id/pending：智囊团这边等老板确认的（「计划」的数字和今天页的「待你确认」）。
+ * 数量由服务端算，各端只把它和制作团、声量AI 给的数相加。
+ */
+export interface OpsPendingView {
+  count: number;
+  memorials: (AdvisorMemorialView & { conversationId: string | null })[];
+  actions: { conversationId: string; message: OpsChatMessage }[];
 }
 export interface OpsChatDecision { decision: 'accept' | 'reject'; result?: string; }
 /** 开通前的诸葛对话（网页左栏，画板 1.1–2.3）：GET/POST /api/ops-plan/lobby/chat。第五段契约 §11。 */
@@ -4726,7 +4908,7 @@ export interface OpsLobbySend {
 export interface OpsLobbyView {
   /** 还没问过 = null。 */
   sessionId: string | null;
-  /** 已有生效中的方案：前端改用参谋团对话（这份历史已并进去）。 */
+  /** 已有生效中的方案：前端改用参谋团对话（这份历史在对话列表的「开通方案前」）。 */
   grantId: string | null;
   generating: { generationId: string } | null;
   /** 旧的在前；回答的 advisor 恒为 'jun'，没有 relay / quote / action。 */
@@ -4937,6 +5119,10 @@ export interface AdvisorUnread {
  * 不带 changedSince 时 updated 为空。有用 / 没用不算变更（老板自己标的，页面本地已知）。
  */
 export interface AdvisorMessagesView {
+  /** 这是哪一段对话；不带 conversation 时是「日常安排」。lastSeq、unread、activity 都只算这一段；rev 仍按整份开通算。 */
+  conversationId: string;
+  title: string;
+  readOnly: boolean;
   messages: AdvisorMessage[];
   lastSeq: number;
   hasMore: boolean;
@@ -4954,10 +5140,13 @@ export interface AdvisorMessagesView {
  * 页面把这条显示成「已收到，参谋团恢复后接着回」，不要当成没发出去；恢复后 worker 自己补发，不用老板再点（同一 clientRequestId 重发也安全）。
  */
 export interface AdvisorSendUnavailable { code: 'ADVISOR_RUNTIME_UNAVAILABLE'; error: string; saved?: true; seq?: number; }
-export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: AdvisorCoreKey; refs?: MessageRef[]; texts?: AdvisorTextAttachment[]; }
-export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; }
+export interface AdvisorSendRequest { text: string; clientRequestId: string; to?: AdvisorCoreKey; refs?: MessageRef[]; texts?: AdvisorTextAttachment[];
+  /** 同 OpsChatSend.conversation。 */
+  conversation?: string;
+}
+export interface AdvisorSendResult { message: AdvisorMessage; replay: boolean; conversationId: string; }
 /** POST …/advisor/read：读到第几条。比库里的小就不动。 */
-export interface AdvisorReadRequest { seq: number; }
+export interface AdvisorReadRequest { seq: number; conversation?: string; }
 export interface AdvisorReadResult { unread: AdvisorUnread; }
 /** PUT …/advisor/messages/:seq/feedback：标有用 / 没用，value = null 取消。只能标参谋的消息。 */
 export interface AdvisorFeedbackRequest { value: AdvisorFeedbackValue | null; }
@@ -4985,5 +5174,8 @@ export interface AdvisorTaskView {
   startedAt: string | null;
   finishedAt: string | null;
   memorials: AdvisorMemorialView[];
+  /** 从哪段对话安排的；null = 「日常安排」。title 为 null 表示那段对话已删除。 */
+  conversation: { id: string; title: string | null } | null;
 }
-export interface AdvisorTasksView { tasks: AdvisorTaskView[]; }
+/** GET …/advisor/tasks?status=&q=&conversation=&cursor=&limit=：不带参数时是最近 50 件。counts 按全部任务算，不受筛选影响。 */
+export interface AdvisorTasksView { tasks: AdvisorTaskView[]; next: string | null; counts: Record<AdvisorTaskStatus, number>; }

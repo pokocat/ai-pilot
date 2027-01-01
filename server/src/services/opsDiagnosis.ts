@@ -156,7 +156,8 @@ export async function gatherEvidence(user: Actor, snap: ProfileSnapshot): Promis
   }
   const [fileRows, sessionRows] = await Promise.all([
     prisma.knowledgeItem.findMany({
-      where: { tenantId: user.tenantId, userId: user.id, sourceType: 'upload', status: { not: 'failed' } },
+      // 资料专区的文件要核对过才能当依据；老上传流程的照旧。
+      where: { tenantId: user.tenantId, userId: user.id, sourceType: 'upload', status: { not: 'failed' }, OR: [{ stage: 'confirmed' }, { extractState: null }] },
       orderBy: { createdAt: 'desc' }, take: FILE_LIMIT,
       select: { id: true, fileName: true, title: true, bizCategory: true, text: true },
     }),

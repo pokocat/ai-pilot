@@ -23,7 +23,7 @@ export async function resendUnanswered(client: Client, taskQueue: string, o: Res
   const t = Date.now();
   const boss = await prisma.advisorMessage.findMany({
     where: { grantId: { in: grants }, from: 'boss', kind: 'text', createdAt: { gte: new Date(t - maxAge), lte: new Date(t - minAge) } },
-    select: { grantId: true, seq: true }, orderBy: [{ grantId: 'asc' }, { seq: 'asc' }], take: 500,
+    select: { grantId: true, seq: true, conversationId: true }, orderBy: [{ grantId: 'asc' }, { seq: 'asc' }], take: 500,
   });
   if (!boss.length) return [];
   const replied = new Set((await prisma.advisorMessage.findMany({
@@ -36,7 +36,7 @@ export async function resendUnanswered(client: Client, taskQueue: string, o: Res
     if (replied.has(`${b.grantId}:reply:${b.seq}`) || t - (lastSent.get(key) ?? 0) < throttle) continue;
     const item: AdvisorInboxItem = { kind: 'boss', seq: b.seq };
     await client.workflow.signalWithStart(ADVISOR_WORKFLOWS.chat, {
-      workflowId: chatWorkflowId(b.grantId), taskQueue, args: [{ grantId: b.grantId }], signal: ADVISOR_SIGNALS.inbox, signalArgs: [item],
+      workflowId: chatWorkflowId(b.grantId, b.conversationId), taskQueue, args: [{ grantId: b.grantId }], signal: ADVISOR_SIGNALS.inbox, signalArgs: [item],
     });
     lastSent.set(key, t);
     sent.push(key);

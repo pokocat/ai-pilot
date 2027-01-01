@@ -976,6 +976,59 @@ describe('参谋运行时', () => {
     assert.match(second, /已经递过/);
   });
 
+  test('老板问店里的事：诸葛在对话里能看资料、查确认过的文件原文，没核对的查不到，也不派任务', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    const doc = { tenantId: g.tenantId!, userId: g.userId!, kind: 'document', sourceType: 'upload', fileType: 'txt', status: 'ready', extractState: 'done' };
+    await prisma.knowledgeItem.create({ data: { ...doc, title: '常见问题.txt', fileName: '常见问题.txt', stage: 'confirmed', text: '吐司切片冷冻可放两周，吃前烤三分钟。' } });
+    await prisma.knowledgeItem.create({ data: { ...doc, title: '旧说明.txt', fileName: '旧说明.txt', stage: 'optimized', text: '吐司冷冻可放半年。' } });
+    let profile = '';
+    let files = '';
+    brain = (req, who) => {
+      if (who !== 'jun') return say('无');
+      if (!called(req, 'read_profile')) return call('read_profile', {}, 'c-profile');
+      if (!called(req, 'search_files')) return call('search_files', { query: '冷冻多久' }, 'c-files');
+      profile = resultOf(req, 'read_profile');
+      files = resultOf(req, 'search_files');
+      return say('切片冷冻可以放两周，吃前烤三分钟。');
+    };
+    await send(token, grantId, '吐司冷冻能放多久？', 'crid-files-1');
+    await until(async () => files, 'search_files 的结果');
+    assert.match(profile, /missing/);
+    assert.match(files, /可放两周/);
+    assert.doesNotMatch(files, /半年/, '没核对的文件不给参谋看');
+    assert.equal(await prisma.advisorTask.count({ where: { grantId } }), 0);
+  });
+
+  test('老板让记一下：资料项直接填、和现在的不一样等确认、其余进「诸葛记下的」；号码不记；下次读得到', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    const g = await prisma.opsPlanGrant.findUniqueOrThrow({ where: { id: grantId } });
+    const user = { id: g.userId!, tenantId: g.tenantId! };
+    const asks: [string, Record<string, unknown>][] = [
+      ['c-new', { text: '每天 7 点到 21 点', name: '营业时间' }], ['c-diff', { text: '每天 8 点到 20 点', name: '营业时间' }],
+      ['c-note', { text: '门口有 6 个免费车位' }], ['c-card', { text: '收款卡号 6222020200112233446' }],
+    ];
+    let profile = '';
+    brain = (req, who) => {
+      if (who !== 'jun') return say('无');
+      const next = asks.find(([id]) => !items(req).some((i) => i.type === 'function_call' && i.callId === id));
+      if (next) return call('remember', next[1], next[0]);
+      if (!called(req, 'read_profile')) return call('read_profile', {}, 'c-profile');
+      profile = all(req);
+      return say('记下了。');
+    };
+    await send(token, grantId, '门口有 6 个免费车位，记一下', 'crid-remember-1');
+    await until(async () => profile, 'read_profile 的结果');
+    const hours = await prisma.userFact.findMany({ where: { userId: user.id, valueText: { contains: '点到' } }, orderBy: { createdAt: 'asc' } });
+    assert.deepEqual(hours.map((f) => [f.valueText, f.status]), [['每天 7 点到 21 点', 'confirmed'], ['每天 8 点到 20 点', 'pending']]);
+    const notes = await prisma.memory.findMany({ where: { userId: user.id } });
+    assert.deepEqual(notes.map((n) => [n.text, !!n.confirmedAt]), [['门口有 6 个免费车位', true]]);
+    assert.match(profile, /门口有 6 个免费车位/);
+    assert.equal(await prisma.advisorTask.count({ where: { grantId } }), 0);
+  });
+
   test('诸葛回「我要做什么」：read_todo 读得到老板的待办（说明生意、人设没定 / 待确认、企业素材提醒、等你批的）', async () => {
     const { token, grantId } = await openGrant();
     await allow([grantId]);
@@ -1221,7 +1274,7 @@ describe('参谋运行时', () => {
     assert.equal(t.inputTokens, 900);
     assert.equal(ms.filter((x) => x.kind === 'card').length, 1);
     // 帮忙看的只给读工具：只回文字，不出卡（真实模型里鸣璋帮忙看时自己出过一张口吻检查卡）。
-    assert.ok(helperTools.size > 0 && [...helperTools].every((n) => n.startsWith('read_')), [...helperTools].join(','));
+    assert.ok(helperTools.size > 0 && [...helperTools].every((n) => n.startsWith('read_') || n === 'search_files'), [...helperTools].join(','));
   });
 
   test('同时干活的事有上限：上限 1 时排队，一件做完下一件才开工', async () => {
@@ -1241,6 +1294,75 @@ describe('参谋运行时', () => {
     assert.ok(sawQueued, '有一件在干时其余在排队');
     const spans = tasks.map((x) => [x.startedAt!.getTime(), x.finishedAt!.getTime()]).sort((a, b) => a[0] - b[0]);
     for (let i = 1; i < spans.length; i++) assert.ok(spans[i][0] >= spans[i - 1][1], '前一件做完后一件才开工');
+  });
+
+  test('多段对话：各回各的，前文、未读、正在干什么都分开；安排的事记着来源，结果回到那段；有事没做完不能删，删了任务还在', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([grantId]);
+    await perm(grantId, { produce_scripts: 'auto' });
+    const orderId = await openOrder(grantId);
+    const seen: Record<string, string> = {};
+    const base = junDispatch(orderId);
+    brain = (req, who) => {
+      const asked = ['海报配色', '冷萃那条'].filter((k) => all(req).includes(k));
+      if (who === 'jun') seen[asked.join('+')] = all(req);
+      return asked.includes('冷萃那条') || who === 'bian' ? base(req, who) : say('用暖黄。');
+    };
+    const list = async (q = '') => (await api('GET', `/api/ops-plan/conversations${q}`, { token })).body;
+    const page = async (id: string, q = '') => (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/messages?conversation=${id}${q}`, { token })).body;
+    const del = (id: string) => api('DELETE', `/api/ops-plan/conversations/${id}`, { token });
+
+    const first = await send(token, grantId, '海报配色用什么', 'crid-multi-1', undefined, { conversation: 'new' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const a = first.body.conversationId;
+    assert.equal((await send(token, grantId, '海报配色用什么', 'crid-multi-1', undefined, { conversation: 'new' })).body.conversationId, a, '重发还是同一段');
+    await until(async () => (await messages(grantId)).find((m) => m.dedupeKey === 'reply:1'), '第一段的回复');
+    slowWriteMs = 1500;
+    const b = (await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-multi-2', undefined, { conversation: 'new' })).body.conversationId;
+    await until(async () => (await page(b)).activity.some((x: { taskId: string | null }) => x.taskId), '第二段里在干活');
+    assert.deepEqual((await page(a)).activity, []);
+    const busy = await del(b);
+    assert.deepEqual([busy.status, busy.body.code, busy.body.openTasks], [409, 'OPS_CONVERSATION_BUSY', 1]);
+    await doneTask(grantId);
+    await until(async () => (await messages(grantId)).find((m) => m.kind === 'card'), '结果');
+    assert.ok(!Object.keys(seen).some((k) => k.includes('+')), '一段对话看不到另一段说过的');
+
+    const inA = await page(a), inB = await page(b);
+    assert.deepEqual(inA.messages.map((m: { from: string }) => m.from), ['boss', 'jun']);
+    assert.ok(inB.messages.some((m: { kind: string }) => m.kind === 'card') && inB.messages.some((m: { kind: string }) => m.kind === 'dispatch'));
+    assert.deepEqual((await stream(token, grantId)).messages, [], '日常安排里没有它们');
+    assert.equal(inA.unread.count, 1);
+    const read = await api('POST', `/api/ops-plan/grants/${grantId}/advisor/read`, { token, body: { seq: inA.lastSeq, conversation: a } });
+    assert.equal(read.body.unread.count, 0);
+    assert.ok((await page(b)).unread.count > 0, '只标了那一段');
+
+    const l = await list();
+    assert.deepEqual(l.items.map((c: { id: string; source: string; title: string }) => [c.title, c.source]), [['日常安排', 'advisor'], ['帮我把冷萃那条写一条脚本', 'advisor'], ['海报配色用什么', 'advisor']]);
+    assert.deepEqual((await list(`?q=${encodeURIComponent('暖黄')}`)).items.map((c: { id: string }) => c.id), [a]);
+    const tasks = async (q = '') => (await api('GET', `/api/ops-plan/grants/${grantId}/advisor/tasks${q}`, { token })).body;
+    assert.deepEqual((await tasks()).tasks.map((t: { conversation: unknown }) => t.conversation), [{ id: b, title: '帮我把冷萃那条写一条脚本' }]);
+    assert.equal((await tasks(`?conversation=${a}`)).tasks.length, 0);
+    assert.deepEqual([(await tasks('?status=failed')).tasks.length, (await tasks('?status=failed')).counts.done], [0, 1]);
+    assert.equal((await tasks('?status=what')).status ?? 400, 400);
+
+    await until(async () => (await del(b)).status === 200, '做完就能删', 10_000);
+    assert.equal((await page(b)).code, 'OPS_CONVERSATION_NOT_FOUND');
+    assert.deepEqual((await tasks()).tasks.map((t: { conversation: unknown }) => t.conversation), [{ id: b, title: null }], '任务保留');
+    assert.ok((await messages(grantId)).filter((m) => m.conversationId === b).every((m) => m.text === '' && m.metaJson === null), '内容清掉');
+    assert.equal((await send(token, grantId, '帮我把冷萃那条写一条脚本', 'crid-multi-2', undefined, { conversation: 'new' })).status, 404);
+  });
+
+  test('以前在老对话里聊过的开通换到参谋运行时：日常安排用新的消息流，老的那段留着查看', async () => {
+    const { token, grantId } = await openGrant();
+    await allow([]);
+    const old = (await api('GET', `/api/ops-plan/grants/${grantId}/chat`, { token })).body;
+    await prisma.message.create({ data: { sessionId: old.sessionId, role: 'user', contentJson: { text: '老对话里说的' } } });
+    await allow([grantId]);
+    const l = (await api('GET', '/api/ops-plan/conversations', { token })).body.items;
+    assert.deepEqual(l.map((c: { title: string; source: string; readOnly: boolean }) => [c.title, c.source, c.readOnly]), [['日常安排', 'advisor', false], ['之前的对话', 'chat', true]]);
+    assert.equal((await api('GET', `/api/ops-plan/grants/${grantId}/chat?conversation=${l[1].id}`, { token })).body.messages[0].text, '老对话里说的');
+    assert.equal((await stream(token, grantId)).conversationId, l[0].id);
+    assert.equal((await send(token, grantId, '接着说', 'crid-old-1', undefined, { conversation: l[1].id })).body.code, 'OPS_CONVERSATION_READONLY');
   });
 
   test('名单外的开通走老路：新接口 409，老的参谋团对话照常', async () => {

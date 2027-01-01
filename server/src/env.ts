@@ -81,6 +81,11 @@ export const env = {
   openaiBaseUrl: process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1',
   openaiModel: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
   openaiTimeoutMs: envNum('OPENAI_TIMEOUT_MS', 20000),
+  // 录音转文字（资料专区的录音文件）：OpenAI 兼容的 /audio/transcriptions。三项不齐就不收录音。
+  transcribeBaseUrl: process.env.AI_TRANSCRIBE_BASE_URL ?? '',
+  transcribeApiKey: process.env.AI_TRANSCRIBE_API_KEY ?? '',
+  transcribeModel: process.env.AI_TRANSCRIBE_MODEL ?? '',
+  transcribeTimeoutMs: envNum('AI_TRANSCRIBE_TIMEOUT_MS', 240000),
   // 真实 provider 调用失败时是否静默兜底 mock。生产必须为 false：宁可报错，也不返回答非所问的模板。
   // §8.0 生产禁止静默降级：默认 false；联调/演示时显式设 AI_FALLBACK_MOCK=true。
   aiFallbackMock: (process.env.AI_FALLBACK_MOCK ?? 'false') === 'true',

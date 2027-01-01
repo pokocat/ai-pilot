@@ -9,7 +9,7 @@ import { keywordScore } from './retrieval.js';
 import { extractInsights } from '../llm/gateway.js';
 import { pgvectorEnabled, vectorSearchMemories, upsertMemoryVector } from './vectorStore.js';
 import type { MemoryConfig } from '../data/agents.js';
-import type { AdminUserMemory, AdminAgentMemoryItem } from '../../../shared/contracts';
+import type { AdminUserMemory, AdminAgentMemoryItem, MemoryCategoryKey } from '../../../shared/contracts';
 
 // —— E2：更聪明的记忆召回 —— 混合(向量+关键词) + 时间衰减(halfLife 30d) + MMR 多样性重排。
 // 取舍：本地确定性嵌入下向量信号弱，故关键词与向量持平(MEM_ALPHA=0.5)；衰减把「旧记忆」平滑降权（取代硬 TTL 悬崖之外的突然消失感）；
@@ -197,6 +197,23 @@ export async function learnFromConversation(opts: {
     if (pgvectorEnabled()) await upsertMemoryVector(m.id, embedding).catch(() => {});
   }
   return true;
+}
+
+/** 用户在对话里明说要记的一句话：直接算已确认、不过期。说过差不多的就换成这次的说法（他刚说的为准），不堆两行。 */
+export async function rememberStated(opts: { tenantId: string; userId: string; agentKey: string; category: MemoryCategoryKey; text: string }): Promise<string> {
+  const { tenantId, userId, agentKey, category } = opts;
+  const text = opts.text.trim();
+  const embedding = await embed(text);
+  const at = new Date();
+  const dup = await findDuplicateMemory(userId, text, embedding);
+  if (dup) {
+    await prisma.memory.update({ where: { id: dup.id }, data: { text, embedding, reinforcedAt: at, confirmedAt: at, expiresAt: null } });
+    if (pgvectorEnabled()) await upsertMemoryVector(dup.id, embedding).catch(() => {});
+    return dup.id;
+  }
+  const m = await prisma.memory.create({ data: { tenantId, userId, agentKey, kind: 'fact', category, text, embedding, source: 'conversation', confirmedAt: at } });
+  if (pgvectorEnabled()) await upsertMemoryVector(m.id, embedding).catch(() => {});
+  return m.id;
 }
 
 /** 成果反馈回流（采纳/修改/忽略）→ feedback 记忆。 */

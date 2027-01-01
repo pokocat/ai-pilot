@@ -3,6 +3,9 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import type {
+  BizFindingConfirmRequest,
+  BizLibraryConfirmRequest,
+  BizLibraryTextRequest,
   BizMemoEditRequest,
   BizOnboardingConfirmKnownRequest,
   BizOnboardingParseTextRequest,
@@ -28,6 +31,22 @@ import {
   putChatValue,
   putUserValue,
 } from '../services/businessProfile.js';
+import {
+  confirmFinding,
+  confirmLibraryFile,
+  deleteLibraryFile,
+  dropFinding,
+  editExtra,
+  holdLibraryFile,
+  isLibraryOrigin,
+  keepTextOnly,
+  libraryFileView,
+  organizeLibraryFile,
+  pasteToLibrary,
+  replaceLibraryFile,
+  uploadToLibrary,
+} from '../services/bizLibrary.js';
+import { searchLibrary } from '../services/bizLibraryView.js';
 import {
   buildOnboardingView,
   confirmKnown,
@@ -136,6 +155,96 @@ export async function businessProfileRoutes(app: FastifyInstance) {
     try {
       await deleteMemo(user, req.params.id);
       await audit(user, 'user.bizprofile.memo.delete', { memoId: req.params.id });
+      return profileView(user);
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  // —— 资料专区：文件和从文件整理出来的内容（契约 §10） ——
+
+  app.get<{ Querystring: { q?: string; category?: string; state?: string; after?: string } }>('/business-profile/library/files', async (req) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    return searchLibrary(user, req.query);
+  });
+
+  app.post<{ Querystring: { origin?: string } }>('/business-profile/library/files', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    let data;
+    try { data = await req.file(); } catch { return reply.code(413).send({ error: '单个文件不能超过 20 MB', code: 'FILE_TOO_LARGE' }); }
+    if (!data) return reply.code(400).send({ error: '没有收到文件', code: 'EMPTY_FILE' });
+    let buf: Buffer;
+    try { buf = await data.toBuffer(); } catch { return reply.code(413).send({ error: '单个文件不能超过 20 MB', code: 'FILE_TOO_LARGE' }); }
+    const rawOriginal = (data.fields as Record<string, { value?: string } | undefined> | undefined)?.originalName?.value;
+    try {
+      const out = await uploadToLibrary(user, { buf, fileName: bestUploadName(rawOriginal, data.filename) || '待识别资料', mime: data.mimetype, origin: isLibraryOrigin(req.query.origin) ? req.query.origin : 'page' });
+      await audit(user, 'user.bizlibrary.upload', { fileId: out.file.id, origin: out.file.origin ?? '' });
+      return out;
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  app.post<{ Body: BizLibraryTextRequest }>('/business-profile/library/text', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try {
+      const out = await pasteToLibrary(user, req.body);
+      await audit(user, 'user.bizlibrary.upload', { fileId: out.file.id, origin: out.file.origin ?? '' });
+      return out;
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  app.get<{ Params: { id: string } }>('/business-profile/library/files/:id', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try { return await libraryFileView(user, req.params.id); } catch (e) { return sendError(reply, e); }
+  });
+
+  const fileAction = (path: string, action: string, run: (user: User, id: string, body: unknown) => Promise<unknown>) => {
+    app.post<{ Params: { id: string }; Body: unknown }>(`/business-profile/library/files/:id/${path}`, async (req, reply) => {
+      const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+      try {
+        const out = await run(user, req.params.id, req.body ?? {});
+        await audit(user, `user.bizlibrary.${action}`, { fileId: req.params.id });
+        return out;
+      } catch (e) { return sendError(reply, e); }
+    });
+  };
+  fileAction('confirm', 'confirm', (user, id, body) => confirmLibraryFile(user, id, body as BizLibraryConfirmRequest));
+  fileAction('hold', 'hold', holdLibraryFile);
+  fileAction('organize', 'organize', organizeLibraryFile);
+  fileAction('text-only', 'textOnly', keepTextOnly);
+  fileAction('replace', 'replace', (user, id, body) => replaceLibraryFile(user, id, String((body as { old?: unknown }).old ?? '')));
+
+  app.delete<{ Params: { id: string }; Querystring: { facts?: string } }>('/business-profile/library/files/:id', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try {
+      const facts = req.query.facts === 'remove' ? 'remove' : 'keep';
+      const out = await deleteLibraryFile(user, req.params.id, facts);
+      await audit(user, 'user.bizlibrary.delete', { fileId: req.params.id, facts, removed: out.removed });
+      return profileView(user);
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  app.post<{ Params: { id: string }; Body: BizFindingConfirmRequest }>('/business-profile/findings/:id/confirm', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try {
+      await confirmFinding(user, req.params.id, req.body?.value);
+      await audit(user, 'user.bizlibrary.finding.confirm', { findingId: req.params.id });
+      return profileView(user);
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  // 目录外的资料改内容；目录里的项改 /items/:key。
+  app.put<{ Params: { id: string }; Body: BizFindingConfirmRequest }>('/business-profile/findings/:id', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try {
+      await editExtra(user, req.params.id, req.body?.value);
+      await audit(user, 'user.bizlibrary.finding.edit', { findingId: req.params.id });
+      return profileView(user);
+    } catch (e) { return sendError(reply, e); }
+  });
+
+  app.delete<{ Params: { id: string } }>('/business-profile/findings/:id', async (req, reply) => {
+    const user = await resolveUser(req.headers['x-user-id'] as string | undefined);
+    try {
+      await dropFinding(user, req.params.id);
+      await audit(user, 'user.bizlibrary.finding.delete', { findingId: req.params.id });
       return profileView(user);
     } catch (e) { return sendError(reply, e); }
   });

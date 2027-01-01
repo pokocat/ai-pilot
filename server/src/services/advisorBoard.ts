@@ -6,13 +6,13 @@
 import { Prisma, type AdvisorMemorial, type AdvisorMessage as MessageRow, type AdvisorTask } from '@prisma/client';
 import type {
   AdvisorActivity, AdvisorBrief, AdvisorCard, AdvisorCoreKey, AdvisorFeedbackValue, AdvisorMemorialView, AdvisorMessage, AdvisorMessageKind,
-  AdvisorMessagesView, AdvisorSpeaker, AdvisorTaskStatus, AdvisorTaskView, AdvisorTextAttachmentView, AdvisorUnread, MessageRef,
+  AdvisorMessagesView, AdvisorSpeaker, AdvisorTaskStatus, AdvisorTasksView, AdvisorTaskView, AdvisorTextAttachmentView, AdvisorUnread, MessageRef,
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import { dateKey, now } from './clock.js';
 import { OpsPlanError } from './opsPlanGrant.js';
 import { chargeQuota } from './tokenQuota.js';
-import { taskWorkflowId } from '../data/advisorRuntime.js';
+import { chatWorkflowId, taskWorkflowId } from '../data/advisorRuntime.js';
 
 // —— 消息流 ——
 
@@ -23,6 +23,8 @@ export interface AppendInput {
   kind: AdvisorMessageKind;
   text: string;
   taskId?: string | null;
+  /** 属于哪段对话，空 = 日常安排。带 taskId 又没写时，跟着那件事走。 */
+  conversationId?: string | null;
   meta?: Record<string, unknown> | null;
 }
 
@@ -40,12 +42,21 @@ export async function appendAdvisorMessageTx(tx: Prisma.TransactionClient, input
   const hit = await tx.advisorMessage.findUnique({ where: { grantId_dedupeKey: { grantId: input.grantId, dedupeKey: input.dedupeKey } } });
   if (hit) return { row: hit, created: false };
   const last = await tx.advisorMessage.findFirst({ where: { grantId: input.grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
+  let conversationId = input.conversationId ?? null;
+  if (input.conversationId === undefined && input.taskId) conversationId = (await tx.advisorTask.findUnique({ where: { id: input.taskId }, select: { conversationId: true } }))?.conversationId ?? null;
+  if (conversationId) {
+    // 对话已经删了：那件事的结果放到「日常安排」，不让它丢；闲聊的回复不留内容。
+    const conv = await tx.opsConversation.findUnique({ where: { id: conversationId }, select: { deletedAt: true } });
+    if (!conv || conv.deletedAt) { if (input.taskId) conversationId = null; else input = { ...input, text: '', meta: null }; }
+  }
+  const at = now();
+  await tx.opsConversation.updateMany({ where: conversationId ? { id: conversationId } : { grantId: input.grantId, key: 'daily' }, data: { lastAt: at } });
   const row = await tx.advisorMessage.create({
     data: {
-      grantId: input.grantId, seq: (last?.seq ?? 0) + 1, dedupeKey: input.dedupeKey, from: input.from, kind: input.kind,
+      conversationId, grantId: input.grantId, seq: (last?.seq ?? 0) + 1, dedupeKey: input.dedupeKey, from: input.from, kind: input.kind,
       text: input.text, taskId: input.taskId ?? null,
       metaJson: (input.meta ?? Prisma.DbNull) as Prisma.InputJsonValue | typeof Prisma.DbNull,
-      createdAt: now(),
+      createdAt: at,
     },
   });
   return { row, created: true };
@@ -116,6 +127,10 @@ export async function messageViews(rows: MessageRow[]): Promise<AdvisorMessage[]
   });
 }
 
+/** 哪一段对话：id 是它的编号，key = daily 的那段消息里没有编号。 */
+export interface ConvRef { id: string; key: string; readSeq: number }
+const convId = (c: ConvRef) => (c.key === 'daily' ? null : c.id);
+
 export interface PageQuery { after?: number; before?: number; limit?: number; changedSince?: number }
 
 /**
@@ -123,39 +138,43 @@ export interface PageQuery { after?: number; before?: number; limit?: number; ch
  * hasMore = 这一页前面还有更旧的。同时带出谁在干什么（没过期的）和未读。
  * rev = 这份开通现在的变更号；带 changedSince 时 updated = 变更号大于它的旧消息（最多 200 条，这一页 messages 里已有的不重复给）。
  */
-export async function listAdvisorMessages(grantId: string, q: PageQuery): Promise<AdvisorMessagesView> {
+export async function listAdvisorMessages(grantId: string, conv: ConvRef, q: PageQuery): Promise<Omit<AdvisorMessagesView, 'readOnly' | 'title'>> {
+  const where = { grantId, conversationId: convId(conv) };
   const take = Math.min(200, Math.max(1, Number.isInteger(q.limit) ? q.limit! : 100));
   let rows: MessageRow[];
   if (q.after != null) {
-    rows = await prisma.advisorMessage.findMany({ where: { grantId, seq: { gt: Math.max(0, q.after) } }, orderBy: { seq: 'asc' }, take });
+    rows = await prisma.advisorMessage.findMany({ where: { ...where, seq: { gt: Math.max(0, q.after) } }, orderBy: { seq: 'asc' }, take });
   } else {
     rows = (await prisma.advisorMessage.findMany({
-      where: { grantId, ...(q.before != null ? { seq: { lt: q.before } } : {}) }, orderBy: { seq: 'desc' }, take,
+      where: { ...where, ...(q.before != null ? { seq: { lt: q.before } } : {}) }, orderBy: { seq: 'desc' }, take,
     })).reverse();
   }
   const first = rows[0]?.seq ?? (q.before ?? (q.after != null ? q.after + 1 : 1));
-  const older = first > 1 ? await prisma.advisorMessage.count({ where: { grantId, seq: { lt: first } } }) : 0;
-  const last = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
+  const older = first > 1 ? await prisma.advisorMessage.count({ where: { ...where, seq: { lt: first } } }) : 0;
+  const last = await prisma.advisorMessage.findFirst({ where, orderBy: { seq: 'desc' }, select: { seq: true } });
   // 先读变更号再读改过的：读完之后才提交的改动号一定更大，下次轮询能拿到。
   const top = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { rev: 'desc' }, select: { rev: true } });
   const inPage = new Set(rows.map((r) => r.seq));
   const changed = q.changedSince == null ? [] : (await prisma.advisorMessage.findMany({
-    where: { grantId, rev: { gt: q.changedSince, lte: top?.rev ?? 0 } }, orderBy: { seq: 'asc' }, take: 200,
+    where: { ...where, rev: { gt: q.changedSince, lte: top?.rev ?? 0 } }, orderBy: { seq: 'asc' }, take: 200,
   })).filter((r) => !inPage.has(r.seq));
   return {
+    conversationId: conv.id,
     messages: await messageViews(rows), lastSeq: last?.seq ?? 0, hasMore: older > 0,
     rev: top?.rev ?? 0, updated: await messageViews(changed),
-    activity: await listAdvisorPresence(grantId), unread: await advisorUnread(grantId),
+    activity: await listAdvisorPresence(grantId, convId(conv)), unread: await advisorUnread(grantId, conv),
   };
 }
 
 // —— 未读、有用 / 没用 ——
 
 /** 读到第几条之后，参谋和系统发的条数（老板自己发的不算）；latest 是最新一条参谋消息的前 40 字。 */
-export async function advisorUnread(grantId: string): Promise<AdvisorUnread> {
-  const readSeq = (await prisma.advisorReader.findUnique({ where: { grantId } }))?.readSeq ?? 0;
-  const count = await prisma.advisorMessage.count({ where: { grantId, seq: { gt: readSeq }, from: { not: 'boss' } } });
-  const latest = await prisma.advisorMessage.findFirst({ where: { grantId, from: { in: [...ADVISOR_SPEAKERS] } }, orderBy: { seq: 'desc' } });
+export async function advisorUnread(grantId: string, conv: ConvRef): Promise<AdvisorUnread> {
+  const where = { grantId, conversationId: convId(conv) };
+  const readSeq = convId(conv) ? (await prisma.opsConversation.findUnique({ where: { id: conv.id }, select: { readSeq: true } }))?.readSeq ?? 0
+    : (await prisma.advisorReader.findUnique({ where: { grantId } }))?.readSeq ?? 0;
+  const count = await prisma.advisorMessage.count({ where: { ...where, seq: { gt: readSeq }, from: { not: 'boss' } } });
+  const latest = await prisma.advisorMessage.findFirst({ where: { ...where, from: { in: [...ADVISOR_SPEAKERS] } }, orderBy: { seq: 'desc' } });
   return {
     readSeq, count,
     latest: latest ? { seq: latest.seq, advisor: latest.from as AdvisorCoreKey, text: [...latest.text.replace(/\s+/g, ' ').trim()].slice(0, 40).join(''), at: latest.createdAt.toISOString() } : null,
@@ -163,12 +182,16 @@ export async function advisorUnread(grantId: string): Promise<AdvisorUnread> {
 }
 
 /** 上报读到第几条：只增不减，超过现有最大序号的按最大序号记。 */
-export async function markAdvisorRead(grantId: string, seq: number): Promise<AdvisorUnread> {
-  const last = await prisma.advisorMessage.findFirst({ where: { grantId }, orderBy: { seq: 'desc' }, select: { seq: true } });
+export async function markAdvisorRead(grantId: string, conv: ConvRef, seq: number): Promise<AdvisorUnread> {
+  const last = await prisma.advisorMessage.findFirst({ where: { grantId, conversationId: convId(conv) }, orderBy: { seq: 'desc' }, select: { seq: true } });
   const to = Math.min(Math.max(0, Math.floor(seq)), last?.seq ?? 0);
+  if (convId(conv)) {
+    await prisma.opsConversation.updateMany({ where: { id: conv.id, readSeq: { lt: to } }, data: { readSeq: to } });
+    return advisorUnread(grantId, conv);
+  }
   await prisma.advisorReader.upsert({ where: { grantId }, create: { grantId, readSeq: to }, update: {} });
   await prisma.advisorReader.updateMany({ where: { grantId, readSeq: { lt: to } }, data: { readSeq: to } });
-  return advisorUnread(grantId);
+  return advisorUnread(grantId, conv);
 }
 
 /** 标有用 / 没用（value = null 取消）。只能标参谋的消息。 */
@@ -186,10 +209,10 @@ export async function setAdvisorFeedback(grantId: string, seq: number, value: Ad
   return value;
 }
 
-/** 给模型看的最近 n 条（旧的在前）。 */
-export async function recentAdvisorMessages(grantId: string, n: number, beforeSeq?: number): Promise<MessageRow[]> {
+/** 给模型看的最近 n 条（旧的在前），只看这一段对话的。 */
+export async function recentAdvisorMessages(grantId: string, conversationId: string | null, n: number, beforeSeq?: number): Promise<MessageRow[]> {
   const rows = await prisma.advisorMessage.findMany({
-    where: { grantId, ...(beforeSeq ? { seq: { lte: beforeSeq } } : {}) },
+    where: { grantId, conversationId, ...(beforeSeq ? { seq: { lte: beforeSeq } } : {}) },
     orderBy: { seq: 'desc' }, take: Math.max(1, n),
   });
   return rows.reverse();
@@ -216,9 +239,12 @@ export async function clearAdvisorPresence(workflowId: string): Promise<void> {
   await prisma.advisorPresence.deleteMany({ where: { workflowId } });
 }
 
-export async function listAdvisorPresence(grantId: string): Promise<AdvisorActivity[]> {
+/** 这段对话里谁在干什么：在回话的，和从这段安排的事。 */
+export async function listAdvisorPresence(grantId: string, conversationId: string | null): Promise<AdvisorActivity[]> {
   const rows = await prisma.advisorPresence.findMany({ where: { grantId, expiresAt: { gt: now() } }, orderBy: { since: 'asc' } });
-  return rows.map((r) => ({ advisor: r.advisor as AdvisorActivity['advisor'], text: r.text, since: r.since.toISOString(), taskId: r.taskId }));
+  const taskIds = rows.map((r) => r.taskId).filter((x): x is string => !!x);
+  const mine = new Set((taskIds.length ? await prisma.advisorTask.findMany({ where: { id: { in: taskIds }, conversationId }, select: { id: true } }) : []).map((t) => t.id));
+  return rows.filter((r) => (r.taskId ? mine.has(r.taskId) : r.workflowId === chatWorkflowId(grantId, conversationId))).map((r) => ({ advisor: r.advisor as AdvisorActivity['advisor'], text: r.text, since: r.since.toISOString(), taskId: r.taskId }));
 }
 
 // —— 任务板 ——
@@ -231,6 +257,8 @@ export interface CreateTaskInput {
   orderId?: string | null;
   /** 对话里开的事：老板那条消息的序号（开工时带上那条的附件）。 */
   sourceSeq?: number | null;
+  /** 从哪段对话安排的，空 = 日常安排。 */
+  conversationId?: string | null;
   title: string;
   brief: AdvisorBrief;
   /** 每份开通每天最多几件事；到了上限不建。 */
@@ -251,7 +279,7 @@ export async function createAdvisorTask(input: CreateTaskInput): Promise<CreateT
     const id = `at${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const task = await tx.advisorTask.create({
       data: {
-        id, grantId: input.grantId, dedupeKey: input.dedupeKey, source: input.source, advisor: input.advisor, orderId: input.orderId ?? null, sourceSeq: input.sourceSeq ?? null,
+        id, grantId: input.grantId, dedupeKey: input.dedupeKey, source: input.source, advisor: input.advisor, orderId: input.orderId ?? null, sourceSeq: input.sourceSeq ?? null, conversationId: input.conversationId ?? null,
         title: input.title.slice(0, 60), briefJson: input.brief as unknown as Prisma.InputJsonValue, workflowId: taskWorkflowId(id), createdAt: now(),
       },
     });
@@ -298,14 +326,35 @@ export async function countTaskRequest(taskId: string, cap: number): Promise<num
   return (await prisma.advisorTask.findUniqueOrThrow({ where: { id: taskId }, select: { requests: true } })).requests;
 }
 
-export async function listAdvisorTasks(grantId: string): Promise<AdvisorTaskView[]> {
-  const tasks = await prisma.advisorTask.findMany({ where: { grantId }, orderBy: { createdAt: 'desc' }, take: 50 });
+export const ADVISOR_TASK_STATUSES = ['queued', 'running', 'waiting', 'done', 'failed'] as const satisfies readonly AdvisorTaskStatus[];
+export interface TaskQuery { status?: AdvisorTaskStatus; q?: string; conversationId?: string | null; cursor?: string; limit?: number }
+
+export async function listAdvisorTasks(grantId: string, q: TaskQuery = {}): Promise<AdvisorTasksView> {
+  const take = Math.min(100, Math.max(1, Number.isInteger(q.limit) ? q.limit! : 50));
+  const words = (q.q ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const [found, grouped] = await Promise.all([
+    prisma.advisorTask.findMany({
+      where: { grantId, ...(q.status ? { status: q.status } : {}), ...(q.conversationId !== undefined ? { conversationId: q.conversationId } : {}),
+        ...(words ? { OR: [{ title: { contains: words, mode: 'insensitive' as const } }, { resultText: { contains: words, mode: 'insensitive' as const } }] } : {}) },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: take + 1, ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),
+    }),
+    prisma.advisorTask.groupBy({ by: ['status'], where: { grantId }, _count: true }),
+  ]);
+  const tasks = found.slice(0, take);
+  const counts = Object.fromEntries(ADVISOR_TASK_STATUSES.map((s) => [s, grouped.find((g) => g.status === s)?._count ?? 0])) as Record<AdvisorTaskStatus, number>;
+  return { tasks: await taskViews(tasks), next: found.length > take ? tasks.at(-1)!.id : null, counts };
+}
+
+async function taskViews(tasks: AdvisorTask[]): Promise<AdvisorTaskView[]> {
+  const convIds = [...new Set(tasks.map((t) => t.conversationId).filter((x): x is string => !!x))];
+  const convs = convIds.length ? await prisma.opsConversation.findMany({ where: { id: { in: convIds } }, select: { id: true, title: true, deletedAt: true } }) : [];
   const memorials = tasks.length ? await prisma.advisorMemorial.findMany({ where: { taskId: { in: tasks.map((t) => t.id) } }, orderBy: { createdAt: 'asc' } }) : [];
   return tasks.map((t) => ({
     id: t.id, source: t.source as AdvisorTaskView['source'], advisor: t.advisor as AdvisorCoreKey, orderId: t.orderId, sourceSeq: t.sourceSeq, title: t.title, brief: t.briefJson as unknown as AdvisorBrief,
     status: t.status as AdvisorTaskStatus, resultText: t.resultText, error: t.error, createdAt: t.createdAt.toISOString(),
     startedAt: t.startedAt?.toISOString() ?? null, finishedAt: t.finishedAt?.toISOString() ?? null,
     memorials: memorials.filter((m) => m.taskId === t.id).map(memorialView),
+    conversation: t.conversationId ? { id: t.conversationId, title: convs.find((c) => c.id === t.conversationId && !c.deletedAt)?.title ?? null } : null,
   }));
 }
 

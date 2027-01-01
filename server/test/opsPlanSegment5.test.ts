@@ -232,7 +232,8 @@ describe('参谋团对话', () => {
     assert.match(String(first.headers['cache-control']), /no-transform/);
     const ev = events(first.text);
     const adv = ev.find((e) => e.ev === 'advisor');
-    assert.deepEqual(adv?.data, { advisor: 'bian', to: null, handoff: { from: 'jun', to: 'bian', text: '诸葛把这条交给易谋（编导）' } });
+    const { conversationId, ...who } = adv!.data;
+    assert.deepEqual(who, { advisor: 'bian', to: null, handoff: { from: 'jun', to: 'bian', text: '诸葛把这条交给易谋（编导）' } });
     assert.ok(ev.some((e) => e.ev === 'done'));
 
     const job = await prisma.generationJob.findFirstOrThrow({ where: { userId: user.id, clientRequestId: 'ops-1' } });
@@ -247,6 +248,8 @@ describe('参谋团对话', () => {
     assert.equal(again.status, 200);
 
     const view = (await api('GET', `/api/ops-plan/grants/${g.grantId}/chat`, { token })).body;
+    assert.equal(view.conversationId, conversationId, '不带 conversation 就是日常安排');
+    assert.equal(view.title, '日常安排');
     assert.equal(view.header.sellJunshiPlan, false);
     assert.equal(view.header.diagnosed, false);
     assert.equal(view.advisors.length, 5);
@@ -303,7 +306,7 @@ describe('开通前的诸葛对话（§11）', () => {
     return { status: res.statusCode, text: res.body };
   }
 
-  test('没开通、没军师套餐也能问；只有诸葛；页面和方案进材料；不进会话列表；开通后并进参谋团对话', async () => {
+  test('没开通、没军师套餐也能问；只有诸葛；页面和方案进材料；不进会话列表；开通后单独一段、只能查看', async () => {
     const { token, uid } = await newUser({ junshiPlan: false });
     const user = await prisma.user.findUniqueOrThrow({ where: { id: token }, select: { id: true, tenantId: true } });
     const empty = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
@@ -339,14 +342,24 @@ describe('开通前的诸葛对话（§11）', () => {
     assert.equal((await api('GET', '/api/sessions', { token })).body.length, 0);
     assert.ok([403, 404].includes((await api('POST', '/api/generate', { token, body: { text: 'x', sessionId: view.sessionId, clientRequestId: 'lb-x' } })).status));
 
-    // 开通：这段历史并进参谋团对话；之后开通前的入口 409。
+    // 开通：这段历史归到「开通方案前」，日常安排从头开始；之后开通前的入口 409。
     const g = await openGrant(uid, shanghai(mondayOf(dateKey()), 0));
     const after = (await api('GET', '/api/ops-plan/lobby/chat', { token })).body;
     assert.equal(after.grantId, g.grantId);
     assert.equal(after.sessionId, null);
-    const chat = (await api('GET', `/api/ops-plan/grants/${g.grantId}/chat`, { token })).body;
+    assert.deepEqual((await api('GET', `/api/ops-plan/grants/${g.grantId}/chat`, { token })).body.messages, []);
+    const list = (await api('GET', '/api/ops-plan/conversations', { token })).body.items;
+    assert.deepEqual(list.map((c: any) => [c.kind, c.group, c.readOnly, c.grantId]), [['daily', 'today', false, g.grantId], ['before', 'before', true, g.grantId]]);
+    const chat = (await api('GET', `/api/ops-plan/grants/${g.grantId}/chat?conversation=${list[1].id}`, { token })).body;
     assert.equal(chat.sessionId, view.sessionId);
+    assert.equal(chat.readOnly, true);
     assert.deepEqual(chat.messages.map((m: any) => [m.mine, m.advisor]), [[true, null], [false, 'jun']]);
+    const closed = await send(token, g.grantId, { text: '接着问', clientRequestId: 'lb-3', conversation: list[1].id });
+    assert.equal(closed.status, 409);
+    assert.equal(JSON.parse(closed.text).code, 'OPS_CONVERSATION_READONLY');
+    // 原文不进新对话，但老板说过的话当背景带上。
+    const material = await opsSystemBlock(user, { grantId: g.grantId, to: null, advisor: 'jun', handoff: null });
+    assert.ok(material.includes('【开通方案前老板说过的】') && material.includes('- 为什么先不挂团购'));
     const blocked = await sendLobby(token, { text: '还有呢', clientRequestId: 'lb-2' });
     assert.equal(blocked.status, 409);
     assert.equal(JSON.parse(blocked.text).code, 'OPS_PLAN_ALREADY_ACTIVE');
@@ -625,7 +638,7 @@ describe('动作：按权限直接做 / 先问你', () => {
     assert.deepEqual((await s2s(S, body(5, v2))).body, { status: 'revoked', settingsRevision: 3 });
   });
 
-  test('权限改成直接做：服务端直接换；记企业资料恒为直接做、记成待确认', async () => {
+  test('权限改成直接做：服务端直接换；记企业资料恒为直接做，原来没填的直接填入能撤销，和现在不一样的等核对', async () => {
     const ctx = await setup();
     const gen = await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/topics`, { token: ctx.token, body: { week: 2 } });
     assert.equal(gen.status, 200, JSON.stringify(gen.body));
@@ -645,11 +658,28 @@ describe('动作：按权限直接做 / 先问你', () => {
     assert.equal(p.content.ops!.action!.mode, 'auto');
     await runOpsAutoAction(ctx.user, p.turn as never, p.m.id);
     const pd = (await prisma.message.findUniqueOrThrow({ where: { id: p.m.id } })).contentJson as unknown as ChatReply;
-    assert.equal(pd.ops!.action!.result, '已记下「口头禅」，等你确认');
-    const profile = (await api('GET', '/api/business-profile', { token: ctx.token })).body;
-    const item = profile.sections.flatMap((s: any) => s.items).find((i: any) => i.key === 'catchphrase');
-    assert.equal(item.value, '放心交给楠哥');
-    assert.equal(item.status, 'pending');
+    const itemOf = async () => (await api('GET', '/api/business-profile', { token: ctx.token })).body.sections.flatMap((s: any) => s.items).find((i: any) => i.key === 'catchphrase');
+    const fill = async (id: string) => (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat`, { token: ctx.token })).body.messages.find((m: any) => m.id === id).action.profile;
+    assert.deepEqual([pd.ops!.action!.profile!.state, pd.ops!.action!.profile!.page], ['filled', 'person']);
+    assert.deepEqual([(await itemOf()).value, (await itemOf()).status], ['放心交给楠哥', 'confirmed']);
+    // 再说一次同样的：没有新填什么，不给撤销，免得撤掉已有的。
+    const same = await reply(ctx, 'ip', '<ops>{"action":{"type":"record_profile","params":{"key":"catchphrase","value":"放心交给楠哥"}}}</ops>');
+    await runOpsAutoAction(ctx.user, same.turn as never, same.m.id);
+    assert.equal(await fill(same.m.id), undefined);
+    // 换个说法：原来的不动，等核对。
+    const diff = await reply(ctx, 'ip', '<ops>{"action":{"type":"record_profile","params":{"key":"catchphrase","value":"来了就是朋友"}}}</ops>');
+    await runOpsAutoAction(ctx.user, diff.turn as never, diff.m.id);
+    assert.equal((await fill(diff.m.id)).state, 'pending');
+    assert.equal((await itemOf()).replaces.value, '放心交给楠哥');
+    assert.equal((await api('DELETE', `/api/business-profile/items/catchphrase?ref=${encodeURIComponent((await itemOf()).ref)}`, { token: ctx.token })).status, 200);
+    // 撤销已填入的。
+    assert.equal((await api('DELETE', `/api/business-profile/items/catchphrase?ref=${encodeURIComponent((await fill(p.m.id)).ref)}`, { token: ctx.token })).status, 200);
+    assert.equal((await fill(p.m.id)).state, 'undone');
+    assert.equal(await itemOf(), undefined);
+    // 证件号不记。
+    const no = await reply(ctx, 'ip', '<ops>{"action":{"type":"record_profile","params":{"key":"persona","value":"身份证 11010519491231002X"}}}</ops>');
+    await runOpsAutoAction(ctx.user, no.turn as never, no.m.id);
+    assert.equal(await fill(no.m.id), undefined);
 
     // 记经营数据：只有诸葛、青衍能提。
     assert.equal((await reply(ctx, 'copy', '<ops>{"action":{"type":"record_biz","params":{"key":"revenue","value":80000}}}</ops>')).content.ops!.action, null);
@@ -772,6 +802,150 @@ describe('参谋团页', () => {
     const nobody = await newUser();
     const none = (await api('GET', '/api/ops-plan/current', { token: nobody.token })).body;
     assert.deepEqual(none, { grant: null, diagnosed: false, sellJunshiPlan: true });
+  });
+});
+
+describe('军师多段对话（2026-12-31）', () => {
+  type Ctx = Awaited<ReturnType<typeof setup>>;
+  const list = async (token: string, q = '') => (await api('GET', `/api/ops-plan/conversations${q}`, { token })).body;
+  const view = async (ctx: Ctx, id: string) => (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat?conversation=${id}`, { token: ctx.token })).body;
+  const open = async (ctx: Ctx, text: string, crid: string) => {
+    const r = await send(ctx.token, ctx.g.grantId, { text, clientRequestId: crid, conversation: 'new' });
+    assert.equal(r.status, 200, r.text);
+    return events(r.text).find((e) => e.ev === 'advisor')!.data.conversationId as string;
+  };
+  const say = async (id: string, content: object, createdAt = new Date()) => {
+    const c = await prisma.opsConversation.findUniqueOrThrow({ where: { id } });
+    return prisma.message.create({ data: { sessionId: c.sessionId!, role: 'assistant', contentJson: content, createdAt } });
+  };
+
+  test('新建：发出第一条才有，标题取第一句；各段只有自己的消息；重发还是同一段；没发成不留空对话', async () => {
+    const ctx = await setup();
+    await send(ctx.token, ctx.g.grantId, { text: '今天做什么', clientRequestId: 'c-0' });
+    const a = await open(ctx, '七夕活动怎么做？预算两千，想拉新客', 'c-1');
+    const again = await send(ctx.token, ctx.g.grantId, { text: '七夕活动怎么做？预算两千，想拉新客', clientRequestId: 'c-1', conversation: 'new' });
+    assert.equal(events(again.text).find((e) => e.ev === 'advisor')!.data.conversationId, a);
+    await send(ctx.token, ctx.g.grantId, { text: '那海报呢', clientRequestId: 'c-2', conversation: a });
+    const b = await open(ctx, '老客户流失怎么办', 'c-3');
+    assert.notEqual(a, b);
+
+    const l = await list(ctx.token);
+    assert.deepEqual(l.items.map((c: any) => [c.title, c.kind, c.pinned, c.source]), [['日常安排', 'daily', true, 'chat'], ['老客户流失怎么办', 'chat', false, 'chat'], ['七夕活动怎么做', 'chat', false, 'chat']]);
+    assert.equal(l.total, 3);
+    assert.deepEqual((await view(ctx, a)).messages.filter((m: any) => m.mine).map((m: any) => m.text), ['七夕活动怎么做？预算两千，想拉新客', '那海报呢']);
+    assert.deepEqual((await view(ctx, b)).messages.filter((m: any) => m.mine).map((m: any) => m.text), ['老客户流失怎么办']);
+    const page = await list(ctx.token, '?limit=2');
+    assert.equal(page.items.length, 2);
+    assert.deepEqual((await list(ctx.token, `?limit=2&cursor=${page.next}`)).items.map((c: any) => c.id), [a]);
+
+    // 每天的条数按整份开通算；第一条就被拦下的不留空对话。
+    await prisma.opsPlanGrant.update({ where: { id: ctx.g.grantId }, data: { chatDate: dateKey(), chatCount: 1000 } });
+    const no = await send(ctx.token, ctx.g.grantId, { text: '再开一段', clientRequestId: 'c-4', conversation: 'new' });
+    assert.equal(no.status, 429, no.text);
+    assert.equal(await prisma.opsConversation.count({ where: { userId: ctx.user.id } }), 3);
+    assert.equal((await send(ctx.token, ctx.g.grantId, { text: 'x', clientRequestId: 'c-5', conversation: 'nope' })).status, 404);
+  });
+
+  test('改名、置顶、删除：日常安排固定；删除真删内容、正在回复时不能删；别人的 404', async () => {
+    const ctx = await setup();
+    await list(ctx.token);
+    const a = await open(ctx, '七夕活动怎么做', 'd-1');
+    const b = await open(ctx, '老客户流失怎么办', 'd-2');
+    const daily = (await list(ctx.token)).items[0].id;
+    for (const [m, body] of [['PATCH', { title: 'x' }], ['DELETE', undefined]] as const) {
+      const r = await api(m, `/api/ops-plan/conversations/${daily}`, { token: ctx.token, body });
+      assert.deepEqual([r.status, r.body.code], [409, 'OPS_CONVERSATION_FIXED']);
+    }
+    assert.deepEqual((await api('PATCH', `/api/ops-plan/conversations/${a}`, { token: ctx.token, body: { title: ' 七夕  拉新 ', pinned: true } })).body, { id: a, title: '七夕 拉新', pinned: true });
+    assert.deepEqual((await list(ctx.token)).items.map((c: any) => [c.id, c.group]), [[daily, 'pinned'], [a, 'pinned'], [b, 'today']]);
+    // 小程序只能发 PUT：和 PATCH 是同一个处理，没传的字段不动
+    assert.deepEqual((await api('PUT', `/api/ops-plan/conversations/${a}`, { token: ctx.token, body: { title: '七夕活动' } })).body, { id: a, title: '七夕活动', pinned: true });
+    await api('PUT', `/api/ops-plan/conversations/${a}`, { token: ctx.token, body: { title: '七夕 拉新' } });
+    for (const body of [{ title: '' }, { title: '长'.repeat(31) }, { pinned: 'yes' }]) assert.equal((await api('PATCH', `/api/ops-plan/conversations/${a}`, { token: ctx.token, body })).status, 400);
+    const other = await setup();
+    for (const [m, body] of [['PATCH', { title: 'x' }], ['DELETE', undefined]] as const) assert.equal((await api(m, `/api/ops-plan/conversations/${a}`, { token: other.token, body })).status, 404);
+
+    const { sessionId } = await prisma.opsConversation.findUniqueOrThrow({ where: { id: a } });
+    const job = await prisma.generationJob.findFirstOrThrow({ where: { sessionId: sessionId! } });
+    await prisma.generationJob.update({ where: { id: job.id }, data: { status: 'running' } });
+    await prisma.session.update({ where: { id: sessionId! }, data: { activeGenerationId: job.id } });
+    assert.equal((await list(ctx.token)).items[1].replying, true);
+    const busy = await api('DELETE', `/api/ops-plan/conversations/${a}`, { token: ctx.token });
+    assert.deepEqual([busy.status, busy.body.code, busy.body.openTasks], [409, 'OPS_CONVERSATION_BUSY', 0]);
+    await prisma.generationJob.update({ where: { id: job.id }, data: { status: 'completed' } });
+    await prisma.session.update({ where: { id: sessionId! }, data: { activeGenerationId: null } });
+    assert.deepEqual((await api('DELETE', `/api/ops-plan/conversations/${a}`, { token: ctx.token })).body, { ok: true });
+    assert.equal(await prisma.message.count({ where: { sessionId: sessionId! } }), 0);
+    assert.deepEqual((await list(ctx.token)).items.map((c: any) => c.id), [daily, b]);
+    assert.equal((await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat?conversation=${a}`, { token: ctx.token })).status, 404);
+    // 删掉的那段，同一个请求号重发也不会让它回来。
+    assert.equal((await send(ctx.token, ctx.g.grantId, { text: '七夕活动怎么做', clientRequestId: 'd-1', conversation: 'new' })).status, 404);
+  });
+
+  test('搜索：标题命中在前，内容命中给前后文；通配符按字面找', async () => {
+    const ctx = await setup();
+    const a = await open(ctx, '七夕活动怎么做', 'e-1');
+    const b = await open(ctx, '老客户流失怎么办', 'e-2');
+    await say(b, { text: '可以在**七夕活动**前三天发一次满 50% 返券，把老客请回来' });
+    const r = await list(ctx.token, `?q=${encodeURIComponent('七夕活动')}`);
+    assert.deepEqual(r.items.map((c: any) => [c.id, c.match.in]), [[a, 'title'], [b, 'text']]);
+    assert.ok(r.items[1].match.text.includes('七夕活动前三天'), r.items[1].match.text);
+    assert.deepEqual((await list(ctx.token, `?q=${encodeURIComponent('50%')}`)).items.map((c: any) => c.id), [b]);
+    assert.equal((await list(ctx.token, `?q=${encodeURIComponent('_%_')}`)).items.length, 0);
+    assert.equal((await list(ctx.token, `?q=${encodeURIComponent('没说过的话')}`)).total, 0);
+  });
+
+  test('到期：以前的对话只能查看，归到那份方案下；还能接着咨询', async () => {
+    const ctx = await setup();
+    const a = await open(ctx, '七夕活动怎么做', 'f-1');
+    await prisma.opsPlanGrant.update({ where: { id: ctx.g.grantId }, data: { endAt: new Date(Date.now() - 1000) } });
+    const l = (await list(ctx.token)).items;
+    assert.deepEqual(l.map((c: any) => [c.id, c.group, c.readOnly, c.plan?.name]), [[a, 'past', true, '官方 90 天增长方案']], '没说过话的日常安排不列');
+    assert.equal((await view(ctx, a)).readOnly, true);
+    for (const conversation of [a, 'new', undefined]) {
+      const r = await send(ctx.token, ctx.g.grantId, { text: '还能问吗', clientRequestId: `f-${conversation}`, conversation });
+      assert.deepEqual([r.status, JSON.parse(r.text).code], [409, 'OPS_PLAN_EXPIRED']);
+    }
+    assert.equal((await api('GET', '/api/ops-plan/lobby/chat', { token: ctx.token })).body.grantId, null);
+    assert.deepEqual((await api('PATCH', `/api/ops-plan/conversations/${a}`, { token: ctx.token, body: { title: '七夕' } })).body.title, '七夕');
+  });
+
+  test('升级前只有一段对话：原会话就是日常安排，两次同时读也只登记一次', async () => {
+    const ctx = await setup();
+    await prisma.opsConversation.deleteMany({ where: { userId: ctx.user.id } });
+    const s = await prisma.session.create({ data: { tenantId: ctx.user.tenantId, userId: ctx.user.id, agentKey: 'general', title: '参谋团', opsGrantId: ctx.g.grantId } });
+    await prisma.message.create({ data: { sessionId: s.id, role: 'user', contentJson: { text: '以前说的' } } });
+    const [x, y] = await Promise.all([list(ctx.token), list(ctx.token)]);
+    assert.deepEqual(x.items.map((c: any) => [c.kind, c.last.text]), [['daily', '以前说的']]);
+    assert.deepEqual(x.items[0].id, y.items[0].id);
+    const v = (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/chat`, { token: ctx.token })).body;
+    assert.deepEqual([v.sessionId, v.messages.length], [s.id, 1]);
+  });
+
+  test('待你确认：各段一起数、指明在哪段；说的那件事变了或放了 7 天就过期，不能再确认', async () => {
+    const ctx = await setup();
+    assert.equal((await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/topics`, { token: ctx.token, body: { week: 2 } })).status, 200);
+    const [t1, t2] = (await rowsOf(ctx.g.grantId)).filter((o) => o.opsTopicJson && o.date > dateKey());
+    const a = await open(ctx, '换几个选题', 'h-1');
+    const ask = (taskId: string, at?: Date) => say(a, { text: '建议换一个', ops: { advisor: 'bian', to: null, handoff: null, relay: [], action: { type: 'retopic', label: '调整计划', params: { taskId, direction: '讲老客' }, state: 'pending', mode: 'confirm', result: null } } }, at);
+    const m1 = await ask(t1.id);
+    const m2 = await ask(t2.id);
+    await ask(t2.id, new Date(Date.now() - 8 * 86_400_000));
+    const pending = async () => (await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/pending`, { token: ctx.token })).body;
+    const p = await pending();
+    assert.equal(p.count, 2);
+    assert.deepEqual(p.actions.map((x: any) => [x.conversationId, x.message.id]).sort(), [[a, m1.id], [a, m2.id]].sort());
+    assert.equal((await list(ctx.token)).items.find((c: any) => c.id === a).pending, 2);
+
+    await prisma.casefileOrder.update({ where: { id: t1.id }, data: { opsStartedAt: new Date() } });
+    assert.equal((await pending()).count, 1);
+    const states = (await view(ctx, a)).messages.filter((m: any) => m.action).map((m: any) => m.action.state).sort();
+    assert.deepEqual(states, ['expired', 'expired', 'pending']);
+    assert.equal((await api('GET', `/api/ops-plan/grants/${ctx.g.grantId}/team`, { token: ctx.token })).body.pending, 1);
+    const late = await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/chat/actions/${m1.id}`, { token: ctx.token, body: { decision: 'accept' } });
+    assert.deepEqual([late.status, late.body.code], [409, 'OPS_ACTION_EXPIRED']);
+    assert.equal((await api('POST', `/api/ops-plan/grants/${ctx.g.grantId}/chat/actions/${m2.id}`, { token: ctx.token, body: { decision: 'reject' } })).status, 200);
+    assert.equal((await pending()).count, 0);
   });
 });
 

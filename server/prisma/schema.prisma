@@ -509,7 +509,7 @@ model Session {
   activeGenerationId String?   @unique // 同一会话最多一个在途 GenerationJob；终态事务清空
   lineageId          String? // 同一主线标识；新建主线显式写入，存量/非聊天会话允许空以便无损迁移
   continuationOf     String? // 直接来源 Session；自关联只用于血缘，不复制消息
-  opsGrantId         String? // 运营方案参谋团对话：一份开通一个（第五段）；有值的会话不进现有会话列表
+  opsGrantId         String? // 运营方案的军师对话：开通 id，开通前是 lobby:<userId>；一份开通可以有多段（ops_conversation）；有值的会话不进现有会话列表
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
@@ -913,17 +913,55 @@ model KnowledgeItem {
   // WO-09 经营体检：财务表结构化抽取 + 纯代码派生指标的落库快照（{ financials, metrics }）。
   // 报告正文数字一律以此为准（数字铁律）；非财务/未分析条目为 null。db push 纯加法。
   analysisJson      Json?
+  // —— 资料专区（2026-12-31，纯加法）：老上传流程的条目 extractState 为 null ——
+  origin            String? // page | chat | mini | paste | asset
+  extractState      String? // waiting 本月份数用完，只保存 | queued | running | done | failed
+  extractAttempts   Int       @default(0)
+  extractAt         DateTime? // 最近一次开始整理（认领用）
+  organizedAt       DateTime? // 第一次整理的时间，按它算当月份数
+  errorCode         String?
+  sensitive         String? // 认出的号码类型：id_card,bank_card；用户处理后清空
   createdAt         DateTime @default(now())
   updatedAt         DateTime @default(now()) @updatedAt
 
   tenant  Tenant           @relation(fields: [tenantId], references: [id])
   project Project?         @relation(fields: [projectId], references: [id])
   chunks  KnowledgeChunk[]
+  findings BizFinding[]
 
   @@index([tenantId, projectId])
   @@index([tenantId, userId])
   @@index([tenantId, userId, stage]) // V7-06：按管道阶段取用
+  @@index([extractState, extractAt])
   @@map("knowledge_item")
+}
+
+/// 从资料文件里整理出来的一条（docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §10）。
+/// 确认前只在这里，任何对话和制作都读不到。目录里的项确认后写成 UserFact（factId）；目录外的（itemKey 为 null）确认后就以这一行为准。
+model BizFinding {
+  id           String    @id @default(cuid())
+  tenantId     String
+  userId       String
+  documentId   String?
+  documentName String? // 文件删除后还要能说明来源
+  itemKey      String?
+  groupKey     String
+  label        String
+  value        String    @db.Text
+  quote        String?   @db.Text
+  status       String    @default("pending") // pending | confirmed | skipped | removed
+  factId       String?
+  edited       Boolean   @default(false)
+  decidedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  document KnowledgeItem? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, userId, status])
+  @@index([documentId])
+  @@index([factId])
+  @@map("biz_finding")
 }
 
 /// 知识切片 + 向量（生产用 pgvector vector 类型 + HNSW；本地降级 Json + 内存余弦）
@@ -1234,6 +1272,29 @@ model OpsPlanOutbox {
   @@map("ops_plan_outbox")
 }
 
+/// 军师对话（2026-12-31）：一份开通里有哪几段对话、叫什么。消息还在原处：老对话在 session / message，参谋运行时在 advisor_message。
+/// 删除对话时内容真删，这一行留作墓碑（deletedAt，标题清空），任务据此知道来源对话已删除。
+model OpsConversation {
+  id        String    @id @default(cuid())
+  tenantId  String
+  userId    String
+  grantId   String // 开通 id；开通前是 lobby:<userId>
+  key       String // 防重：daily | before | lobby | new:<clientRequestId> | session:<会话 id>
+  kind      String // daily（日常安排）| chat | before（开通方案前）
+  title     String
+  sessionId String?   @unique // 老对话对应的会话；参谋运行时的没有
+  readSeq   Int       @default(0) // 参谋运行时：老板读到第几条（「日常安排」记在 advisor_reader）
+  lastAt    DateTime  @default(now())
+  pinnedAt  DateTime?
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@unique([grantId, key])
+  @@index([userId, lastAt])
+  @@map("ops_conversation")
+}
+
 /// 参谋运行时（第一步，2026-12-11）：一份开通的消息流。老板说的话、参谋说的话、派活和移交、奏折、批复、结果卡都在这一条流里。
 /// seq 每份开通从 1 往上编；dedupeKey 保证同一步重试不会写两遍（锁 advisormsg:<grantId>）。只追加，不改不删（注销时随开通一并删）。
 model AdvisorMessage {
@@ -1245,6 +1306,7 @@ model AdvisorMessage {
   kind      String // text | dispatch | handoff | card | memorial | error（第一步存过 decision / status，已不再写）
   text      String
   taskId    String? // 属于哪件事（AdvisorTask.id）
+  conversationId String? // 属于哪段对话（OpsConversation.id）；空 = 日常安排
   metaJson  Json?
   // 变更号：这条已经发出去之后显示又变了（目前只有奏折批复 / 驳回 / 过期）记成这份开通的下一个变更号；0 = 发出后没变过。
   // 轮询按 changedSince 拿 updated，就能发现旧消息变了（另一台设备批的、到期的）。只在消息锁里分配，提交顺序和号的顺序一致。
@@ -1254,6 +1316,7 @@ model AdvisorMessage {
   @@unique([grantId, seq])
   @@unique([grantId, dedupeKey])
   @@index([grantId, rev])
+  @@index([grantId, conversationId, seq])
   @@map("advisor_message")
 }
 
@@ -1265,6 +1328,7 @@ model AdvisorTask {
   source       String // schedule | chat | event
   advisor      String // 交给谁：jun | bian | ip | grow | copy
   orderId      String? // 关联哪条内容（CasefileOrder.id）
+  conversationId String? // 从哪段对话安排的；空 = 日常安排
   sourceSeq    Int? // 对话里派出去或自己接下的：老板那条消息的序号。开工时把那条带的附件（存下的看图结果、文字附件）拼进给参谋的材料
   title        String
   briefJson    Json // 交接单五行：goal / basis / decided / deliver / returnTo
@@ -2912,6 +2976,7 @@ model IdentitySubject {
   status String @default("ACTIVE")
   localSubjectId String?
   lastEventId BigInt @default(0)
+
   @@map("identity_subject")
 }
 
@@ -2919,6 +2984,7 @@ model IdentitySubject {
 model IdentityOutboxCursor {
   product String @id
   after BigInt @default(0)
+
   @@map("identity_outbox_cursor")
 }
 

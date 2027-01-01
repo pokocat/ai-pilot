@@ -10,6 +10,7 @@
 //  • 每条查询按 tenantId + userId 双维隔离。
 
 import { randomUUID } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../db.js';
 import { monthStartOf } from './clock.js';
@@ -67,13 +68,15 @@ function fileTypeLabel(fileType: string | null | undefined): string {
 // ——————————————————————————————————————————————————————————————————————————
 export interface QuotaState { usedDocs: number; freeDocs: number; usedBytes: number; freeBytes: number; }
 
-export async function getQuota(args: { tenantId: string; userId: string }): Promise<QuotaState> {
+export async function getQuota(args: { tenantId: string; userId: string }, db: Prisma.TransactionClient | typeof prisma = prisma): Promise<QuotaState> {
   const { tenantId, userId } = args;
-  const where = { tenantId, userId, stage: { in: ['staging', 'confirmed'] }, createdAt: { gte: monthStart() } };
+  const since = { gte: monthStart() };
+  // 资料专区的文件（extractState 不为空）按整理的月份算份数：份数用完时只保存的不算，等核对的也算。
+  const old = { extractState: null, stage: { in: ['staging', 'confirmed'] }, createdAt: since };
   const [usedDocs, agg] = await Promise.all([
     // 份数只算真文档：聊天图片（sourceType='image'）计入字节配额（下面 agg 含之），但不占「文档份数」。
-    prisma.knowledgeItem.count({ where: { ...where, sourceType: { not: 'image' } } }),
-    prisma.knowledgeItem.aggregate({ _sum: { fileSize: true }, where }),
+    db.knowledgeItem.count({ where: { tenantId, userId, sourceType: { not: 'image' }, OR: [old, { extractState: { not: null }, organizedAt: since }] } }),
+    db.knowledgeItem.aggregate({ _sum: { fileSize: true }, where: { tenantId, userId, OR: [old, { extractState: { not: null }, createdAt: since }] } }),
   ]);
   return { usedDocs, freeDocs: FREE_DOCS, usedBytes: agg._sum?.fileSize ?? 0, freeBytes: FREE_BYTES };
 }
@@ -415,7 +418,8 @@ export async function confirmItems(args: { tenantId: string; userId: string; ids
       ingested += 1;
     }
     await prisma.knowledgeItem.update({ where: { id: it.id }, data: { stage: 'confirmed', status: 'ready' } });
-    if (it.dupOfId == null && it.text.trim()) {
+    // 资料专区整理过的已经有逐条核对，不再按规则重提一遍。
+    if (it.dupOfId == null && it.extractState == null && it.text.trim()) {
       await captureDocumentFactCandidates({
         tenantId,
         userId,

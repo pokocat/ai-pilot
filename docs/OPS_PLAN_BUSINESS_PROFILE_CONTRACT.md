@@ -550,3 +550,85 @@ export interface BizOnboardingSuggestion {
 - 识别接口的测试只测规则（没配模型 503、格式不对 502、选项外的值被丢掉、限次），不测提示词效果。
 - 小程序回归：改动前后用同一个测试库、同一组用户，录下 `GET /api/survey`、`GET /api/profile`、`PUT /api/profile`、`POST /api/quickscan`（mock 模型）、`GET /api/facts`、`GET /api/me/memory-library`、`GET /api/knowledge/pipeline` 的响应，逐字节比较（去掉时间戳和 id）。
 - 「用几句话说明」至少用真模型调一次，贴输入和识别结果。
+
+## 10. 资料专区（2026-12-31）
+
+给声量AI「军师 → 资料」用。前面各节的接口和字段不变，这里都是新增。实现：`services/bizLibrary.ts`（写）、`services/bizLibraryView.ts`（列表）、`services/businessProfile.ts`（汇总）、`services/sensitive.ts`、`services/transcribe.ts`；测试 `test/bizLibrary.test.ts`。
+
+### 10.1 三条规则
+
+1. 用户自己填的直接生效；AI 从文件里整理出来的，用户核对后才生效。核对前其他对话、检索、诊断、参谋、制作团都读不到；只有带着这份文件提问的那段对话能引用它的正文。
+2. 整理出来的和现在已确认的不一样，由用户选更新或保留，系统不替用户决定。
+3. 每一条都能说清来源：自己填的、哪段对话、哪份文件。
+
+### 10.2 汇总接口多出来的字段
+
+`GET /business-profile`：
+
+| 字段 | 内容 |
+|---|---|
+| `layout` | 个人资料、企业资料两页的分组，每组列全部项（含没填的）和这一页上的叫法。经营形态含「本地门店」时企业信息叫「门店信息」 |
+| `extras` | 目录外、已确认的资料（如「新品」），归在某个分组下 |
+| `pendings` | 全部待核对的：`file` 整份文件、`finding` 已生效文件里还没确认的一条、`item` 资料项的新说法、`memo` 记事。条数 = `pendingTotal` |
+| `summary` | 「诸葛对你的了解」：只用已确认的内容按固定句式拼，不调模型，不会写出资料里没有的话。`basis` 是用到的项 |
+| `gaps` | 不是必填、但制作时直接用得到的项和用处 |
+| `memo.topics` | 记事按「关于你 / 关于企业 / 打算 / 沟通习惯」四组给；原来的六组还在 |
+| `library.accept` | 现在收哪些格式、单个多大、收不收录音 |
+
+资料项加了 7 个：`business_hours`、`best_margin`、`call_name`、`role_title`、`experience`、`expertise`、`avoid_shots`，都不是必填。
+
+### 10.3 一份文件的状态
+
+| `state` | 什么时候 | 能做什么 |
+|---|---|---|
+| `organizing` | 正在读文字或整理 | 查看 |
+| `pending` | 整理好了，等核对 | 核对、暂不使用、删除 |
+| `done` | 核对过，已生效 | 查看、删除。没确认的条目仍列在 `pendings` |
+| `unused` | 核对时选了「暂不使用」 | 再核对、删除 |
+| `new` | 本月份数用完，只保存（`errorCode=QUOTA`） | 整理（下月起，或腾出份数后） |
+| `failed` | 读不出文字或整理没做成，`errorCode` 说明原因 | 重试、删除 |
+
+- 进程断在半路的，定时任务 `biz-library-organize` 10 分钟后接着做，自动最多 3 次；用户重试一共最多 8 次。
+- 份数按「第一次整理的月份」算，重试不多算；只保存的和没读出文字的（文件损坏、没有文字）不算份数，占空间。
+- 整理用主模型，每条必须能在正文里找到原话，找不到的丢掉；和现在已确认的内容相同的不列。
+
+### 10.4 证件号、银行卡号
+
+校验位对得上的身份证号、银行卡号，在存正文之前就换成「［号码已隐去］」，不进资料、不给模型整理结果、不进检索。文件标 `sensitive`，用户要先选「只保存其他内容」（`text-only`，删掉原文件）或删除文件，才能核对。对话里说的同样不记。
+
+### 10.5 接口
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/business-profile/library/files` | `?q=&category=&state=&after=` 搜文件名和内容，一页 50 份 | `BizLibraryFilesView` |
+| POST | `/business-profile/library/files` | multipart；`?origin=page\|mini\|asset` | `BizLibraryUploadResult`（有同名文件时带 `sameName`） |
+| POST | `/business-profile/library/text` | `BizLibraryTextRequest`，最多 2 万字 | `BizLibraryUploadResult` |
+| GET | `/business-profile/library/files/:id` | — | `BizLibraryFileView`：正文、条目、原话位置、和现在的不同 |
+| POST | `…/files/:id/confirm` | `BizLibraryConfirmRequest`；没列出的留着待确认 | `BizLibraryFileView` |
+| POST | `…/files/:id/hold`、`…/organize`、`…/text-only` | — | `BizLibraryFileView` |
+| POST | `…/files/:id/replace` | `{ old }` 同名旧文件的 id | `BizLibraryFileView` |
+| DELETE | `…/files/:id` | `?facts=keep\|remove`，默认 `keep` | `BusinessProfileView` |
+| POST / PUT / DELETE | `/business-profile/findings/:id/confirm`、`/business-profile/findings/:id` | `{ value? }` | `BusinessProfileView` |
+
+原文件下载用现有的 `GET /knowledge/:id/preview`。对话里上传走 `POST /knowledge/upload?origin=chat`，返回值和原来一样。
+
+一起删除（`facts=remove`）删的是由这份文件填入、之后没被改过的内容；用户改过的算自己填的，留下。
+
+| 码 | HTTP | 什么时候 |
+|---|---|---|
+| `BIZ_FILE_NOT_FOUND` | 404 | 文件不存在或不是本人的 |
+| `BIZ_FILE_NOT_READY` | 409 | 还没整理完就核对，或不需要重新整理 |
+| `BIZ_FILE_SENSITIVE` | 409 | 文件里有证件号或银行卡号，还没处理 |
+| `BIZ_FILE_IN_USE` | 409 | 已经生效的不能改成暂不使用 |
+| `BIZ_FILE_NOT_SAME_NAME` | 409 | 替换的不是同名文件 |
+| `BIZ_FILE_RETRY_LIMIT` | 429 | 重试次数用完 |
+| `KNOWLEDGE_QUOTA` | 402 | 空间或份数用完 |
+| `UNSUPPORTED_FILE_TYPE` / `FILE_TOO_LARGE` / `EMPTY_FILE` / `UPLOAD_STORE_FAILED` | 400 / 413 / 400 / 503 | 上传没成 |
+
+### 10.6 到期以后
+
+买过运营方案的用户，方案或军师套餐到期后，`/business-profile/*` 的写接口仍然可用；没买过运营方案、套餐又过期的照旧 403 `PLAN_EXPIRED`。
+
+### 10.7 对话里填资料
+
+`record_profile` 只记用户在这次对话里亲口说的。原来没有内容的项直接填入，动作带 `profile.state=filled`，撤销就是 `DELETE /business-profile/items/:key?ref=`；和现在不一样的记成待确认（`pending`）；和现在一样的什么都不写。状态读的时候按资料现在的样子算，撤销后变 `undone`。
