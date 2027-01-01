@@ -235,3 +235,40 @@ describe('routeToConfig 的取值口径', () => {
     assert.equal(routeToConfig(noPrimary, base).label, '主', '没有 primary 也必须给得出端点');
   });
 });
+
+describe('参谋运行时的私有凭证', () => {
+  test('只在指定用途、官方地址和型号解析。探活、凭证视图和其它路由拿不到密钥', async (t) => {
+    const { ADVISOR_DEEPSEEK_REF, readAiCredential } = await import('../src/services/aiCredentialStorage.js');
+    const { v2View } = await import('../src/services/aiV2Admin.js');
+    const { checkRoutePurpose } = await import('../src/services/aiValidation.js');
+    const saved = process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY;
+    t.after(async () => {
+      if (saved === undefined) delete process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY;
+      else process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY = saved;
+      await wipe();
+    });
+    useV2(true);
+    const config = { apiKey: ADVISOR_DEEPSEEK_REF, provider: 'openai', dialect: 'openai_chat',
+      model: 'deepseek-flash', baseUrl: 'https://api.deepseek.com/v1' };
+    const id = await seedRoute('advisor', config);
+    delete process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY;
+    assert.equal(await resolveRoute('advisor', true), null);
+    const secret = 'test-only-advisor-fixture';
+    process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY = secret;
+    assert.equal((await resolveRoute('advisor', true))?.endpoints[0].apiKey, secret);
+    assert.equal(readAiCredential(config.apiKey), '');
+    assert.equal(JSON.stringify(await v2View()).includes(secret), false);
+    assert.equal((await prisma.aiCredential.findFirstOrThrow()).apiKey, ADVISOR_DEEPSEEK_REF);
+    const members = [{ endpointId: id, primary: true }];
+    assert.deepEqual((await checkRoutePurpose('advisor', { members })).filter(i => i.level === 'error'), []);
+    assert.ok((await checkRoutePurpose('chat', { members })).some(i => i.code === 'ADVISOR_PRIVATE_ENDPOINT'));
+    await seedRoute('chat', config);
+    assert.equal(await resolveRoute('chat', true), null);
+    for (const change of [{ baseUrl: 'https://api.deepseek.com.example.org/v1' }, { model: 'other' },
+      { dialect: 'anthropic_gateway' }, { provider: 'mock' }]) {
+      await prisma.aiEndpoint.update({ where: { id }, data: { provider: config.provider, dialect: config.dialect,
+        baseUrl: config.baseUrl, model: config.model, ...change } });
+      assert.equal(await resolveRoute('advisor', true), null);
+    }
+  });
+});

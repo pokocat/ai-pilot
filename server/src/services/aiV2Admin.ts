@@ -18,8 +18,7 @@
 
 import { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
-import { isRealKey } from '../env.js';
-import { readAiCredential, storeAiCredential } from './aiCredentialStorage.js';
+import { hasAiCredential, storeAiCredential } from './aiCredentialStorage.js';
 import { __resetAiRoutes, type AiPurpose, PURPOSES } from './aiRoutes.js';
 import { inferDialect, dialectById, DIALECTS } from '../llm/dialects.js';
 import { AI_PRESETS, VENDORS, vendorOf } from '../llm/vendors.js';
@@ -72,7 +71,7 @@ export async function v2View(): Promise<AiV2View> {
     id: c.id,
     label: c.label,
     vendor: c.vendor,
-    hasKey: isRealKey(readAiCredential(c.apiKey)),
+    hasKey: hasAiCredential(c.apiKey),
     needsReview: c.needsReview,
     endpointCount: c._count.endpoints,
   }));
@@ -100,7 +99,7 @@ export async function v2View(): Promise<AiV2View> {
       thinkingMode: normalizeThinkingMode(e.thinkingMode),
       thinkingBudget: normalizeThinkingBudget(e.thinkingBudget),
       caps: readCaps(e.capsJson),
-      hasKey: isRealKey(readAiCredential(e.credential.apiKey)),
+      hasKey: hasAiCredential(e.credential.apiKey),
       priceInput: e.priceInput,
       priceOutput: e.priceOutput,
       priceCachedInput: e.priceCachedInput,

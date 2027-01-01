@@ -8,8 +8,7 @@
 // 拷贝值会漂移，而且它回答的是「当前生效模型是什么协议」，跟池自不自洽根本是两个问题。
 
 import { prisma } from '../db.js';
-import { isRealKey } from '../env.js';
-import { readAiCredential } from './aiCredentialStorage.js';
+import { ADVISOR_DEEPSEEK_REF, matchesAdvisorDeepSeek, hasAiCredential } from './aiCredentialStorage.js';
 import { CHAT_MAX_TOKENS } from '../llm/providers/completionGuard.js';
 import { parseRouteBudget, readCaps } from '../llm/configSchemas.js';
 import { resolveDialect } from '../llm/dialects.js';
@@ -65,7 +64,7 @@ export async function draftFromEndpointUpsert(patch: AiEndpointUpsert, id?: stri
     thinkingBudget: patch.thinkingBudget ?? row?.thinkingBudget ?? 1024,
     temperature: patch.temperature ?? row?.temperature,
     // key 留空＝不改，所以「有没有 key」看库里那条凭证；新增时看这次传没传。
-    hasKey: patch.apiKey ? isRealKey(patch.apiKey) : isRealKey(readAiCredential(row?.credential.apiKey ?? '')),
+    hasKey: hasAiCredential(patch.apiKey || row?.credential.apiKey),
     priceInput: patch.priceInput ?? row?.priceInput ?? 0,
     priceOutput: patch.priceOutput ?? row?.priceOutput ?? 0,
     priceCachedInput: patch.priceCachedInput ?? row?.priceCachedInput ?? 0,
@@ -99,7 +98,7 @@ export async function checkRoutePurpose(
     id: e.id, label: e.label, provider: (e.provider as AiProvider) ?? 'mock',
     baseUrl: e.baseUrl, model: e.model, dialect: e.dialect, capsJson: e.capsJson,
     thinkingMode: normalizeThinkingMode(e.thinkingMode), thinkingBudget: e.thinkingBudget,
-    temperature: e.temperature, hasKey: isRealKey(readAiCredential(e.credential.apiKey)),
+    temperature: e.temperature, hasKey: hasAiCredential(e.credential.apiKey),
     priceInput: e.priceInput, priceOutput: e.priceOutput,
     priceCachedInput: e.priceCachedInput, priceCacheWrite: e.priceCacheWrite,
   }));
@@ -112,11 +111,18 @@ export async function checkRoutePurpose(
   const priorMembers = rows.filter((e) => priorIds.includes(e.id)).map((e) => ({
     id: e.id, label: e.label, provider: (e.provider as AiProvider) ?? 'mock',
     baseUrl: e.baseUrl, model: e.model, dialect: e.dialect,
-    hasKey: isRealKey(readAiCredential(e.credential.apiKey)),
+    hasKey: hasAiCredential(e.credential.apiKey),
   }));
   const out = validateRoute({ mode }, members, route
     ? { mode: route.mode === 'pool' ? 'pool' : 'single', members: priorMembers }
     : undefined);
+  for (const e of eps) {
+    if (e.credential.apiKey !== ADVISOR_DEEPSEEK_REF) continue;
+    const target = override?.id === e.id ? override : e;
+    if (purpose !== 'advisor' || mode !== 'single' || eps.length !== 1 || !matchesAdvisorDeepSeek(target)) {
+      out.push({ level: 'error', code: 'ADVISOR_PRIVATE_ENDPOINT', message: '参谋专用凭证只能单独用于 DeepSeek 官方 deepseek-flash 端点' });
+    }
+  }
   if (patch.budget !== undefined && patch.budget !== null) {
     const parsed = parseRouteBudget(patch.budget);
     if (!parsed.value) out.push({ level: 'error', code: 'ROUTE_BUDGET_INVALID', message: parsed.issue });

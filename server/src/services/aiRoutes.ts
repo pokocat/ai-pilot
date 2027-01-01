@@ -18,7 +18,7 @@
 
 import { prisma } from '../db.js';
 import { env, isRealKey } from '../env.js';
-import { readAiCredential } from './aiCredentialStorage.js';
+import { ADVISOR_DEEPSEEK_REF, matchesAdvisorDeepSeek, readAiCredential } from './aiCredentialStorage.js';
 import type { ResolvedAiConfig } from './aiConfig.js';
 import { parseRouteBudget } from '../llm/configSchemas.js';
 import { normalizeThinkingBudget, normalizeThinkingMode } from '../llm/thinking.js';
@@ -84,6 +84,15 @@ async function loadRoutes(force = false): Promise<Map<AiPurpose, ResolvedRoute>>
       include: { members: { where: { enabled: true }, include: { endpoint: { include: { credential: true } } } } },
     });
     for (const r of rows) {
+      // 不让错误配置静默改用同一路由的其它成员。密钥只在进程内传给固定的官方端点。
+      const ref = r.members.find((m) => m.endpoint.credential.apiKey === ADVISOR_DEEPSEEK_REF);
+      let privateKey = '';
+      if (ref) {
+        if (r.purpose !== 'advisor' || r.mode !== 'single' || r.members.length !== 1
+          || !ref.primary || !matchesAdvisorDeepSeek(ref.endpoint)) continue;
+        privateKey = process.env.JUNSHI_ADVISOR_DEEPSEEK_API_KEY?.trim() ?? '';
+        if (!isRealKey(privateKey)) continue;
+      }
       const endpoints: RouteEndpoint[] = r.members
         .map((mem) => {
           const e = mem.endpoint;
@@ -93,7 +102,7 @@ async function loadRoutes(force = false): Promise<Map<AiPurpose, ResolvedRoute>>
             provider: (e.provider as AiProvider) ?? 'mock',
             dialect: e.dialect,
             baseUrl: e.baseUrl,
-            apiKey: readAiCredential(e.credential.apiKey),
+            apiKey: privateKey || readAiCredential(e.credential.apiKey),
             model: e.model,
             temperature: e.temperature,
             thinkingMode: normalizeThinkingMode(e.thinkingMode),

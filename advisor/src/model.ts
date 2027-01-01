@@ -19,7 +19,9 @@ async function routeModel(): Promise<InnerModel> {
   const route = await resolveRoute('advisor');
   const ep = route?.endpoints.find((e) => e.primary) ?? route?.endpoints[0];
   if (!ep || ep.provider === 'mock') throw new Error('参谋运行时的模型还没配（运营后台 → 模型 → 参谋运行时）');
-  const client = new OpenAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, timeout: 180_000, maxRetries: 0 });
+  const client = new OpenAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, timeout: 180_000, maxRetries: 0,
+    ...(ep.baseUrl === 'https://api.deepseek.com/v1' ? { fetchOptions: { redirect: 'error' as const } } : {}),
+  });
   return { model: new OpenAIChatCompletionsModel(client, ep.model), provider: ep.provider, name: ep.model };
 }
 

@@ -21,7 +21,7 @@ export const dotenvLoaded = loadDotenv;
 
 // 占位/假 key 识别：fake 一个 token 时，不浪费网络往返，直接走 mock 兜底。
 export function isRealKey(k: string): boolean {
-  return !!k && !/fake|replace|your[-_]?key|xxxx|0{6,}|^sk-\.{3,}$/i.test(k.trim());
+  return !!k && !/^ref:junshi-|fake|replace|your[-_]?key|xxxx|0{6,}|^sk-\.{3,}$/i.test(k.trim());
 }
 
 // 测试运行（NODE_ENV=test）：LLM 一律不触达真实 provider（claude/openai/dify），

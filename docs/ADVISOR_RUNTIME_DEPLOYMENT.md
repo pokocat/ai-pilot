@@ -81,7 +81,7 @@ systemctl is-active junshi-temporal                                             
 
 ## 5. 发布（带 worker）
 
-1. A 机写 `/etc/junshi/junshi-advisor.env`（照 `deploy/cluster/junshi-advisor.env.example`，0640，属 `junshi` 组）；**两台的 API 环境文件** `/etc/junshi/junshi-prod.env` 加同样的三项：
+1. A 机写 `/etc/junshi/junshi-advisor.env`（照 `deploy/cluster/junshi-advisor.env.example`，root 持有，0600，由 systemd 读取）；**两台的 API 环境文件** `/etc/junshi/junshi-prod.env` 加同样的三项：
    ```
    TEMPORAL_ADDRESS=10.20.1.215:7233
    TEMPORAL_NAMESPACE=junshi-advisor
@@ -114,6 +114,10 @@ tail -3 /var/log/junshi/junshi-advisor.log               # started，pid 是 Mai
 ## 6. 模型路由和名单
 
 - **模型路由**：运营后台「模型 → 路由」里用途「参谋运行时（advisor）」，挂一个 OpenAI 兼容端点（凭证、端点在同一页先建）。哪家、哪个模型由用户定。
+- **复用声量 AI 官方 DeepSeek**。先在 A 机 `/etc/junshi/junshi-advisor.env` 配置 `JUNSHI_ADVISOR_DEEPSEEK_API_KEY`。仅授权给 worker 和带同一份环境的开通检查。不要复制到接口、定时进程、预发或构建环境。轮换时同步更新私有配置并重启 worker。
+  - 两台 API 和 worker 都升级到支持引用的版本后，在运营后台新建 OpenAI 兼容端点，地址填 `https://api.deepseek.com/v1`，型号填 `deepseek-flash`。API Key 栏只填固定引用 `ref:junshi-advisor-deepseek-flash`。仅供参谋单端点使用。生产库和备份只保存该引用。
+  - 后台显示已配置表示保存了引用。通用的测试连接和定时探活没有私有密钥。先按下文用 worker 环境做只读检查，再用名单内账号验收工具调用。缺少密钥、地址或型号不匹配都会停止调用。
+  - 回退旧版本前先关参谋开关、撤下该引用端点。旧版无法识别引用。
 - **名单和开关**：后台的功能开关页没有 `advisor-runtime`，用脚本（在 A 机当前版本的 `server/` 目录、带生产环境文件跑；默认只读）：
   ```bash
   cd /opt/junshi/releases/<sha>/server
