@@ -70,8 +70,9 @@ server {
     # 普通 API 保持保守上限；大文件只在下方三个白名单 location 放宽，不能全站开到 120MB。
     client_max_body_size 10m;
 
-    # 知识资料的业务上限是 20MB，Nginx 额外预留 multipart 边界/字段开销。
-    location = /api/knowledge/upload {
+    # 知识资料、「资料」页上传、建档传介绍的业务上限都是 20MB，Nginx 额外预留 multipart 边界/字段开销。
+    # 新增上传接口要加到这里，否则 10MB 以上的文件在网关就被拒，页面只能显示「连接不上」。
+    location ~ ^/api/(knowledge/upload|business-profile/(library/files|onboarding/parse-file))$ {
         client_max_body_size 25m;
         error_page 413 = @knowledge_upload_too_large;
         limit_req zone=junshi_api burst=60 nodelay;

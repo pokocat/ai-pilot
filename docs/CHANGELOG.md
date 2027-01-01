@@ -11,6 +11,13 @@
 - 运营后台保存固定引用。只有参谋进程和开通检查使用私有环境里的密钥，限定单个官方 deepseek-flash 端点。普通探活不读取，缺少配置时不调用。其他已配端点沿用原规则。
 - 补了缺少密钥、改网址、换型号、换协议、跨用途和后台回显的回归测试。切换顺序与恢复步骤见参谋部署手册第 6 节。
 
+### 2027-01-01 · 新版军师预发走查，补上资料上传的网关上限（未发布） · 影响面：`deploy/nginx.conf.example`、预发机
+
+- **网关**：「资料」页上传（`/api/business-profile/library/files`）和建档传介绍（`/api/business-profile/onboarding/parse-file`）没有进放宽名单，页面写着不超过 20 MB，超过 10 MB 就会被 Nginx 拦下。模板里并入 `/api/knowledge/upload` 那条，上限 25 MB，超了返回 JSON 提示。**生产两台 Nginx 要随发布一起改**，这次没动。
+- **验证**：在预发机上用临时 Nginx 跑这份模板，9 / 12 / 20 MB 三个接口都放行，26 MB 返回 413 和中文提示，没列出的接口仍是 10 MB。现有预发网关没改，12 MB 仍是 413。
+- **预发**：`f094a180` 装在 `/opt/junshi-preprod-studio/releases/f094a180`，库是旧预发库的副本 `junshi_preprod_f094a180`，原库没动。建表脚本换成预发的库名和角色后执行，核对段全部通过。走查记录在声量AI 仓库 `docs/releases/junshi-crew-preprod-20270101.md`。
+- **没有验证的**：Temporal 用的是命令行版加 SQLite，按生产方式装在 PostgreSQL 上没有演练；生产用的文字模型没有跑过；录音转写没有接真实服务。
+
 ### 2026-12-31 · 军师多段对话、待确认汇总、资料专区（未发布） · 影响面：`/ops-plan/conversations*`、`/ops-plan/grants/:id/{chat,pending,advisor/*}`、`/business-profile*`、`/knowledge/upload`、套餐禁写闸、参谋运行时 worker、表结构
 
 2027-01-01 合入 main，没有发布。给声量AI 新版「军师」页面用，老页面和小程序现有版本的接口行为不变（下面单独标出的除外）。
@@ -26,9 +33,9 @@
   - 方案到期的用户仍可以改名、删除对话，修改、核对和下载资料；原来回 403 `PLAN_EXPIRED`。
   - 参谋运行时追问时只带同一段对话里的附件。
 - **配置**：`AI_TRANSCRIBE_BASE_URL` / `AI_TRANSCRIBE_API_KEY` / `AI_TRANSCRIBE_MODEL`（OpenAI 兼容的录音转写）。不配就不收录音，页面不显示录音格式。
-- **发布前**：先执行 `deploy/sql/2026-12-31-conversations-library.sql`；API 和 `junshi-advisor-worker` 同一提交一起换。
+- **发布前**：先执行 `deploy/sql/2026-12-31-conversations-library.sql`；API 和参谋进程 `junshi-advisor` 同一提交一起换。脚本要 PostgreSQL 16 以上（用到 `pg_has_role(…, 'SET')`），只认生产库名 `junshi_prod`、属主 `aibuzz`、应用角色 `junshi_app`。两台 Nginx 也要按模板放宽上传，见下一条。
 - **验证**：2027-01-01 本机用真实文字模型走通对话和资料从上传到核对；后端、参谋运行时、app、admin 回归通过。`cards.test.ts` 的送卦用例写死了 2026 年，跨年后失败，改为取当前年份。
-- **没有验证的**：看图没有用真实模型跑过；录音转写没有接真实服务；SQL 没有在预发库执行过。
+- **没有验证的**：看图没有用真实模型跑过；录音转写没有接真实服务；~~SQL 没有在预发库执行过。~~ 2027-01-01 已在预发副本库执行并走完流程，看图也用真实模型读过价目表，见下一条。
 
 ### 2026-12-17 · 诸葛对话带图片和资料上线，图片上传网关放宽到 45MB · 影响面：A/B 两台 `junshi-api`、A 机 `junshi-scheduler`、两台 Nginx
 

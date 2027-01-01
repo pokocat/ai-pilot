@@ -239,7 +239,8 @@ sudo certbot --nginx -d 你的域名        # 自动签证书 + 跳转 443
 ```
 
 上传体积必须同时对齐端上、Fastify 与 Nginx，不能只改应用层：普通 `/api/` 继续保持 10MB；
-`/api/knowledge/upload` 路由单独设 `client_max_body_size 25m`，承接业务 20MB 文件及 multipart 开销；
+`/api/knowledge/upload`、`/api/business-profile/library/files`（「资料」页上传）、`/api/business-profile/onboarding/parse-file`
+（建档传介绍）共用一条 `client_max_body_size 25m`，承接业务 20MB 文件及 multipart 开销；
 `/api/chat/image-upload` 单独设 `45m`，承接 40MB 以内的对话图片（超过 10MB 的由军师压缩）；
 `/api/video/(avatar/(consent|clone)|assets)` 单独设 `120m`，承接业务 100MB 形象视频。三类路由都要将
 Nginx 前置 413 转为 JSON 业务码（`KNOWLEDGE_FILE_TOO_LARGE` / `IMAGE_TOO_LARGE` / `CLIP_CAPTURE_TOO_LARGE`），否则请求还没进入
