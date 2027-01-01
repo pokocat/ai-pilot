@@ -91,7 +91,7 @@ test('天命速写卡（送你一卦）：朋友生辰现算不落库、不产�
   assert.equal(await prisma.natalChart.count(), before1, '朋友命盘不落库');
   assert.equal(await prisma.reportHtml.count(), beforeHtml, '预览不产出公开链接');
 
-  const chart = computeChart(friendBazi, 2026);
+  const chart = computeChart(friendBazi, new Date().getFullYear());
   const expected = fateCardContent(chart, '老王');
   assert.deepEqual(r.body, expected);
   assert.match(r.body.subtitle, /赠与 老王/);
