@@ -153,10 +153,24 @@ export function snapshotOf(row: OpsPlanGrant): OpsPlanVersionSnapshot {
 /** 开通前诸葛对话的会话标记：`session.opsGrantId = lobby:<userId>`（现有会话列表按 opsGrantId 为空过滤，天然不出现）。 */
 export const LOBBY_PREFIX = 'lobby:';
 export const lobbyKey = (userId: string) => `${LOBBY_PREFIX}${userId}`;
+export const LOBBY_TITLE = '方案咨询';
+
+/** 开通时（同一个事务）：开通前的诸葛对话归到这份开通下，单独一段，只能查看。 */
+async function attachLobby(tx: Prisma.TransactionClient, user: { id: string; tenantId: string }, grant: { id: string }): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opsconv:${user.id}`}))`; // 同 opsConversation 的锁
+  const session = await tx.session.findFirst({ where: { userId: user.id, tenantId: user.tenantId, opsGrantId: lobbyKey(user.id) }, select: { id: true } });
+  if (!session) return;
+  await tx.session.update({ where: { id: session.id }, data: { opsGrantId: grant.id } });
+  const last = await tx.message.findFirst({ where: { sessionId: session.id }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+  const data = { grantId: grant.id, key: 'before', kind: 'before' };
+  await tx.opsConversation.upsert({
+    where: { sessionId: session.id },
+    create: { ...data, userId: user.id, tenantId: user.tenantId, title: LOBBY_TITLE, sessionId: session.id, lastAt: last?.createdAt ?? now() }, update: data,
+  });
+}
 
 async function applyInTx(tx: Prisma.TransactionClient, grant: OpsPlanGrant, user: { id: string; tenantId: string }): Promise<OpsPlanGrant> {
-  // 开通前跟诸葛的对话并进这份开通的参谋团对话（画板 3.1：开通后接着在同一个对话里）。
-  await tx.session.updateMany({ where: { userId: user.id, opsGrantId: lobbyKey(user.id) }, data: { opsGrantId: grant.id, title: (grant.planName || '参谋团').slice(0, 18) } });
+  await attachLobby(tx, user, grant);
   const snapshot = snapshotOf(grant);
   const startDate = dateKey(grant.startAt!);
   const { tasks } = planSchedule(snapshot, grant.contentCount, startDate);
@@ -298,6 +312,11 @@ export async function hasActiveOpsGrant(userId: string): Promise<boolean> {
   return !!await prisma.opsPlanGrant.findFirst({
     where: { userId, status: 'active', OR: [{ endAt: null }, { endAt: { gt: t } }] }, select: { id: true },
   });
+}
+
+/** 买过运营方案（不管有没有到期）。 */
+export async function hasOpsGrant(userId: string): Promise<boolean> {
+  return !!await prisma.opsPlanGrant.findFirst({ where: { userId }, select: { id: true } });
 }
 
 /** 领取挂在 uid 上的开通（首登建档 / 网页拉状态时）。返回本次落地的笔数。调用方吞错。 */

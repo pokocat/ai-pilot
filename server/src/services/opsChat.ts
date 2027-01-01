@@ -1,6 +1,6 @@
 // 运营方案第五段：参谋团对话（画板 6.1 对话栏）。契约 docs/OPS_PLAN_SEGMENT5_CONTRACT.md §2。
 // 对话本身走现有持久生成链路（generationRequest → generationWorker），这里只管：
-// 一份开通一个对话、谁来接话（代码定）、给参谋看的材料、回答末尾协议块的解析、动作按权限执行、对话页的读。
+// 谁来接话（代码定）、给参谋看的材料、回答末尾协议块的解析、动作按权限执行、对话页的读。
 import { Prisma, type OpsPlanGrant, type Session } from '@prisma/client';
 import { z } from 'zod';
 import type {
@@ -16,34 +16,30 @@ import {
   isCoreAdvisor, type OpsCoreAdvisor,
 } from '../data/opsAdvisors.js';
 import { OPS_BIZ_METRICS, opsBizDefsFor, opsBizLabel } from '../data/opsPlan.js';
-import { BIZ_ITEMS, bizItemDef } from '../data/businessProfile.js';
+import { BIZ_ITEMS, bizGroupOf, bizItemDef } from '../data/businessProfile.js';
 import { LOBBY_PREFIX, OpsPlanError, grantTasks, isOpen, userGrant, type StoredTopic } from './opsPlanGrant.js';
 import { addDays, weekOf } from './opsSchedule.js';
 import { loadOpsPrompt, draftTopics, writeTopics } from './opsTopics.js';
 import { queueRegistrationsQuietly } from './opsRegister.js';
 import { applyWeekAdjustments, weekReviewView } from './opsWeekly.js';
-import { profileSnapshot, putChatValue, BizProfileError } from './businessProfile.js';
+import { chatFillStates, normalizeWriteValue, noteChatValue, profileExtras, profileSnapshot, BizProfileError } from './businessProfile.js';
 import { readOnboardingState } from './bizOnboarding.js';
 import { diagnosisState } from './opsDiagnosis.js';
 import { userForm } from './opsMetrics.js';
 import { bizRows, writeBizForUser } from './opsBiz.js';
 import { advisorSettings, permOf, specialistCards, type AdvisorSettings } from './opsTeam.js';
+import { advisorEnabledFor } from './advisorFlag.js';
+import { conversationOf, sessionOf } from './opsConversation.js';
+import { expiredActions } from './opsActionExpiry.js';
+import { maskSensitive } from './sensitive.js';
 import type { OpsTurn } from './generationRequest.js';
 import type { MessageRef } from '../llm/schema.js';
 
 type Actor = { id: string; tenantId: string };
 
-// —— 一份开通一个对话 ——
-
+/** 「日常安排」对应的会话（没有就建）；其他几段见 opsConversation。 */
 export async function opsChatSession(user: Actor, row: OpsPlanGrant): Promise<Session> {
-  return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`opschat:${row.id}`}))`;
-    const found = await tx.session.findFirst({ where: { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId } });
-    if (found) return found;
-    return tx.session.create({
-      data: { tenantId: user.tenantId, userId: user.id, agentKey: 'general', title: (row.planName || '参谋团').slice(0, 18), opsGrantId: row.id },
-    });
-  });
+  return prisma.session.findUniqueOrThrow({ where: { id: await sessionOf(user, await conversationOf(user, row)) } });
 }
 
 // —— 每天条数 ——
@@ -123,17 +119,17 @@ export async function routeAdvisor(grantId: string, text: string, to: OpsCoreAdv
 
 /**
  * 参谋团对话的模型用量，按开通汇总（供以后定价）。来源 token_usage：对话主调用按 sessionId 记账，
- * 一份开通一个对话，所以按这份开通的会话加总。谁来接话的辅助调用不挂会话，不在内（量很小）。
+ * 按这份开通的各段对话加总（已删除的对话不在内）。谁来接话的辅助调用不挂会话，不在内（量很小）。
  */
 export async function opsChatUsage(grantId: string): Promise<{ grantId: string; sessionId: string | null; messages: number; inputTokens: number; outputTokens: number; totalTokens: number; costYuan: number }> {
-  const session = await prisma.session.findFirst({ where: { opsGrantId: grantId }, select: { id: true } });
-  if (!session) return { grantId, sessionId: null, messages: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costYuan: 0 };
+  const ids = (await prisma.session.findMany({ where: { opsGrantId: grantId }, orderBy: { createdAt: 'asc' }, select: { id: true } })).map((s) => s.id);
+  if (!ids.length) return { grantId, sessionId: null, messages: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costYuan: 0 };
   const [agg, messages] = await Promise.all([
-    prisma.tokenUsage.aggregate({ where: { sessionId: session.id }, _sum: { inputTokens: true, outputTokens: true, totalTokens: true, costMicros: true } }),
-    prisma.message.count({ where: { sessionId: session.id, role: 'assistant' } }),
+    prisma.tokenUsage.aggregate({ where: { sessionId: { in: ids } }, _sum: { inputTokens: true, outputTokens: true, totalTokens: true, costMicros: true } }),
+    prisma.message.count({ where: { sessionId: { in: ids }, role: 'assistant' } }),
   ]);
   return {
-    grantId, sessionId: session.id, messages,
+    grantId, sessionId: ids[0], messages,
     inputTokens: agg._sum.inputTokens ?? 0, outputTokens: agg._sum.outputTokens ?? 0, totalTokens: agg._sum.totalTokens ?? 0,
     costYuan: Math.round((agg._sum.costMicros ?? 0) / 100) / 10_000,
   };
@@ -146,17 +142,28 @@ const MATERIAL_CHARS = 9000;
 /** 企业资料那几行（参谋团和开通前的诸葛共用）。 */
 async function profileLines(user: Actor): Promise<string[]> {
   const state = await readOnboardingState(user.id);
-  const snap = await profileSnapshot(user, state.answerFactIds);
+  const [snap, extras] = await Promise.all([profileSnapshot(user, state.answerFactIds), profileExtras(user)]);
   const M = ['【企业资料】'];
-  let any = false;
+  const waiting: string[] = [];
   for (const d of BIZ_ITEMS) {
     const it = snap.items.get(d.key);
     if (!it?.value) continue;
-    any = true;
-    M.push(`- ${d.label}：${it.value}${it.status === 'confirmed' ? '' : '（待老板确认）'}`);
+    const sure = it.status === 'confirmed' ? it.value : it.replaces?.value;
+    if (sure) M.push(`- ${d.label}：${sure}`);
+    if (it.status !== 'confirmed') waiting.push(`${d.label}：${it.value}`);
   }
-  if (!any) M.push('（还没有）');
+  for (const e of extras) M.push(`- ${e.label}：${e.value}`);
+  if (M.length === 1) M.push('（还没有）');
+  if (waiting.length) M.push(`【老板还没确认的】（不能当事实用，也不要写进方案和内容；要用先问老板）：${waiting.join('；')}`);
   return M;
+}
+
+/** 开通前那段单独放着，每段对话都看不到它的原文，这里带上老板自己说的最近几句。 */
+async function saidBefore(user: Actor, grantId: string): Promise<string[]> {
+  const conv = await prisma.opsConversation.findUnique({ where: { grantId_key: { grantId, key: 'before' } }, select: { sessionId: true } });
+  if (!conv?.sessionId) return [];
+  const rows = await prisma.message.findMany({ where: { sessionId: conv.sessionId, role: 'user' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 6, select: { contentJson: true } });
+  return rows.reverse().map((r) => ((r.contentJson as { text?: string } | null)?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)).filter(Boolean);
 }
 
 export const isLobbyTurn = (turn: OpsTurn) => turn.grantId.startsWith(LOBBY_PREFIX);
@@ -213,6 +220,8 @@ export async function opsSystemBlock(user: Actor, turn: OpsTurn): Promise<string
   L.push('', loadOpsPrompt('ops-advisor-protocol.md'));
 
   const M: string[] = ['', '======== 材料 ========', ...await profileLines(user)];
+  const before = await saidBefore(user, row.id);
+  if (before.length) M.push('【开通方案前老板说过的】（只当背景，和这次说的不一致时以这次为准）', ...before.map((t) => `- ${t}`));
   M.push('【可以记的企业资料】', BIZ_ITEMS.map((d) => `${d.key}（${d.label}）`).join('、'));
   const form = await userForm(user);
   M.push('【可以记的经营数据】', opsBizDefsFor(form).map((d) => `${d.key}（${opsBizLabel(d, form)}，${d.unit}）`).join('、'));
@@ -398,7 +407,7 @@ async function patchAction(messageId: string, fn: (a: OpsChatAction) => OpsChatA
   });
 }
 
-async function execute(user: Actor, row: OpsPlanGrant, sessionId: string, a: OpsChatAction, note?: string): Promise<string> {
+async function execute(user: Actor, row: OpsPlanGrant, sessionId: string, a: OpsChatAction, note?: string): Promise<string | Pick<OpsChatAction, 'result' | 'profile'>> {
   const p = a.params as Record<string, unknown>;
   switch (a.type) {
     case 'retopic': {
@@ -431,8 +440,16 @@ async function execute(user: Actor, row: OpsPlanGrant, sessionId: string, a: Ops
       return note?.trim().slice(0, 60) || '已提交修改';
     case 'record_profile': {
       const def = bizItemDef(String(p.key))!;
-      await putChatValue(user, def, String(p.value), sessionId);
-      return `已记下「${def.label}」，等你确认`;
+      // 证件号、银行卡号不记（契约 §10.4）。
+      if (maskSensitive(String(p.value)).found.length) return { result: '证件号和银行卡号不会记入资料' };
+      const value = normalizeWriteValue(def, p.value);
+      const noted = await noteChatValue(user, def, value, sessionId, true);
+      if (!noted) return { result: `「${def.label}」已经是这样` };
+      const page = bizGroupOf(def.key).page;
+      return {
+        result: noted.state === 'filled' ? `已填入「${page === 'person' ? '个人资料' : '企业资料'}」` : `「${def.label}」和现在的不一样，请核对`,
+        profile: { key: def.key, label: def.label, value, page, ref: noted.ref, state: noted.state },
+      };
     }
     case 'record_biz': {
       await writeBizForUser(user, String(p.key), { value: Number(p.value), ...(p.month ? { month: p.month } : {}), origin: 'chat', sessionId });
@@ -450,8 +467,8 @@ async function runAction(user: Actor, row: OpsPlanGrant, messageId: string, sess
     ? { ...a, state: 'running', ...(from === 'confirm' ? { decidedAt: now().toISOString() } : {}) } : null));
   if (!claimed) return null;
   try {
-    const result = await execute(user, row, sessionId, claimed, note);
-    return patchAction(messageId, (a) => ({ ...a, state: 'done', result }));
+    const out = await execute(user, row, sessionId, claimed, note);
+    return patchAction(messageId, (a) => ({ ...a, state: 'done', ...(typeof out === 'string' ? { result: out } : out) }));
   } catch (error) {
     const msg = error instanceof OpsPlanError || error instanceof BizProfileError ? error.message : '没做成，请稍后再试';
     return patchAction(messageId, (a) => ({ ...a, state: 'failed', result: msg }));
@@ -484,6 +501,7 @@ export async function decideAction(user: Actor, grantId: string, messageId: stri
   // 没做成的（failed）也能再处理：重试或暂不处理。
   const open = (x: OpsChatAction) => x.state === 'pending' || x.state === 'failed';
   if (a.mode !== 'confirm' || !open(a)) throw new OpsPlanError('这件事已经处理过了', 409, 'OPS_ACTION_SETTLED');
+  if (row.status === 'active' && (await expiredActions(row, [{ at: m.createdAt, action: a }])).size) throw new OpsPlanError('这条建议已过期，不能再确认', 409, 'OPS_ACTION_EXPIRED');
   if (parsed.data.decision === 'reject') {
     const done = await patchAction(m.id, (x) => (open(x) ? { ...x, state: 'rejected', result: null, decidedAt: now().toISOString() } : null));
     if (!done) throw new OpsPlanError('这件事已经处理过了', 409, 'OPS_ACTION_SETTLED');
@@ -533,23 +551,31 @@ export const turnOf = (j: Prisma.JsonValue): OpsTurn | undefined => {
 
 const VIEW_WINDOW = 1000;
 
-export async function opsChatView(user: Actor, grantId: string, q: { advisor?: string; before?: string; limit?: string }): Promise<OpsChatView> {
+export async function opsChatView(user: Actor, grantId: string, q: { conversation?: string; advisor?: string; before?: string; limit?: string }): Promise<OpsChatView> {
   const row = await userGrant(user, grantId);
   const filter = q.advisor && q.advisor !== 'all' ? q.advisor : null;
   if (filter && !isCoreAdvisor(filter)) throw new OpsPlanError('没有这位参谋', 404, 'OPS_ADVISOR_NOT_FOUND');
   const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
-  const session = await opsChatSession(user, row);
-  const rows = await prisma.message.findMany({
+  const conv = await conversationOf(user, row, q.conversation);
+  // 只查看的、换到参谋运行时的不建会话：没有就是空的
+  const sessionId = conv.readOnly || await advisorEnabledFor(row.id) ? conv.sessionId : await sessionOf(user, conv);
+  const session = sessionId ? await prisma.session.findUnique({ where: { id: sessionId }, select: { id: true, activeGenerationId: true } }) : null;
+  const rows = !session ? [] : await prisma.message.findMany({
     where: { sessionId: session.id, role: { in: ['user', 'assistant'] } },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: VIEW_WINDOW, select: MESSAGE_SELECT,
   });
-  const jobs = await prisma.generationJob.findMany({
+  if (session && !q.before) await prisma.session.updateMany({ where: { id: session.id }, data: { lastReadAt: now() } });
+  const jobs = !session ? [] : await prisma.generationJob.findMany({
     where: { sessionId: session.id, userMessageId: { in: rows.filter((r) => r.role === 'user').map((r) => r.id) } },
     select: { userMessageId: true, requestJson: true },
   });
   const turns = new Map<string, OpsTurn>();
   for (const j of jobs) { const t = turnOf(j.requestJson); if (t && j.userMessageId) turns.set(j.userMessageId, t); }
   let all = rows.map((r) => toChatMessage(r, turns));
+  for (const a of await expiredActions(row, all.map((m) => ({ at: m.at, action: m.action })))) a.state = 'expired';
+  const fills = all.flatMap((m) => (m.action?.profile ? [m.action.profile] : []));
+  const fillNow = await chatFillStates(user, fills.map((f) => f.ref));
+  for (const f of fills) f.state = fillNow.get(f.ref) ?? 'undone';
   const pending = new Map<string, number>();
   for (const m of all) {
     if (m.advisor && m.action?.mode === 'confirm' && m.action.state === 'pending') pending.set(m.advisor, (pending.get(m.advisor) ?? 0) + 1);
@@ -562,7 +588,7 @@ export async function opsChatView(user: Actor, grantId: string, q: { advisor?: s
   const page = all.slice(0, limit);
 
   let generating: OpsChatView['generating'] = null;
-  if (session.activeGenerationId) {
+  if (session?.activeGenerationId) {
     const job = await prisma.generationJob.findUnique({ where: { id: session.activeGenerationId }, select: { id: true, status: true, requestJson: true } });
     const t = job && !['completed', 'truncated', 'failed', 'cancelled'].includes(job.status) ? turnOf(job.requestJson) : undefined;
     if (job && t) generating = { generationId: job.id, advisor: t.advisor as OpsAdvisorKey };
@@ -574,7 +600,10 @@ export async function opsChatView(user: Actor, grantId: string, q: { advisor?: s
   const startDate = dateKey(row.startAt!);
   const day = today < startDate ? 0 : Math.round((Date.parse(today) - Date.parse(startDate)) / 86_400_000) + 1;
   return {
-    sessionId: session.id,
+    sessionId: session?.id ?? '',
+    conversationId: conv.id,
+    title: conv.title,
+    readOnly: conv.readOnly,
     header: {
       planName: row.planName,
       stageLine: stage ? `${stage.name} · 第 ${day} 天` : null,

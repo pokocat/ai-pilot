@@ -3,12 +3,14 @@
 // 其余项是 UserFact（biz.* 与两个现有 key）。BrandKit、案卷目标、Profile.stage、company.* 只作为旧数据带出，不往里写。
 // 契约：docs/OPS_PLAN_BUSINESS_PROFILE_CONTRACT.md §2、§3。
 import { createHash } from 'node:crypto';
-import { Prisma, UserFactSourceType, UserFactStatus, type UserFact } from '@prisma/client';
+import { Prisma, UserFactSourceType, UserFactStatus, type BizFinding, type UserFact } from '@prisma/client';
 import type {
-  BizLibraryFile,
-  BizLibraryFileState,
   BizLibraryView,
+  BizMemoEntry,
   BizMemoView,
+  BizPendingItem,
+  BizProfileExtra,
+  BizProfileGroupKey,
   BizProfileItem,
   BizProfileItemKey,
   BizProfileItemStatus,
@@ -22,21 +24,25 @@ import type {
 } from '../../../shared/contracts';
 import { prisma } from '../db.js';
 import {
+  BIZ_GAPS,
   BIZ_ITEMS,
   BIZ_MISSING_ORDER,
   BIZ_SECTIONS,
   BIZ_VALUE_MAX,
+  bizGroup,
+  bizGroupOf,
   bizItemDef,
+  bizLayout,
   businessFormKeyOf,
   businessFormLabel,
   splitMulti,
   type BizItemDef,
 } from '../data/businessProfile.js';
-import { BIZ_CATEGORIES, bizCategoryLabel } from '../data/bizCategories.js';
 import { INDUSTRY_PACKS, GENERIC_INDUSTRY, industryPackByKey, resolveIndustryPack } from '../data/industryPacks.js';
 import { buildMemoryLibrary } from './memoryLibrary.js';
-import { deleteUserMemory, updateOwnMemory } from './memory.js';
-import { getQuota } from './knowledgePipeline.js';
+import { deleteUserMemory, rememberStated, updateOwnMemory } from './memory.js';
+import { libraryView } from './bizLibraryView.js';
+import { maskSensitive } from './sensitive.js';
 import { bestUploadName, displayUploadName } from './uploadName.js';
 
 type Db = Prisma.TransactionClient | typeof prisma;
@@ -77,6 +83,8 @@ interface Loaded {
   answerFactIds: Set<string>;
   sessions: Map<string, { agentKey: string; agentName: string | null }>;
   documents: Map<string, string>;
+  /** 来源文件已删除的：UserFact id → 当时的文件名。 */
+  gone: Map<string, string>;
 }
 
 const FACT_KEYS = [...new Set([...BIZ_ITEMS.map((d) => d.factKey), ...COMPANY_SCALE_KEYS])];
@@ -95,6 +103,9 @@ async function load(db: Db, user: Actor, answerFactIds: string[]): Promise<Loade
     sessionIds.length ? db.session.findMany({ where: { id: { in: sessionIds }, userId: user.id }, select: { id: true, agentKey: true } }) : [],
     documentIds.length ? db.knowledgeItem.findMany({ where: { id: { in: documentIds }, userId: user.id }, select: { id: true, fileName: true, title: true } }) : [],
   ]);
+  const known = new Set(docRows.map((d) => d.id));
+  const orphans = facts.filter((f) => f.sourceType === UserFactSourceType.document && (!f.sourceDocumentId || !known.has(f.sourceDocumentId))).map((f) => f.id);
+  const goneRows = orphans.length ? await db.bizFinding.findMany({ where: { factId: { in: orphans }, userId: user.id }, select: { factId: true, documentName: true } }) : [];
   const agentNames = await agentNameMap(db, sessionRows.map((s) => s.agentKey));
   return {
     tenantName: tenant?.name?.trim() ?? '',
@@ -105,6 +116,7 @@ async function load(db: Db, user: Actor, answerFactIds: string[]): Promise<Loade
     answerFactIds: new Set(answerFactIds),
     sessions: new Map(sessionRows.map((s) => [s.id, { agentKey: s.agentKey, agentName: agentNames.get(s.agentKey) ?? null }])),
     documents: new Map(docRows.map((d) => [d.id, displayUploadName(bestUploadName(d.fileName, d.title))])),
+    gone: new Map(goneRows.map((r) => [r.factId!, r.documentName ?? ''])),
   };
 }
 
@@ -129,6 +141,8 @@ interface Resolved {
   replaces?: { value: string; updatedAt: string | null } | null;
   /** 这一项有没有已确认的值（显示待确认新值时也可能有）。 */
   confirmedValue: string | null;
+  /** 列项的来源记录：对话里「已填入」带的是它，撤销时也认。 */
+  logRef?: string;
 }
 
 function factStatus(f: UserFact): BizProfileItemStatus {
@@ -144,7 +158,9 @@ function factSource(f: UserFact, d: Loaded): BizProfileSource {
     return { kind: 'user', edited: !!f.supersedesId, via: d.answerFactIds.has(f.id) ? 'onboarding' : null, at: iso(f.createdAt) };
   }
   if (f.sourceType === UserFactSourceType.document) {
-    return { kind: 'document', documentId: f.sourceDocumentId, documentName: f.sourceDocumentId ? d.documents.get(f.sourceDocumentId) ?? null : null, at: iso(f.createdAt) };
+    const name = f.sourceDocumentId ? d.documents.get(f.sourceDocumentId) : undefined;
+    if (name !== undefined) return { kind: 'document', documentId: f.sourceDocumentId, documentName: name, at: iso(f.createdAt) };
+    return { kind: 'document', documentId: null, documentName: d.gone.get(f.id) || null, documentDeleted: true, at: iso(f.createdAt) };
   }
   const s = f.sourceSessionId ? d.sessions.get(f.sourceSessionId) : undefined;
   return { kind: 'chat', sessionId: f.sourceSessionId, agentKey: s?.agentKey ?? null, agentName: s?.agentName ?? null, at: iso(f.createdAt) };
@@ -196,6 +212,7 @@ function resolveColumn(def: BizItemDef, d: Loaded): Resolved | null {
   return {
     def, kind: 'column', ref: `col:${def.key}:${hash(col)}`,
     value: col, status: 'confirmed', source, updatedAt: log ? factUpdatedAt(log) : source.at, confirmedValue: col,
+    ...(log ? { logRef: `fact:${log.id}` } : {}),
   };
 }
 
@@ -347,64 +364,6 @@ export function confirmedIndustryKey(s: ProfileSnapshot): string | null {
   return v ? industryDisplay(v).values[0] : null;
 }
 
-// —— 资料库 ——
-
-function extLabel(fileType: string | null, fileName: string): string {
-  const raw = (fileType || fileName.split('.').pop() || '').toLowerCase().replace(/^.*\//, '');
-  const map: Record<string, string> = {
-    docx: 'DOC', doc: 'DOC', xlsx: 'XLS', xls: 'XLS', csv: 'XLS', pptx: 'PPT', ppt: 'PPT',
-    jpeg: 'JPG', jpg: 'JPG', png: 'PNG', pdf: 'PDF', md: 'MD', markdown: 'MD', txt: 'TXT', html: 'HTML',
-    mp4: 'MP4', mp3: 'MP3', m4a: 'M4A', 'vnd.openxmlformats-officedocument.wordprocessingml.document': 'DOC',
-  };
-  return map[raw] ?? (raw ? raw.slice(0, 4).toUpperCase() : '文件');
-}
-
-function fileState(stage: string, status: string): BizLibraryFileState {
-  if (status === 'failed') return 'failed';
-  if (stage === 'confirmed') return 'done';
-  if (stage === 'optimized') return 'pending';
-  return status === 'ready' ? 'new' : 'organizing';
-}
-
-async function libraryView(user: Actor): Promise<BizLibraryView> {
-  const where = { tenantId: user.tenantId, userId: user.id, sourceType: 'upload' };
-  const [rows, grouped, staged, quota] = await Promise.all([
-    prisma.knowledgeItem.findMany({
-      where, orderBy: { createdAt: 'desc' }, take: 200,
-      select: { id: true, fileName: true, title: true, fileType: true, stage: true, status: true, bizCategory: true, batchId: true, error: true, createdAt: true },
-    }),
-    prisma.knowledgeItem.groupBy({ by: ['bizCategory'], where, _count: { _all: true } }),
-    prisma.knowledgeItem.groupBy({ by: ['stage', 'status'], where, _count: { _all: true } }),
-    getQuota({ tenantId: user.tenantId, userId: user.id }),
-  ]);
-  const steps = { new: 0, organizing: 0, pending: 0, done: 0 };
-  for (const g of staged) {
-    const st = fileState(g.stage, g.status);
-    if (st !== 'failed') steps[st] += g._count._all;
-  }
-  const byCat = new Map<string, number>();
-  for (const g of grouped) {
-    const key = g.bizCategory && BIZ_CATEGORIES.some((c) => c.key === g.bizCategory) ? g.bizCategory : 'unknown';
-    byCat.set(key, (byCat.get(key) ?? 0) + g._count._all);
-  }
-  const files: BizLibraryFile[] = rows.map((r) => {
-    const name = displayUploadName(bestUploadName(r.fileName, r.title));
-    const category = r.bizCategory && BIZ_CATEGORIES.some((c) => c.key === r.bizCategory) ? r.bizCategory : 'unknown';
-    return {
-      id: r.id, fileName: name, ext: extLabel(r.fileType, name), category, categoryLabel: bizCategoryLabel(category),
-      state: fileState(r.stage, r.status), extractedCount: null, batchId: r.batchId,
-      error: r.status === 'failed' ? r.error ?? null : null, createdAt: r.createdAt.toISOString(),
-    };
-  });
-  return {
-    steps,
-    categories: BIZ_CATEGORIES.map((c) => ({ key: c.key, label: c.label, count: byCat.get(c.key) ?? 0 })),
-    files,
-    quota,
-    pendingCount: steps.pending,
-  };
-}
-
 // —— 军师记事 ——
 
 const SP_FIELDS: Record<string, { field: 'mainContradiction' | 'positioning' | 'track' | 'stage'; prefix: string }> = {
@@ -438,16 +397,106 @@ async function memoView(user: Actor): Promise<BizMemoView> {
       return { id: e.id, text: e.text, status, source };
     }),
   }));
-  return { total: lib.total, groups, updatedAt: lib.updatedAt, pendingCount };
+  const topics = MEMO_TOPICS.map((t) => ({ key: t.key, title: t.title, hint: t.hint, entries: groups.filter((g) => t.from.includes(g.category)).flatMap((g) => g.entries as BizMemoEntry[]) }));
+  return { total: lib.total, groups, topics, updatedAt: lib.updatedAt, pendingCount };
+}
+
+const MEMO_TOPICS: { key: BizMemoView['topics'][number]['key']; title: string; hint: string; from: MemoryCategoryKey[] }[] = [
+  { key: 'you', title: '关于你', hint: '安排内容和沟通时参考', from: ['founder'] },
+  { key: 'company', title: '关于企业', hint: '选题和分析数据时参考', from: ['company', 'status'] },
+  { key: 'plans', title: '打算', hint: '制定下一阶段计划时参考', from: ['vision', 'strategy'] },
+  { key: 'habits', title: '沟通习惯', hint: '回复和提醒时遵守', from: ['rapport'] },
+];
+
+// —— 从文件整理出来的 ——
+
+/** 目录外的资料、还没核对的条目。文件名用现在的，删了的用当时记下的。 */
+async function findingRows(user: Actor): Promise<(BizFinding & { document: { fileName: string | null; title: string | null; stage: string } | null })[]> {
+  return prisma.bizFinding.findMany({
+    where: { tenantId: user.tenantId, userId: user.id, OR: [{ status: 'pending' }, { status: 'confirmed', itemKey: null }] },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 500,
+    include: { document: { select: { fileName: true, title: true, stage: true } } },
+  });
+}
+
+export function findingSource(f: BizFinding & { document?: { fileName: string | null; title: string | null } | null }): BizProfileSource {
+  if (f.edited && f.status === 'confirmed') return { kind: 'user', edited: true, at: iso(f.decidedAt) };
+  if (f.document) return { kind: 'document', documentId: f.documentId, documentName: displayUploadName(bestUploadName(f.document.fileName, f.document.title)), at: iso(f.createdAt) };
+  return { kind: 'document', documentId: null, documentName: f.documentName, documentDeleted: true, at: iso(f.createdAt) };
+}
+
+/** 确认过的目录外资料（给参谋和制作团看的也是这些）。 */
+export async function profileExtras(user: Actor): Promise<BizProfileExtra[]> {
+  return toExtras(await findingRows(user));
+}
+
+function toExtras(rows: Awaited<ReturnType<typeof findingRows>>): BizProfileExtra[] {
+  return rows.filter((f) => f.status === 'confirmed' && !f.itemKey)
+    .map((f) => ({ id: f.id, group: f.groupKey as BizProfileGroupKey, label: f.label, value: f.value, source: findingSource(f), updatedAt: iso(f.decidedAt ?? f.updatedAt) }));
+}
+
+/** 「诸葛对你的了解」：只拼已确认的内容，不调模型，改了资料马上跟着变。 */
+function profileSummary(snap: ProfileSnapshot, extras: BizProfileExtra[]): BusinessProfileView['summary'] {
+  const used: BizProfileItemKey[] = [];
+  const v = (key: BizProfileItemKey): string => {
+    const raw = snap.confirmed.get(key)?.trim();
+    if (!raw) return '';
+    used.push(key);
+    return (key === 'industry' ? industryDisplay(raw).value : raw).replace(/[。；;\s]+$/, '');
+  };
+  const join = (parts: (string | false)[], end = '。') => { const list = parts.filter(Boolean); return list.length ? list.join('，') + end : ''; };
+  // 资料里常常自带前缀（「开店 3 年」「价格带 18-22 元」「主营面包」），拼句时不能再说一遍
+  const line = (label: string, key: BizProfileItemKey, said?: RegExp) => { const t = v(key); return t && (said?.test(t) ? t : `${label}${t}`); };
+  const text = [
+    join([v('company_name') || v('industry'), v('location'), line('经营 ', 'operating_years', /^(经营|开店|开业|营业|成立|创办|从业|做了|开了)/), line('主营', 'main_offer', /^(主营|主打|主要|经营|提供|销售)/)]),
+    join([line('客户主要是', 'customer_type', /^(客户|客群|顾客|客人|主要)/), line('价格 ', 'price_range', /^(价格|客单|均价|人均|单价)/)]),
+    join([line('最想解决的是', 'top_problem', /^(最想|想解决)/), line('目标是', 'goal', /^目标/)]),
+    join([line('出镜的是', 'presenter'), line('出镜方式：', 'on_camera_style'), line('不出现的画面：', 'avoid_shots')]),
+  ].join('');
+  const at = [...[...snap.items.values()].filter((i) => i.status === 'confirmed').map((i) => i.updatedAt), ...extras.map((e) => e.updatedAt)]
+    .filter((x): x is string => !!x).sort().pop() ?? null;
+  return { text: text || null, count: snap.confirmed.size + extras.length, updatedAt: at, basis: used.map((key) => ({ key, label: bizItemDef(key)!.label })) };
+}
+
+function pendingItems(snap: ProfileSnapshot, library: BizLibraryView, memo: BizMemoView, rows: Awaited<ReturnType<typeof findingRows>>): BizPendingItem[] {
+  const open = rows.filter((f) => f.status === 'pending');
+  const currentOf = (key: string | null, value: string) => {
+    const def = key ? bizItemDef(key) : null;
+    const it = def ? snap.items.get(def.key) : undefined;
+    const cur = def ? snap.confirmed.get(def.key) : undefined;
+    if (!def || !cur || normalizeBizText(cur) === normalizeBizText(value)) return null;
+    return { value: def.key === 'industry' ? industryDisplay(cur).value : cur, updatedAt: (it?.status === 'confirmed' ? it.updatedAt : it?.replaces?.updatedAt) ?? null };
+  };
+  const files = library.files.filter((f) => f.state === 'pending').map((f): BizPendingItem => {
+    const mine = open.filter((x) => x.documentId === f.id);
+    return {
+      kind: 'file', id: f.id, page: 'files', label: null, value: f.fileName, ref: null, current: null,
+      source: { kind: 'document', documentId: f.id, documentName: f.fileName, at: f.createdAt },
+      count: mine.length, conflicts: mine.filter((x) => currentOf(x.itemKey, x.value)).length,
+    };
+  });
+  // 整份还没核对的文件，里面的条目跟着文件走；暂不使用的不提醒。
+  const loose = open.filter((f) => !f.document || f.document.stage === 'confirmed').map((f): BizPendingItem => ({
+    kind: 'finding', id: f.id, page: bizGroup(f.groupKey)?.page ?? 'company', label: f.label, value: f.value, ref: null,
+    current: currentOf(f.itemKey, f.value), source: findingSource(f),
+  }));
+  const items = [...snap.items.values()].filter((i) => i.status === 'pending').map((i): BizPendingItem => ({
+    kind: 'item', id: i.key, page: bizGroupOf(i.key).page, label: i.label, value: i.value ?? '', ref: i.ref, current: i.replaces ?? null, source: i.source,
+  }));
+  const memos = memo.topics.flatMap((t) => t.entries).filter((e) => e.status === 'pending').map((e): BizPendingItem => ({
+    kind: 'memo', id: e.id, page: 'notes', label: null, value: e.text, ref: null, current: null, source: e.source,
+  }));
+  return [...files, ...loose, ...items, ...memos].sort((a, b) => (b.source.at ?? '').localeCompare(a.source.at ?? ''));
 }
 
 // —— 汇总 ——
 
 export async function buildBusinessProfileView(user: Actor, answerFactIds: string[]): Promise<BusinessProfileView> {
-  const [snap, library, memo] = await Promise.all([
+  const [snap, library, memo, rows] = await Promise.all([
     profileSnapshot(user, answerFactIds),
     libraryView(user),
     memoView(user),
+    findingRows(user),
   ]);
   const sections: BizProfileSection[] = BIZ_SECTIONS.map((s) => {
     const items = BIZ_ITEMS.filter((d) => d.section === s.key).map((d) => snap.items.get(d.key)).filter((x): x is BizProfileItem => !!x);
@@ -456,11 +505,16 @@ export async function buildBusinessProfileView(user: Actor, answerFactIds: strin
   const missing: BizProfileMissingItem[] = BIZ_MISSING_ORDER
     .filter((k) => !snap.items.has(k))
     .map((k) => { const d = bizItemDef(k)!; return { key: k, label: d.label, section: d.section, placeholder: d.placeholder ?? '' }; });
-  const pendingTotal = sections.reduce((a, s) => a + s.pendingCount, 0) + library.pendingCount + memo.pendingCount;
+  const extras = toExtras(rows);
+  const pendings = pendingItems(snap, library, memo, rows);
   return {
     companyName: snap.items.get('company_name')?.value ?? null,
-    sections, missing, library, memo, pendingTotal,
+    sections, missing, library, memo, pendingTotal: pendings.length,
     canDiagnose: canDiagnoseFrom(snap),
+    layout: bizLayout(confirmedForms(snap).includes('local_store')),
+    extras, pendings,
+    summary: profileSummary(snap, extras),
+    gaps: BIZ_GAPS.filter((g) => !snap.items.has(g.key)).map((g) => ({ key: g.key, label: bizItemDef(g.key)!.label, reason: g.reason })),
   };
 }
 
@@ -512,11 +566,16 @@ async function activeIn(tx: Prisma.TransactionClient, user: Actor, factKey: stri
   return tx.userFact.findMany({ where: { tenantId: user.tenantId, userId: user.id, factKey, status: { in: ACTIVE } }, orderBy: { createdAt: 'desc' } });
 }
 
-async function createConfirmed(tx: Prisma.TransactionClient, user: Actor, factKey: string, valueText: string, supersedesId: string | null): Promise<UserFact> {
+/** 已确认的值从哪来：用户自己填的、文件里整理出来经用户确认的、用户在对话里直接说的。 */
+interface Origin { type: UserFactSourceType; documentId?: string; sessionId?: string | null }
+const BY_USER: Origin = { type: UserFactSourceType.manual_edit };
+
+async function createConfirmed(tx: Prisma.TransactionClient, user: Actor, factKey: string, valueText: string, supersedesId: string | null, origin: Origin = BY_USER): Promise<UserFact> {
   return tx.userFact.create({
     data: {
       tenantId: user.tenantId, userId: user.id, factKey, valueText,
-      status: UserFactStatus.confirmed, sourceType: UserFactSourceType.manual_edit, sourceMessageIds: [],
+      status: UserFactStatus.confirmed, sourceType: origin.type, sourceMessageIds: [],
+      sourceDocumentId: origin.documentId ?? null, sourceSessionId: origin.sessionId ?? null,
       supersedesId, confidence: 1, confirmedAt: now(),
     },
   });
@@ -526,7 +585,7 @@ async function createConfirmed(tx: Prisma.TransactionClient, user: Actor, factKe
  * 用户填或改（直接已确认）。返回写下（或沿用）的那条记录 id，供建档记「诊断时」。
  * 在调用方事务里执行，调用方负责加锁（lockKey）。
  */
-async function putUserValueTx(tx: Prisma.TransactionClient, user: Actor, def: BizItemDef, text: string): Promise<string> {
+async function putUserValueTx(tx: Prisma.TransactionClient, user: Actor, def: BizItemDef, text: string, origin: Origin = BY_USER): Promise<string> {
   const current = await activeIn(tx, user, def.factKey);
   if (def.column) {
     await writeColumn(tx, user, def, text);
@@ -536,7 +595,7 @@ async function putUserValueTx(tx: Prisma.TransactionClient, user: Actor, def: Bi
       return confirmedLog.id;
     }
     await supersede(tx, current.map((f) => f.id));
-    return (await createConfirmed(tx, user, def.factKey, text, confirmedLog?.id ?? null)).id;
+    return (await createConfirmed(tx, user, def.factKey, text, confirmedLog?.id ?? null, origin)).id;
   }
   const { confirmed, newer } = pickFacts(current);
   if (confirmed && normalizeBizText(confirmed.valueText) === normalizeBizText(text)) {
@@ -545,7 +604,55 @@ async function putUserValueTx(tx: Prisma.TransactionClient, user: Actor, def: Bi
     return confirmed.id;
   }
   await supersede(tx, current.map((f) => f.id));
-  return (await createConfirmed(tx, user, def.factKey, text, (newer ?? confirmed)?.id ?? null)).id;
+  return (await createConfirmed(tx, user, def.factKey, text, (newer ?? confirmed)?.id ?? null, origin)).id;
+}
+
+/** 核对文件时确认的一条：来源记这份文件；用户改过内容的算用户自己填的（删文件时不跟着删）。调用方在同一事务里改条目状态。 */
+export async function putDocumentValueTx(tx: Prisma.TransactionClient, user: Actor, def: BizItemDef, text: string, documentId: string | null): Promise<string> {
+  await lockKey(tx, user.id, def.factKey);
+  return putUserValueTx(tx, user, def, text, documentId ? { type: UserFactSourceType.document, documentId } : BY_USER);
+}
+
+/** 这几项现在的已确认内容（核对页用来提示「和现在的不一样」）。 */
+export async function currentValues(user: Actor): Promise<Map<BizProfileItemKey, { value: string; updatedAt: string | null; source: BizProfileSource }>> {
+  const d = await load(prisma, user, []);
+  const out = new Map<BizProfileItemKey, { value: string; updatedAt: string | null; source: BizProfileSource }>();
+  for (const def of BIZ_ITEMS) {
+    const r = resolveItem(def, d);
+    if (!r?.confirmedValue) continue;
+    const old = r.status === 'confirmed' ? null : pickFacts(activeFacts(d, def.factKey)).confirmed;
+    out.set(def.key, {
+      value: def.key === 'industry' ? industryDisplay(r.confirmedValue).value : r.confirmedValue,
+      updatedAt: r.status === 'confirmed' ? r.updatedAt : r.replaces?.updatedAt ?? null,
+      source: r.status === 'confirmed' ? r.source : old ? factSource(old, d) : { kind: 'synced', at: null },
+    });
+  }
+  return out;
+}
+
+/** 删文件时选了「一起删除」：去掉由它填入、现在还在用的内容。 */
+export async function dropDocumentFacts(tx: Prisma.TransactionClient, user: Actor, documentId: string): Promise<number> {
+  const rows = await tx.userFact.findMany({ where: { tenantId: user.tenantId, userId: user.id, sourceDocumentId: documentId, status: { in: ACTIVE } } });
+  for (const f of rows) {
+    await lockKey(tx, user.id, f.factKey);
+    const def = BIZ_ITEMS.find((d) => d.factKey === f.factKey);
+    if (def?.column && f.status === UserFactStatus.confirmed && normalizeBizText(columnValue(def, await load(tx, user, []))) === normalizeBizText(f.valueText)) await writeColumn(tx, user, def, null);
+    await tx.userFact.update({ where: { id: f.id }, data: { status: UserFactStatus.rejected, rejectedAt: now() } });
+  }
+  return rows.length;
+}
+
+/** 记下的那条现在怎么样了（对话里「已填入」那行用）。 */
+export async function chatFillStates(user: Actor, refs: string[]): Promise<Map<string, 'filled' | 'pending' | 'undone'>> {
+  const ids = refs.map((r) => r.replace(/^fact:/, ''));
+  const rows = ids.length ? await prisma.userFact.findMany({ where: { id: { in: ids }, userId: user.id }, select: { id: true, status: true } }) : [];
+  const out = new Map<string, 'filled' | 'pending' | 'undone'>();
+  for (const r of rows) {
+    if (r.status === UserFactStatus.rejected) out.set(`fact:${r.id}`, 'undone');
+    else if (r.status === UserFactStatus.pending || r.status === UserFactStatus.asserted) out.set(`fact:${r.id}`, 'pending');
+    else out.set(`fact:${r.id}`, 'filled'); // 已确认，或之后又改成了别的
+  }
+  return out;
 }
 
 export async function putUserValue(user: Actor, def: BizItemDef, text: string): Promise<string> {
@@ -564,27 +671,42 @@ export async function putUserValues(user: Actor, entries: Array<[BizItemDef, str
 
 /** 对话里随口说的：记成待确认，不动已确认值和列。sessionId：老对话的会话；参谋运行时没有会话，传 null。 */
 export async function putChatValue(user: Actor, def: BizItemDef, text: string, sessionId: string | null): Promise<void> {
-  await prisma.$transaction(async (tx) => {
+  await noteChatValue(user, def, text, sessionId, false);
+}
+
+/**
+ * stated = 用户在对话里直接说的（参谋的 record_profile）：这一项原来没有内容就直接填入，和现在的不一样才等确认。
+ * 返回写下的那条；和现在的内容一样就什么都不写，返回 null。
+ */
+export async function noteChatValue(user: Actor, def: BizItemDef, text: string, sessionId: string | null, stated: boolean): Promise<{ ref: string; state: 'filled' | 'pending' } | null> {
+  return prisma.$transaction(async (tx) => {
     await lockKey(tx, user.id, def.factKey);
+    // 经营形态要对得上目录才算填好，对不上的等用户确认时改。
+    if (stated && (def.multi !== 'forms' || formsOf(text).length) && !(await resolveInTx(tx, user, def))) {
+      const id = await putUserValueTx(tx, user, def, text, { type: UserFactSourceType.user_message, sessionId });
+      return { ref: `fact:${id}`, state: 'filled' as const };
+    }
     const current = await activeIn(tx, user, def.factKey);
     const same = current.find((f) => normalizeBizText(f.valueText) === normalizeBizText(text));
     if (same) {
       await tx.userFact.update({ where: { id: same.id }, data: { reinforcedAt: now() } });
-      return;
+      // 已经是确认过的内容：没有新填什么，不给撤销，免得把用户自己填的撤掉。
+      return same.status === UserFactStatus.confirmed ? null : { ref: `fact:${same.id}`, state: 'pending' as const };
     }
     if (def.column) {
       const d = await load(tx, user, []);
-      if (normalizeBizText(columnValue(def, d)) === normalizeBizText(text)) return;
+      if (normalizeBizText(columnValue(def, d)) === normalizeBizText(text)) return null;
     }
     // 旧的待确认（还没人看过的推断）被这句新说法替代；已确认值保持不动。
     await supersede(tx, current.filter((f) => f.status !== UserFactStatus.confirmed).map((f) => f.id));
-    await tx.userFact.create({
+    const row = await tx.userFact.create({
       data: {
         tenantId: user.tenantId, userId: user.id, factKey: def.factKey, valueText: text,
         status: UserFactStatus.pending, sourceType: UserFactSourceType.user_message, sourceMessageIds: [],
         sourceSessionId: sessionId, confidence: 1,
       },
     });
+    return { ref: `fact:${row.id}`, state: 'pending' as const };
   });
 }
 
@@ -617,7 +739,7 @@ export async function deleteItem(user: Actor, def: BizItemDef, ref: string): Pro
     await lockKey(tx, user.id, def.factKey);
     const r = await resolveInTx(tx, user, def);
     if (!r) throw new BizProfileError('这一项已经没有内容了', 404, 'BIZ_PROFILE_ITEM_NOT_FOUND');
-    if (r.ref !== ref) throw new BizProfileError('这一项刚刚有变化，请刷新后再试', 409, 'BIZ_PROFILE_ITEM_CHANGED');
+    if (r.ref !== ref && r.logRef !== ref) throw new BizProfileError('这一项刚刚有变化，请刷新后再试', 409, 'BIZ_PROFILE_ITEM_CHANGED');
     if (r.kind === 'legacy') {
       await tx.userFact.create({
         data: {
@@ -638,6 +760,34 @@ export async function deleteItem(user: Actor, def: BizItemDef, ref: string): Pro
 }
 
 // —— 军师记事的写 ——
+
+/** 「诸葛记下的」给参谋和制作团看的部分：对话里提到、资料项装不下的事。新的在前。 */
+export async function profileNotes(user: Actor, take = 40): Promise<{ text: string; confirmed: boolean }[]> {
+  const rows = await prisma.memory.findMany({
+    where: { tenantId: user.tenantId, userId: user.id, category: { not: null }, OR: [{ expiresAt: null }, { expiresAt: { gt: now() } }] },
+    orderBy: { createdAt: 'desc' }, take, select: { text: true, confirmedAt: true },
+  });
+  return rows.map((r) => ({ text: r.text, confirmed: !!r.confirmedAt }));
+}
+
+/**
+ * 用户在对话里让记的一件事。说的是某个资料项（name 对得上目录）就填那一项：原来没有直接填入，和现在的不一样等他核对；
+ * 其余的记进「诸葛记下的」。同一句再记一次不会多出一条。
+ */
+export async function rememberFromChat(user: Actor, input: { name?: string; text: string; habit?: boolean }): Promise<{ state: 'filled' | 'pending' | 'same' | 'noted'; label: string | null }> {
+  const text = input.text.replace(/\s+/g, ' ').trim();
+  if (!text) throw new BizProfileError('内容不能为空', 400, 'BIZ_PROFILE_EMPTY_VALUE');
+  if ([...text].length > BIZ_VALUE_MAX) throw new BizProfileError(`内容太长，最多 ${BIZ_VALUE_MAX} 字`, 400, 'BIZ_PROFILE_VALUE_TOO_LONG');
+  if (maskSensitive(text).found.length) throw new BizProfileError('证件号和银行卡号不会记入资料', 400, 'BIZ_PROFILE_SENSITIVE');
+  const name = input.name?.trim();
+  const def = name ? BIZ_ITEMS.find((d) => d.label === name || d.key === name) : undefined;
+  if (def) {
+    const noted = await noteChatValue(user, def, normalizeWriteValue(def, text), null, true);
+    return { state: noted?.state ?? 'same', label: def.label };
+  }
+  await rememberStated({ tenantId: user.tenantId, userId: user.id, agentKey: 'general', category: input.habit ? 'rapport' : 'company', text });
+  return { state: 'noted', label: null };
+}
 
 async function assertMemo(user: Actor, id: string): Promise<void> {
   if (SP_FIELDS[id]) return;

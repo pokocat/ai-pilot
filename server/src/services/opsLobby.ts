@@ -1,7 +1,7 @@
 // 运营方案开通前的诸葛对话（网页左栏，画板 1.1–2.3）。契约 docs/OPS_PLAN_SEGMENT5_CONTRACT.md §11。
 // 固定的话术和按钮（开场、六个经营形态、诊断中、诊断后的三个去向、方案市场和开通页的说明）由前端照画板写；
 // 这里只管老板自由提问：只有诸葛、带企业资料和诊断做上下文、流式、每天限条数、不要求军师套餐、不扣 token 额度。
-// 开通时这个会话并进参谋团对话（opsPlanGrant.applyInTx）。
+// 开通时这段对话归到那份开通下，单独一段、只能查看（opsPlanGrant.attachLobby）；方案到期后再来问，另开新的一段。
 import type { Session } from '@prisma/client';
 import { z } from 'zod';
 import type { OpsLobbyView } from '../../../shared/contracts';

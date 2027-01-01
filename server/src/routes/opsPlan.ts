@@ -22,7 +22,9 @@ import { weekFillView, writeWeekFill } from '../services/opsWeekFill.js';
 import { generateComments } from '../services/opsComments.js';
 import { bizRows, confirmBizForUser, writeBizForUser } from '../services/opsBiz.js';
 import { BIZ_IMPORT_MAX_BYTES, bizImportView, bizImportsView, processBizImport, startBizImport } from '../services/opsBizImport.js';
-import { assertChatLeft, countChat, decideAction, existingTurn, opsChatSession, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
+import { deleteConversation, dropEmptyConversation, listConversations, patchConversation, sessionOf, touchSession, writableConversation } from '../services/opsConversation.js';
+import { opsPendingView, pendingByConversation } from '../services/opsPending.js';
+import { assertChatLeft, countChat, decideAction, existingTurn, opsChatView, requireJunshiPlan, routeAdvisor } from '../services/opsChat.js';
 import {
   advisorMessagesView, advisorQuickAsksView, advisorTasksView, advisorWeekFilled, decideAdvisor, feedbackAdvisorMessage, readAdvisorMessages, sendAdvisorMessage,
 } from '../services/advisorRuntime.js';
@@ -43,6 +45,7 @@ const chatSendSchema = z.object({
   clientRequestId: z.string().trim().min(1).max(128),
   refs: z.array(z.unknown()).max(9).optional(),
   to: z.enum(OPS_CORE_ADVISORS).optional(),
+  conversation: z.string().trim().min(1).max(64).optional(),
 });
 
 /**
@@ -76,13 +79,14 @@ async function autoReviewAfterFill(user: { id: string; tenantId: string }, grant
 /** 参谋团对话和开通前的诸葛对话共用：建单 → 同一套 SSE（多一个 advisor 事件）。onNew = 真建了新的一轮（重发接回原来那轮不算）。 */
 async function streamOpsTurn(
   reply: FastifyReply, user: { id: string; tenantId: string }, sessionId: string,
-  msg: { text: string; clientRequestId: string; refs?: MessageRef[] }, turn: OpsTurn, onNew?: () => Promise<void>,
+  msg: { text: string; clientRequestId: string; refs?: MessageRef[] }, turn: OpsTurn, onNew?: () => Promise<void>, conversationId?: string,
 ): Promise<void> {
   const created = await enqueueDurableGeneration(user, { text: msg.text, clientRequestId: msg.clientRequestId, sessionId, refs: msg.refs }, undefined, undefined, turn);
   if (!created.attached && onNew) await onNew();
+  await touchSession(sessionId);
   setupGenerationSSE(reply);
   reply.raw.write(`event: generation\ndata: ${JSON.stringify({ generationId: created.job.id, sessionId: created.job.sessionId, attached: created.attached, status: created.job.status, phase: created.job.phase, snapshotVersion: created.job.snapshotVersion })}\n\n`);
-  reply.raw.write(`event: advisor\ndata: ${JSON.stringify({ advisor: turn.advisor, to: turn.to, handoff: turn.handoff })}\n\n`);
+  reply.raw.write(`event: advisor\ndata: ${JSON.stringify({ advisor: turn.advisor, to: turn.to, handoff: turn.handoff, ...(conversationId ? { conversationId } : {}) })}\n\n`);
   reply.raw.write(`event: meta\ndata: ${JSON.stringify({ kind: created.kind, refNotices: created.refNotices, generationId: created.job.id })}\n\n`);
   await pipeGenerationSSE(reply, created.job.id, { compatibilityEvents: true });
   if (!reply.raw.writableEnded && !reply.raw.destroyed) reply.raw.end();
@@ -426,9 +430,43 @@ export async function opsPlanRoutes(app: FastifyInstance) {
     } catch (error) { return opsStreamFail(reply, error); }
   });
 
+  // —— 军师对话（多段，2026-12-31）：列表、搜索、改名、置顶、删除。读和发仍走各自的消息接口，带 conversation ——
+
+  app.get<{ Querystring: { q?: string; cursor?: string; limit?: string } }>('/ops-plan/conversations', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await listConversations(await userOf(req), req.query ?? {}, pendingByConversation);
+    } catch (error) { return fail(reply, error); }
+  });
+  // 微信小程序的 wx.request 发不了 PATCH，同一个处理也接受 PUT；两种写法都只改传来的字段
+  app.route<{ Params: { id: string } }>({
+    method: ['PATCH', 'PUT'], url: '/ops-plan/conversations/:id',
+    handler: async (req, reply) => {
+      try {
+        await requireOn(404);
+        return await patchConversation(await userOf(req), req.params.id, req.body);
+      } catch (error) { return fail(reply, error); }
+    },
+  });
+  app.delete<{ Params: { id: string } }>('/ops-plan/conversations/:id', async (req, reply) => {
+    try {
+      await requireOn(404);
+      const user = await userOf(req);
+      await deleteConversation(user, req.params.id);
+      await recordAudit({ tenantId: user.tenantId, userId: user.id, action: 'user.opsplan.conversation.delete', payload: { conversationId: req.params.id } });
+      return { ok: true };
+    } catch (error) { return fail(reply, error); }
+  });
+  app.get<{ Params: { id: string } }>('/ops-plan/grants/:id/pending', async (req, reply) => {
+    try {
+      await requireOn(404);
+      return await opsPendingView(await userOf(req), req.params.id);
+    } catch (error) { return fail(reply, error); }
+  });
+
   // —— 第五段：参谋团对话与参谋团页（docs/OPS_PLAN_SEGMENT5_CONTRACT.md） ——
 
-  app.get<{ Params: { id: string }; Querystring: { advisor?: string; before?: string; limit?: string } }>('/ops-plan/grants/:id/chat', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { conversation?: string; advisor?: string; before?: string; limit?: string } }>('/ops-plan/grants/:id/chat', async (req, reply) => {
     try {
       await requireOn(404);
       return await opsChatView(await userOf(req), req.params.id, req.query ?? {});
@@ -445,13 +483,19 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       const parsed = chatSendSchema.safeParse(req.body ?? {});
       if (!parsed.success) throw new OpsPlanError(parsed.error.issues[0]?.message ?? '参数不合法', 400, 'BAD_REQUEST');
       const body = parsed.data;
-      const session = await opsChatSession(user, row);
-      let turn = await existingTurn(user.id, body.clientRequestId);
-      if (!turn) {
-        await assertChatLeft(row);
-        turn = { ...await routeAdvisor(row.id, body.text, body.to ?? null), billJunshi: await requireJunshiPlan() };
+      if (await advisorEnabledFor(row.id)) throw new OpsPlanError('这份方案已换到新的参谋团，请刷新页面', 409, 'ADVISOR_ENABLED');
+      const { row: conv, created } = await writableConversation(user, row, body.conversation, body);
+      try {
+        let turn = await existingTurn(user.id, body.clientRequestId);
+        if (!turn) {
+          await assertChatLeft(row);
+          turn = { ...await routeAdvisor(row.id, body.text, body.to ?? null), billJunshi: await requireJunshiPlan() };
+        }
+        await streamOpsTurn(reply, user, await sessionOf(user, conv), { text: body.text, clientRequestId: body.clientRequestId, refs: body.refs as MessageRef[] | undefined }, turn, () => countChat(row.id), conv.id);
+      } catch (error) {
+        if (created) await dropEmptyConversation(conv.id).catch(() => undefined);
+        throw error;
       }
-      await streamOpsTurn(reply, user, session.id, { text: body.text, clientRequestId: body.clientRequestId, refs: body.refs as MessageRef[] | undefined }, turn, () => countChat(row.id));
       return;
     } catch (error) { return opsStreamFail(reply, error); }
   });
@@ -473,7 +517,7 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       return await sendAdvisorMessage(await userOf(req), req.params.id, req.body);
     } catch (error) { return fail(reply, error); }
   });
-  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string; limit?: string; changedSince?: string } }>('/ops-plan/grants/:id/advisor/messages', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string; limit?: string; changedSince?: string; conversation?: string } }>('/ops-plan/grants/:id/advisor/messages', async (req, reply) => {
     try {
       await requireOn(404);
       return await advisorMessagesView(await userOf(req), req.params.id, req.query ?? {});
@@ -506,10 +550,10 @@ export async function opsPlanRoutes(app: FastifyInstance) {
       return out;
     } catch (error) { return fail(reply, error); }
   });
-  app.get<{ Params: { id: string } }>('/ops-plan/grants/:id/advisor/tasks', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { status?: string; q?: string; conversation?: string; cursor?: string; limit?: string } }>('/ops-plan/grants/:id/advisor/tasks', async (req, reply) => {
     try {
       await requireOn(404);
-      return await advisorTasksView(await userOf(req), req.params.id);
+      return await advisorTasksView(await userOf(req), req.params.id, req.query ?? {});
     } catch (error) { return fail(reply, error); }
   });
 

@@ -92,7 +92,7 @@ export async function buildClientUnderstanding(user: UserForUnderstanding): Prom
       take: 4,
     }),
     prisma.knowledgeItem.findMany({
-      where: { tenantId: user.tenantId, userId: user.id },
+      where: { tenantId: user.tenantId, userId: user.id, OR: [{ stage: 'confirmed' }, { extractState: null }] },
       orderBy: { createdAt: 'desc' },
       take: 6,
     }),

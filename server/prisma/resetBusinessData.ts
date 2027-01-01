@@ -34,6 +34,7 @@ export async function resetBusinessData(prisma: PrismaClient): Promise<void> {
   await prisma.advisorFeedback.deleteMany();
   await prisma.advisorMemorial.deleteMany();
   await prisma.advisorTask.deleteMany();
+  await prisma.opsConversation.deleteMany();
   await prisma.opsBizImport.deleteMany();
   await prisma.monthlyCreditGrant.deleteMany();
   await prisma.tokenQuotaAdjustment.deleteMany();
@@ -70,6 +71,7 @@ export async function resetBusinessData(prisma: PrismaClient): Promise<void> {
   await prisma.message.deleteMany();
   await prisma.reportVersion.deleteMany();
   await prisma.reportDoc.deleteMany();
+  await prisma.bizFinding.deleteMany();
   await prisma.knowledgeChunk.deleteMany();
   await prisma.knowledgeItem.deleteMany();
   await prisma.deliverable.deleteMany();

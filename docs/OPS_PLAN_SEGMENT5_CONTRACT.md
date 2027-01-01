@@ -22,15 +22,17 @@
 
 ## 2. 对话
 
-### 2.1 一份开通一个对话
+### 2.1 读对话
 
-`GET /api/ops-plan/grants/:id/chat?advisor=all|<key>&before=<messageId>&limit=30` → `OpsChatView`（第一次调用时建好这份开通的对话：`Session.opsGrantId = grantId`）。`before` 是上一页最旧一条的 id，往前翻。
+一份开通可以有多段对话（2026-12-31，第 12 节）。下面几个接口不带 `conversation` 时都是「日常安排」。
+
+`GET /api/ops-plan/grants/:id/chat?conversation=<对话 id>&advisor=all|<key>&before=<messageId>&limit=30` → `OpsChatView`（「日常安排」的会话第一次读时建好：`Session.opsGrantId = grantId`）。`before` 是上一页最旧一条的 id，往前翻。
 
 ```ts
 type OpsAdvisorKey = 'jun' | 'bian' | 'ip' | 'grow' | 'copy' | 'strat' | 'ops' | 'poster' | 'promo' | 'brand' | 'model' | 'fund' | 'org';
 interface OpsAdvisorCard { key: OpsAdvisorKey; name: string; role: string; title: string; skills: string; duty: string; tier: 'core' | 'plus' | 'data' }
 interface OpsChatView {
-  sessionId: string;
+  sessionId: string; conversationId: string; title: string; readOnly: boolean;
   header: { planName: string; stageLine: string | null; diagnosed: boolean; sellJunshiPlan: false };
   advisors: (OpsAdvisorCard & { pending: number })[];   // core 五位，pending = 待你处理的条数（画板标签上的数字）
   specialists: OpsSpecialistCard[];                      // 第 6 节
@@ -70,11 +72,11 @@ interface OpsChatMessage {
 `POST /api/ops-plan/grants/:id/chat`（SSE，`Cache-Control: no-cache, no-transform`），body `OpsChatSend`：
 
 ```ts
-{ text: string; clientRequestId: string; refs?: MessageRef[]; to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy' }
+{ text: string; clientRequestId: string; refs?: MessageRef[]; to?: 'jun' | 'bian' | 'ip' | 'grow' | 'copy'; conversation?: string }
 ```
 
-- 写进这份开通的对话（不用传 sessionId）。`to` 只能是 core 五位，其他 400；要找专项参谋走第 6 节。开通已撤销 409 `OPS_PLAN_REVOKED`；今天的条数用完 429 `OPS_CHAT_DAILY_LIMIT`（第 10 节）。
-- SSE 事件和 `/generate` 一样（`generation`、`meta`、`snapshot`、`token`、`chat`、`done`……），在 `generation` 之后多一个 `event: advisor`，`data: { advisor, to, handoff }`，前端据此显示「XX 正在思考」。流式的 `token` 是原文，从 `<ops>` 开始不要显示；`chat` 事件和落库的正文已经去掉了协议块。
+- 写进 `conversation` 那段对话（不用传 sessionId）；`'new'` 新开一段，见第 12 节。`to` 只能是 core 五位，其他 400；要找专项参谋走第 6 节。开通已撤销 409 `OPS_PLAN_REVOKED`；今天的条数用完 429 `OPS_CHAT_DAILY_LIMIT`（第 10 节）。
+- SSE 事件和 `/generate` 一样（`generation`、`meta`、`snapshot`、`token`、`chat`、`done`……），在 `generation` 之后多一个 `event: advisor`，`data: { advisor, to, handoff, conversationId }`，前端据此显示「XX 正在思考」。流式的 `token` 是原文，从 `<ops>` 开始不要显示；`chat` 事件和落库的正文已经去掉了协议块。
 - 一次只有一位参谋在想：同一对话已有在途回答时照现有规则 409 `GENERATION_IN_PROGRESS`（带 `generationId`，可用 `/api/generations/:id/stream` 接回）。
 - 同一 `clientRequestId` 重发：接回原来那一轮，参谋不重新分配，也不再记一条。
 - **谁能用**：运营方案在期内即可，默认不要求军师套餐、不扣军师 token 额度；可由开关切成要求（第 10 节）。为此套餐禁写闸对 `/api/ops-plan/` 下的写接口放行「有生效中、未到期的开通」的用户；第三、四段的回填、出选题等写接口也一并受益（此前只买运营方案的用户会被 403 `PLAN_REQUIRED` 拦）。
@@ -263,6 +265,13 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
 | `OPS_ACTION_NOT_FOUND` | 404 | 这条消息没有动作 |
 | `OPS_SPECIALIST_CLOSED` | 409 | 专项参谋没开放 |
 | `OPS_PLAN_REVOKED` | 409 | 开通已撤销 |
+| `OPS_PLAN_EXPIRED` | 409 | 方案已到期，对话只能查看 |
+| `OPS_CONVERSATION_NOT_FOUND` | 404 | 这段对话不存在、已删除，或不是这份开通的 |
+| `OPS_CONVERSATION_READONLY` | 409 | 这段对话只能查看（开通方案前的、换到参谋运行时之前的） |
+| `OPS_CONVERSATION_FIXED` | 409 | 「日常安排」不能改名、置顶、删除 |
+| `OPS_CONVERSATION_BUSY` | 409 | 正在回复，或还有 `openTasks` 件事没做完，不能删除 |
+| `OPS_ACTION_EXPIRED` | 409 | 建议说的那件事已经变了，或放了 7 天，不能再确认 |
+| `ADVISOR_ENABLED` | 409 | 这份开通已换到参谋运行时，老对话接口不再收消息 |
 
 ## 8. 小程序
 
@@ -320,7 +329,7 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
 
 - 一位用户一个开通前的对话：`session.opsGrantId = "lobby:<userId>"`。现有会话列表和搜索按 `opsGrantId` 为空过滤，所以不会出现；`/generate` 也写不进去。
 - 每一轮的 `generation_job.requestJson.ops` 冻结 `{ grantId:'lobby:<userId>', advisor:'jun', lobby:{ page, plans } }`。
-- **开通时**（开通通知落地或挂起单领取，同一事务里），这个会话改成这份开通的参谋团对话：`opsGrantId` 改成开通 id，标题改成方案名。开通后 `GET …/grants/:id/chat` 的前面就是开通前的问答（画板 3.1：同一个对话接着往下）。画板 3.1 里第 1 天诸葛和参谋们的欢迎话不在这次范围。
+- **开通时**（开通通知落地或挂起单领取，同一事务里），这个会话的 `opsGrantId` 改成开通 id，在对话列表里是「开通方案前」的一段，只能查看（2026-12-31 改；以前是并进主对话接着往下）。「日常安排」从头开始，参谋的材料里带上老板开通前说过的最近 6 句（`opsChat.saidBefore`），出选题时照旧看得到。方案到期后再来问，另开新的一段。画板 3.1 里第 1 天诸葛和参谋们的欢迎话不在这次范围。
 - 守卫 `test/opsPlanSegment5.test.ts`「开通前的诸葛对话」。
 
 ### 11.4 带图片和资料（2026-12-17，用户要求）
@@ -331,3 +340,23 @@ POST {OPS_STUDIO_API_BASE}/api/s2s/ops-plan/consult-charges/{messageId}/release 
 - **追问也带全文**：这段对话里最近一批资料（往回 10 条以内），后面没再带资料的话，也把全文给诸葛和参谋，不只靠检索到的片段。
 - **历史**：`OpsChatMessage.refs` 带回老板这条带的附件（参谋团老对话的 `GET …/grants/:id/chat` 同样有），没带就没有这个字段。
 - `refs` 里出现图片、资料以外的种类回 400。
+
+## 12. 多段对话和历史（2026-12-31，用户确认的设计稿「历史」）
+
+以前一份开通只有一段对话，换个话题也带着前文，开通前的问答找不到。现在：
+
+- **有哪几段**：`日常安排`（固定一段，系统排的事、没指定对话的消息都在这里，不能改名、置顶、删除）、老板新建的、`开通方案前`（只能查看）。一段对话只带自己的前文；企业资料、计划、每天的条数各段共用。
+- **新建**：没有「建一段空对话」的接口。发第一条时带 `conversation: 'new'`，标题取第一句话（最多 18 个字），返回里给对话 id（老对话在 SSE 的 `advisor` 事件，参谋运行时在 `AdvisorSendResult.conversationId`）。同一个 `clientRequestId` 重发还是同一段。第一条没发成（条数用完、审核没过、额度不够）不留空对话。
+- **只能查看**：方案到期或撤销、开通方案前那段、换到参谋运行时之前的老对话。到期后没有军师套餐也能改名、删除、标已读。
+
+| 接口 | 说明 |
+|---|---|
+| `GET /ops-plan/conversations?q=&cursor=&limit=` | 本人全部对话 `OpsConversationsView`。顺序：日常安排、置顶、其余按最后一条消息的时间、开通方案前、以前的方案。`group` 由服务端按北京时间分好。`q` 搜标题和内容，标题命中的在前，内容命中带前后文 |
+| `PATCH /ops-plan/conversations/:id` | `{ title?, pinned? }`，标题 1 到 30 个字；小程序发不了 PATCH，用 PUT，含义相同 |
+| `DELETE /ops-plan/conversations/:id` | 内容真删，不能恢复；安排过的任务、批复记录和作品保留。正在回复或还有没做完的事时 409 `OPS_CONVERSATION_BUSY`。制作团的任务在制作团服务，客户端删之前先看它 `GET /tasks` 的 `chats` |
+| `GET /ops-plan/grants/:id/pending` | 智囊团这边等老板确认的 `OpsPendingView`：待批奏折和「先问你」的建议，各带在哪段对话。各端的数字只把它和制作团、声量AI 的相加，不自己数 |
+
+- **建议过期**：`confirm` 的建议，说的那条内容已开始制作或不在计划里、调整已经采纳、那一周已过、方案到期，或放了 7 天，读出来是 `state: 'expired'`，不算进待确认，再点回 409 `OPS_ACTION_EXPIRED`。只在读的时候算，不改原消息（`services/opsActionExpiry.ts`）。
+- **参谋运行时**：发消息、读消息流、标已读都收 `conversation`；`lastSeq`、`unread`、`activity` 只算那一段，`seq` 和 `rev` 仍按整份开通连续。每段对话一条流程（`advisor-chat-<开通>[-<对话>]`），互不排队。从对话里安排的事记着来源，过程和结果都写回那一段；那段已删除时结果写到「日常安排」。`GET …/advisor/tasks` 加了 `status`、`q`、`conversation`、`cursor`、`limit` 和各状态的数量。
+- **存储**：表 `ops_conversation` 只记有哪几段、叫什么、对应哪个会话，消息不搬家。升级不用迁移：第一次读到时按现有会话补登记（`opsConversation.ensure`，锁 `opsconv:<userId>`）。删除后留一行墓碑，任务据此知道来源已删除。
+- 守卫 `test/opsPlanSegment5.test.ts`「军师多段对话」、`advisor/test/advisor.test.ts`「多段对话」。

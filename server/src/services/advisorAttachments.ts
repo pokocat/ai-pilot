@@ -83,9 +83,9 @@ export function textMaterial(texts: { name: string; text: string }[]): string | 
 export interface AttachmentMaterial { text: string | null; imageTokens: number }
 
 /** 这条没带资料时，往前 10 条老板的话里最近一批资料（含长文字附件）：追问也要看得到全文，规则同老对话的 earlierDocRefs。 */
-async function earlierDocs(grantId: string, seq: number) {
+async function earlierDocs(grantId: string, conversationId: string | null, seq: number) {
   const rows = await prisma.advisorMessage.findMany({
-    where: { grantId, from: 'boss', seq: { lt: seq } }, orderBy: { seq: 'desc' }, take: 10, select: { metaJson: true },
+    where: { grantId, conversationId, from: 'boss', seq: { lt: seq } }, orderBy: { seq: 'desc' }, take: 10, select: { metaJson: true },
   });
   return rows.map((r) => ({ refs: refsOf(r.metaJson).filter((x) => x.kind === 'knowledge'), texts: textsOf(r.metaJson) }))
     .find((r) => r.refs.length || r.texts.length) ?? null;
@@ -97,7 +97,7 @@ export async function advisorAttachmentMaterial(grantId: string, seq: number): P
   if (!row || row.from !== 'boss') return { text: null, imageTokens: 0 };
   let refs = refsOf(row.metaJson);
   let texts = textsOf(row.metaJson);
-  const carried = refs.some((r) => r.kind === 'knowledge') || texts.length ? null : await earlierDocs(grantId, seq);
+  const carried = refs.some((r) => r.kind === 'knowledge') || texts.length ? null : await earlierDocs(grantId, row.conversationId, seq);
   if (carried) { refs = [...refs, ...carried.refs]; texts = carried.texts; }
   if (!refs.length && !texts.length) return { text: null, imageTokens: 0 };
   const g = await prisma.opsPlanGrant.findUnique({ where: { id: grantId }, select: { userId: true, tenantId: true } });

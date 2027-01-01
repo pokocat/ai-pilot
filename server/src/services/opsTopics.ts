@@ -122,14 +122,12 @@ async function reserveTopicRun(grantId: string): Promise<void> {
 // —— 给模型看的 ——
 
 /**
- * 老板在这份开通的对话里自己发的话（含开通前跟诸葛说的，开通时并进来了），最近 10 条、每条 120 字。
+ * 老板在这份开通的各段对话里自己发的话（含开通前跟诸葛说的），最近 10 条、每条 120 字。
  * 2026-12-09 三边联调：老板只在对话里说过做美甲，资料行业是「美业」，选题写成了美发。
  */
 export async function bossSaid(user: Actor, grantId: string): Promise<string[]> {
-  const session = await prisma.session.findFirst({ where: { userId: user.id, tenantId: user.tenantId, opsGrantId: grantId }, select: { id: true } });
-  if (!session) return [];
   const rows = await prisma.message.findMany({
-    where: { sessionId: session.id, role: 'user' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 10, select: { contentJson: true },
+    where: { session: { userId: user.id, tenantId: user.tenantId, opsGrantId: grantId }, role: 'user' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 10, select: { contentJson: true },
   });
   return rows.reverse()
     .map((r) => ((r.contentJson as { text?: string } | null)?.text ?? '').replace(/\s+/g, ' ').trim())

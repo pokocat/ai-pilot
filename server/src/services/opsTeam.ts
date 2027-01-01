@@ -10,6 +10,7 @@ import {
   OPS_ADVISORS, OPS_CADENCES, OPS_CORE_ADVISORS, OPS_PLUS_ADVISORS, isCoreAdvisor, type OpsCadence,
 } from '../data/opsAdvisors.js';
 import { OPS_BACKFILL_AT, OPS_MAKE_AT } from '../data/opsPlan.js';
+import { expiredActions } from './opsActionExpiry.js';
 import { OpsPlanError, grantTasks, lockOpsGrant, opsSettingsSchema, userGrant } from './opsPlanGrant.js';
 import { addDays, mondayOf, weekOf } from './opsSchedule.js';
 import { enqueuePauses, flushPausesNow } from './opsOutbox.js';
@@ -140,13 +141,17 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
   const monday = mondayOf(today);
   const sunday = addDays(monday, 6);
 
-  const session = await prisma.session.findFirst({ where: { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId }, select: { id: true, activeGenerationId: true } });
+  // 各段对话一起算
+  const inGrant = { opsGrantId: row.id, userId: user.id, tenantId: user.tenantId };
+  const active = await prisma.session.findFirst({ where: { ...inGrant, activeGenerationId: { not: null } }, orderBy: { updatedAt: 'desc' }, select: { activeGenerationId: true } });
   const since = new Date(`${monday}T00:00:00+08:00`);
-  const msgs = session ? await prisma.message.findMany({
-    where: { sessionId: session.id, role: 'assistant' }, orderBy: { createdAt: 'desc' }, take: 300,
+  const msgs = await prisma.message.findMany({
+    where: { session: inGrant, role: 'assistant' }, orderBy: { createdAt: 'desc' }, take: 300,
     select: { contentJson: true, createdAt: true },
-  }) : [];
+  });
   const replies = msgs.map((m) => ({ at: m.createdAt, c: m.contentJson as unknown as ChatReply })).filter((m) => m.c?.ops);
+  const gone = await expiredActions(row, replies.map((r) => ({ at: r.at, action: r.c.ops!.action })));
+  for (const a of gone) a.state = 'expired';
 
   // 每位：本周做完的事 = 回答里做成的动作；易谋另算本周出好的选题，诸葛另算本周生成的复盘。
   const log = new Map<string, { at: string; text: string }[]>(OPS_CORE_ADVISORS.map((k) => [k, []]));
@@ -163,7 +168,7 @@ export async function opsTeamView(user: Actor, grantId: string): Promise<OpsTeam
   const reviews = await prisma.opsPlanWeekReview.findMany({ where: { grantId: row.id, generatedAt: { gte: since } }, select: { week: true, generatedAt: true } });
   for (const r of reviews) log.get('jun')!.push({ at: r.generatedAt!.toISOString(), text: `生成第 ${r.week} 周复盘` });
 
-  const progress = await progressOf(session?.activeGenerationId ?? null, replies, tasks, today, Math.max(1, weekOf(startDate, today)), log);
+  const progress = await progressOf(active?.activeGenerationId ?? null, replies, tasks, today, Math.max(1, weekOf(startDate, today)), log);
 
   const advisors = OPS_CORE_ADVISORS.map((k) => {
     const d = OPS_ADVISORS[k];

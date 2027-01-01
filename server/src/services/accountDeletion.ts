@@ -23,7 +23,7 @@ export const ACCOUNT_DELETION_POLICY = {
   delete: [
     'UserJourney', 'Prescription', 'BrandKit', 'BizMetricWeekly', 'UserAgent',
     'Session', 'GenerationJob', 'SessionContextSnapshot', 'StudioOpenIntent', 'Deliverable', 'Memory', 'UserFact',
-    'Project', 'ReportDoc', 'KnowledgeItem', 'KnowledgeChunk',
+    'Project', 'ReportDoc', 'BizFinding', 'KnowledgeItem', 'KnowledgeChunk',
     'PlanEntitlement', 'MonthlyCreditGrant', 'TokenQuotaAdjustment', 'SkuEntitlement',
     'CreditLedger', 'TokenWallet', 'WechatSubscription', 'WechatNotificationLog',
     'Casefile', 'CasefileOrder', 'CasefileMetric', 'NatalChart', 'StrategicProfile',
@@ -33,6 +33,8 @@ export const ACCOUNT_DELETION_POLICY = {
     // 运营方案（2026-12-10）：每条内容的数据、经营数据、表格导入、截图识别都是这个人的经营数据，到期删；
     // 导入的表格和识别的截图文件在 eraseAccount 里进清理清单。
     'OpsPostMetric', 'OpsBizMetric', 'OpsBizImport', 'OpsMetricRecognition',
+    // 军师对话有哪几段、叫什么（2026-12-31）；消息在 Session / AdvisorMessage，各按各的删。
+    'OpsConversation',
   ],
   shared: ['Profile', 'GraphEntity', 'GraphRelation'],
   retain: [
@@ -60,8 +62,8 @@ type Delegate = { deleteMany(args: { where: Record<string, unknown> }): Promise<
 const DELETE_ORDER = [
   'creativeAsset', 'creativeJob', 'studioOpenIntent',
   'generationJob', 'sessionContextSnapshot', 'deliverable', 'memory', 'userFact',
-  'session', 'reportDoc', 'knowledgeItem', 'project',
-  'opsPostMetric', 'opsMetricRecognition', 'opsBizImport', 'opsBizMetric',
+  'session', 'reportDoc', 'bizFinding', 'knowledgeItem', 'project',
+  'opsPostMetric', 'opsMetricRecognition', 'opsBizImport', 'opsBizMetric', 'opsConversation',
   'casefileOrder', 'casefileMetric', 'casefile',
   'userJourney', 'prescription', 'brandKit', 'bizMetricWeekly',
   'planEntitlement', 'monthlyCreditGrant', 'tokenQuotaAdjustment', 'skuEntitlement',
